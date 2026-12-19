@@ -1,0 +1,157 @@
+{
+  "messages": {
+    "server/update": {
+      "about": "Show or check engine and desktop releases. Apply a checked engine by operation ID, expected generation and target version.",
+      "changes": true,
+      "stamp_source": true,
+      "timeout_seconds": 900,
+      "fields": {
+        "action": {
+          "enum": [
+            "status",
+            "check",
+            "apply"
+          ]
+        },
+        "installation_id": {
+          "type": "string"
+        },
+        "operation_id": {
+          "type": "string"
+        },
+        "expected_generation": {
+          "type": "string"
+        },
+        "target_version": {
+          "type": "string"
+        },
+        "digest": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "action",
+        "source"
+      ],
+      "reply": {
+        "installed": {
+          "type": "boolean"
+        },
+        "checking": {
+          "type": "boolean"
+        },
+        "last_checked_at": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "check_error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "changes": {
+          "type": "string"
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "engine": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "current": {
+              "type": "string"
+            },
+            "running": {
+              "type": "string"
+            },
+            "latest": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "digest": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "available": {
+              "type": "boolean"
+            }
+          }
+        },
+        "shell": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "registered": {"type": "boolean"},
+            "present": {"type": "boolean"},
+            "launchable": {"type": "boolean"},
+            "installed": {
+              "type": "boolean"
+            },
+            "current": {
+              "type": "string"
+            },
+            "latest": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "type": "string"
+            },
+            "action": {
+              "type": "string"
+            },
+            "available": {
+              "type": "boolean"
+            }
+          }
+        },
+        "handoff": {
+          "type": "boolean"
+        },
+        "operation": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "operation_id": {
+              "type": "string"
+            },
+            "expected_generation": {
+              "type": "string"
+            },
+            "target_version": {
+              "type": "string"
+            },
+            "phase": {
+              "type": "string"
+            },
+            "error": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "pending_cleanup": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,316 @@
+{
+  "rows": {
+    "workscheme": {
+      "type": "object",
+      "description": "a discovered executable Python workscheme",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "scope": {
+          "enum": [
+            "user",
+            "project",
+            "builtin"
+          ]
+        },
+        "path": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "trusted": {
+          "type": "boolean"
+        },
+        "trust_reason": {
+          "type": "string"
+        },
+        "project_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "args_schema": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "shadows": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "source": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "scope",
+        "path",
+        "description",
+        "sha256",
+        "trusted",
+        "trust_reason",
+        "project_id",
+        "args_schema",
+        "shadows"
+      ]
+    },
+    "workscheme_run": {
+      "type": "object",
+      "description": "durable execution summary of a workscheme run attached to a session",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "scope": {
+          "enum": [
+            "user",
+            "project",
+            "builtin",
+            "inline"
+          ]
+        },
+        "path": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "running",
+            "stopping",
+            "completed",
+            "failed",
+            "stopped"
+          ]
+        },
+        "outcome": {
+          "anyOf": [
+            {
+              "enum": [
+                "completed",
+                "failed",
+                "stopped"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "result": {},
+        "error": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "elapsed_seconds": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "started_at": {
+          "type": "number"
+        },
+        "ended_at": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "children": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "name",
+        "scope",
+        "path",
+        "sha256",
+        "status",
+        "outcome",
+        "error",
+        "elapsed_seconds",
+        "started_at",
+        "ended_at",
+        "children"
+      ]
+    }
+  },
+  "row_extensions": {
+    "session": {
+      "workscheme": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/row.workscheme_run"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "workscheme run metadata for this session, or null"
+      }
+    }
+  },
+  "messages": {
+    "workscheme/catalog": {
+      "about": "Inspect the Python host API or list, read or save workschemes.",
+      "fields": {
+        "action": {
+          "enum": [
+            "api",
+            "list",
+            "read",
+            "save"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "script": {
+          "type": "string"
+        },
+        "scope": {
+          "enum": [
+            "project",
+            "user",
+            "builtin"
+          ]
+        },
+        "workspace": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "reply": {
+        "api": {"type": "string"},
+        "workschemes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/row.workscheme"
+          }
+        },
+        "workscheme": {
+          "$ref": "#/$defs/row.workscheme"
+        }
+      },
+      "changes": true,
+      "stamp_source": true
+    },
+    "workscheme/design": {
+      "about": "Open a design conversation, optionally adapting an example, with a fixed save destination.",
+      "fields": {
+        "text": {"type": "string"},
+        "workspace": {"type": "string"},
+        "name": {"type": "string"},
+        "scope": {"enum": ["project", "user", "builtin"]},
+        "save_scope": {"enum": ["user", "project"]},
+        "mode": {"type": "string"},
+        "network": {"type": "string"},
+        "model": {"type": "string"},
+        "effort": {"type": "string"},
+        "source": {"type": "string"}
+      },
+      "required": ["text", "source"],
+      "reply": {"session": {"type": "string"}},
+      "changes": true,
+      "stamp_source": true
+    },
+    "workscheme/run": {
+      "about": "Launch a named or inline workscheme and observe its agent.",
+      "fields": {
+        "name": {
+          "type": "string"
+        },
+        "script": {
+          "type": "string"
+        },
+        "scope": {
+          "enum": [
+            "project",
+            "user",
+            "builtin"
+          ]
+        },
+        "workspace": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "expected_sha256": {
+          "type": "string",
+          "description": "Launch only the exact version seen in the catalog."
+        },
+        "args": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "wait_seconds": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 3600
+        }
+      },
+      "reply": {
+        "receipt": {
+          "$ref": "#/$defs/row.agent_receipt"
+        }
+      },
+      "changes": true,
+      "stamp_source": true,
+      "timeout_seconds": 3610
+    }
+  },
+  "message_extensions": {
+    "session/read": {
+      "reply": {
+        "workscheme": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/row.workscheme_run"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "workscheme run metadata for this session, or null"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,288 @@
+{
+  "message_extensions": {
+    "session/start": {
+      "fields": {
+        "subagents": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "whether this session can start subagents"
+        },
+        "subagent_model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "default model route for child subagents"
+        },
+        "subagent_effort": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "default reasoning effort for child subagents"
+        },
+        "writable_paths": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "absolute directories writable inside the session sandbox"
+        },
+        "budget_weighted_tokens": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "weighted-token ceiling for the session subtree"
+        },
+        "timeout_seconds": {
+          "anyOf": [
+            {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "wall-clock active turn timeout in seconds"
+        }
+      }
+    },
+    "session/send": {
+      "fields": {
+        "subagents": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "whether a new session can start subagents"
+        },
+        "subagent_model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "default model route for child subagents"
+        },
+        "subagent_effort": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "default reasoning effort for child subagents"
+        },
+        "writable_paths": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "absolute directories writable inside a new session's sandbox"
+        },
+        "budget_weighted_tokens": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "weighted-token ceiling for a new session's subtree"
+        },
+        "timeout_seconds": {
+          "anyOf": [
+            {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "wall-clock active turn timeout in seconds for a new session"
+        }
+      }
+    },
+    "session/submit": {
+      "fields": {
+        "subagents": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "whether a new session can start subagents"
+        },
+        "subagent_model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "default model route for child subagents"
+        },
+        "subagent_effort": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "default reasoning effort for child subagents"
+        },
+        "writable_paths": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "absolute directories writable inside a new session's sandbox"
+        },
+        "budget_weighted_tokens": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "weighted-token ceiling for a new session's subtree"
+        },
+        "timeout_seconds": {
+          "anyOf": [
+            {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "wall-clock active turn timeout in seconds for a new session"
+        }
+      }
+    },
+    "session/set": {
+      "fields": {
+        "subagents": {
+          "type": "boolean"
+        },
+        "subagent_model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "subagent_effort": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "session/read": {
+      "reply": {
+        "runs_with": {
+          "type": "object",
+          "properties": {
+            "subagents": {
+              "type": "boolean"
+            },
+            "subagent_model": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "subagent_effort": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        }
+      }
+    }
+  }
+}

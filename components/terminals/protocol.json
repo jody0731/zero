@@ -1,0 +1,267 @@
+{
+  "messages": {
+    "terminal/open": {
+      "about": "Lease the selected checkout for a human host shell.",
+      "stamp_source": true,
+      "fields": {
+        "document": {
+          "type": "string"
+        },
+        "terminal": {
+          "type": "string"
+        },
+        "session": {
+          "type": "string"
+        },
+        "directory": {
+          "type": "string"
+        },
+        "cols": {
+          "type": "integer"
+        },
+        "rows": {
+          "type": "integer"
+        },
+        "source": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "document",
+        "terminal",
+        "session",
+        "directory",
+        "cols",
+        "rows"
+      ],
+      "changes": true,
+      "reply": {
+        "epoch": {
+          "type": "string"
+        },
+        "ticket": {
+          "type": "string"
+        }
+      }
+    },
+    "terminal/input": {
+      "about": "Send base64-encoded keyboard bytes.",
+      "stamp_source": true,
+      "fields": {
+        "document": {
+          "type": "string"
+        },
+        "terminal": {
+          "type": "string"
+        },
+        "epoch": {
+          "type": "string"
+        },
+        "data": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "document",
+        "terminal",
+        "epoch",
+        "data"
+      ],
+      "changes": true,
+      "reply": {}
+    },
+    "terminal/resize": {
+      "about": "Set the terminal size in characters.",
+      "stamp_source": true,
+      "fields": {
+        "document": {
+          "type": "string"
+        },
+        "terminal": {
+          "type": "string"
+        },
+        "epoch": {
+          "type": "string"
+        },
+        "cols": {
+          "type": "integer"
+        },
+        "rows": {
+          "type": "integer"
+        },
+        "source": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "document",
+        "terminal",
+        "epoch",
+        "cols",
+        "rows"
+      ],
+      "changes": true,
+      "reply": {}
+    },
+    "terminal/ack": {
+      "about": "Release output through a rendered byte offset.",
+      "stamp_source": true,
+      "fields": {
+        "document": {
+          "type": "string"
+        },
+        "terminal": {
+          "type": "string"
+        },
+        "epoch": {
+          "type": "string"
+        },
+        "offset": {
+          "type": "integer"
+        },
+        "source": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "document",
+        "terminal",
+        "epoch",
+        "offset"
+      ],
+      "changes": true,
+      "reply": {}
+    },
+    "terminal/close": {
+      "about": "End this terminal and release its checkout.",
+      "stamp_source": true,
+      "fields": {
+        "document": {
+          "type": "string"
+        },
+        "terminal": {
+          "type": "string"
+        },
+        "epoch": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "document",
+        "terminal",
+        "epoch"
+      ],
+      "changes": true,
+      "reply": {}
+    },
+    "terminal/host": {
+      "about": "Redeem a one-use launch admission on a private host channel.",
+      "stamp_source": true,
+      "fields": {
+        "document": {
+          "type": "string"
+        },
+        "terminal": {
+          "type": "string"
+        },
+        "epoch": {
+          "type": "string"
+        },
+        "ticket": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "keeps_server_up": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "document",
+        "terminal",
+        "epoch",
+        "ticket"
+      ],
+      "changes": false,
+      "stream": {
+        "kind": {
+          "type": "string"
+        },
+        "cols": {
+          "type": "integer"
+        },
+        "rows": {
+          "type": "integer"
+        },
+        "directory": {
+          "type": "string"
+        },
+        "identity": {
+          "type": "array"
+        },
+        "data": {
+          "type": "string"
+        },
+        "offset": {
+          "type": "integer"
+        }
+      }
+    },
+    "terminal/watch": {
+      "about": "Subscribe to the listed terminal IDs in this document, each with its epoch and last received seq.",
+      "stamp_source": true,
+      "fields": {
+        "document": {
+          "type": "string"
+        },
+        "positions": {
+          "type": "object"
+        },
+        "source": {
+          "type": "string"
+        },
+        "keeps_server_up": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "document",
+        "positions"
+      ],
+      "changes": false,
+      "stream": {
+        "kind": {
+          "type": "string"
+        },
+        "terminal": {
+          "type": "string"
+        },
+        "epoch": {
+          "type": "string"
+        },
+        "seq": {
+          "type": "integer"
+        },
+        "data": {
+          "type": "string"
+        },
+        "offset": {
+          "type": "integer"
+        },
+        "code": {
+          "type": "integer"
+        },
+        "error": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

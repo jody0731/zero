@@ -1,0 +1,114 @@
+/* The workshop has its own workspace. It never takes a slot in the live drawer. */
+.workshop {
+  width: calc(100 * var(--vw)); height: calc(100 * var(--vh)); max-width: none; max-height: none; padding: 0; margin: 0; border: 0;
+  background: var(--bg); color: var(--text); overflow: hidden;
+}
+.workshop[open] { display: grid; grid-template: var(--header) minmax(0,1fr) / clamp(240px, calc(21 * var(--vw)), 320px) minmax(0,1fr); }
+.workshop-head {
+  display: flex; align-items: center; gap: 20px; padding: 0 18px; grid-column: 1/-1; border-bottom: 1px solid var(--line);
+}
+.workshop-head strong { font-size: 18px; letter-spacing: -.03em; }
+.workshop-head button, .workshop-actions, .workshop-rail .primary, .workshop-location {
+  display: flex; align-items: center; gap: 8px; justify-content: center;
+}
+.workshop-rail {
+  display: flex; flex-direction: column; gap: 12px; padding: 20px 16px 8px;
+  border-right: 1px solid var(--line); background: var(--panel); min-height: 0;
+}
+.workshop-rail :is(input, .primary) { flex: none; }
+.workshop-rail input { background-color: var(--bg); }
+.library-toggle { display: none; }
+.library-hint { margin: auto 8px 0; padding: 16px 0; line-height: 1.6; }
+.design-destination { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; font-size: 13px; }
+.design-destination + .sub { margin-top: -8px; }
+.design-destination .segments { max-width: 100%; }
+
+.armory { display: flex; flex-direction: column; overflow-y: auto; gap: 2px; }
+.armory h3 {
+  margin: 15px 10px 5px; color: var(--text-3); font: 610 11px/1.5 var(--font);
+  text-transform: uppercase; letter-spacing: .065em;
+}
+.armory button {
+  display: flex; gap: 10px; align-items: center; min-width: 0; padding: 9px 10px;
+  border: 0; font-size: 13.5px; overflow-wrap: anywhere; text-align: left;
+}
+.armory button svg { color: var(--text-3); }
+.armory [aria-current=true] { background: var(--raise); color: var(--ink); font-weight: 610; }
+.armory button:focus-visible { outline-offset: -2px; }
+.armory [data-workscheme-trusted=false]::after {
+  content: ""; display: block; flex: none; width: 6px; height: 6px;
+  margin-inline-start: auto; background: var(--accent); border-radius: 50%;
+}
+.workshop-main { overflow: auto; min-height: 0; min-width: 0; }
+.workshop-location {
+  flex-wrap: wrap; justify-content: flex-start; border-bottom: 1px solid var(--line); padding: 14px 22px;
+}
+.workshop-location select { width: auto; max-width: 35%; }
+.workshop-location input { flex: 1; min-width: 120px; font-family: var(--mono); font-size: 12px; }
+.workshop-status:not(:empty) {
+  position: sticky; top: 0; z-index: 1; padding: 12px 24px; font-size: 13px;
+  background: var(--panel); color: var(--text); overflow-wrap: anywhere;
+}
+.workshop-status:empty { display: none; }
+.workshop-detail {
+  max-width: 790px; margin-inline: auto; padding: clamp(30px, calc(5 * var(--vh)), 72px) clamp(20px, calc(4 * var(--vw)), 48px) 56px;
+}
+.workshop-design, .workshop-run, .workshop-inputs, .workshop-field {
+  display: grid; grid-template-columns: minmax(0,1fr); gap: 16px;
+}
+.workshop-detail :is(p,h2) { margin: 0; overflow-wrap: anywhere; }
+.workshop-detail h2 { color: var(--ink); font: 645 clamp(23px, calc(2.4 * var(--vw)), 31px)/1.25 var(--font); letter-spacing: -.04em; }
+.workshop-detail h2 + p { color: var(--text-2); font-size: 15px; line-height: 1.65; }
+.workshop-emblem {
+  display: grid; place-items: center; width: 50px; height: 50px; color: var(--ink);
+  background: var(--panel); border: 1px solid var(--line); border-radius: 15px; margin-bottom: 6px;
+}
+.workshop-design { padding-top: min(calc(3 * var(--vh)),36px); }
+.workshop-design textarea {
+  background-color: var(--bg); box-shadow: var(--shadow); padding: 15px; font-size: 15px;
+  border-radius: 14px; line-height: 1.6; margin-top: 8px; resize: vertical;
+}
+.workshop-design textarea:focus { border-color: var(--focus); }
+.workshop-design .sub { line-height: 1.6; }
+.workshop-design .design-route { font-family: var(--mono); margin-top: -6px; }
+.workshop-inputs { border: none; padding: 20px 0 0; margin: 6px 0 0; min-width: 0; border-top: 1px solid var(--line); }
+.workshop-field { gap: 5px; font-size: 13px; font-weight: 560; overflow-wrap: anywhere; }
+.workshop-field input, .workshop-field select { max-width: 320px; }
+.workshop-field small { font-weight: 410; }
+.workshop-field span small { margin-left: 8px; font-size: 11px; }
+.workshop-field > span::first-letter { text-transform: uppercase; }
+.workshop-actions { justify-content: flex-start; flex-wrap: wrap; }
+.workshop .primary { padding: 9px 15px; }
+.workshop-run > button { justify-self: start; min-width: 104px; }
+.workshop-code pre { overflow: auto; padding: 15px; font: 12px/1.55 var(--mono); max-height: calc(52 * var(--vh));
+  background: var(--panel); border-radius: 10px; }
+.saved-design {
+  display: flex; align-items: center; gap: 10px; padding: 12px 14px; margin: 12px 0;
+  border: 1px solid var(--line); border-radius: 12px; flex-wrap: wrap; overflow-wrap: anywhere;
+}
+.saved-design button { margin-left: auto; }
+@container viewport (max-width: 760px) {
+  .workshop[open] { grid-template: 52px auto minmax(0,1fr) / minmax(0,1fr); }
+  .workshop-head { padding-inline: 8px; gap: 12px; }
+  .workshop-head strong { font-size: 16px; }
+  .workshop-rail {
+    display: grid; grid-template-columns: minmax(0, 1fr) auto; padding: 10px 12px;
+    gap: 8px; border: 0; border-bottom: 1px solid var(--line);
+  }
+  .workshop-rail .primary { padding-inline: 6px; }
+  .library-toggle { display: flex; align-items: center; gap: 8px; background: var(--bg); }
+  .library-toggle[aria-expanded=false] ~ :is(input, .armory) { display: none; }
+  .library-hint { display: none; }
+  .design-destination .segments button { padding-inline: 8px; }
+  .workshop-rail input, .armory { grid-column: 1/-1; }
+  .armory { max-height: calc(30 * var(--vh)); overscroll-behavior: contain; }
+  .armory h3 { margin-top: 4px; }
+  .armory button { flex: none; padding: 10px; }
+  .workshop-location { padding: 10px 12px; gap: 6px; }
+  .workshop-location button { flex: 1; }
+  .workshop-location select { max-width: 48%; }
+  .workshop-location input { order: -1; width: 100%; flex: auto; }
+  .workshop-design { padding-top: 0; }
+  .workshop-emblem { display: none; }
+  .workshop-detail { padding: 20px 16px; }
+}

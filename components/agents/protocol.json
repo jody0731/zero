@@ -1,0 +1,419 @@
+{
+  "rows": {
+    "agent_receipt": {
+      "type": "object",
+      "description": "One agent or Python run's compact state and new human input",
+      "properties": {
+        "kind": {
+          "enum": ["agent", "python_run"]
+        },
+        "agent_id": {
+          "type": "string"
+        },
+        "state": {
+          "enum": [
+            "idle",
+            "running",
+            "waiting_for_answer",
+            "waiting_for_user",
+            "stopped",
+            "failed"
+          ]
+        },
+        "reply": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "ask": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "boards": {
+          "type": "array",
+          "description": "Readable boards opened by this Python run, oldest first",
+          "items": {
+            "type": "object",
+            "properties": {
+              "board_id": {"type": "string"},
+              "name": {"type": "string"},
+              "seq": {"type": "integer"}
+            },
+            "required": ["board_id", "name", "seq"]
+          }
+        },
+        "from_user": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        },
+        "workspace": {
+          "type": "string"
+        },
+        "worktree": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "settings": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "seq": {
+          "type": "integer"
+        },
+        "usage": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "error": {},
+        "git_state": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "git_state_error": {
+          "type": "string"
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        },
+        "has_more": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "agent_id",
+        "kind",
+        "state",
+        "reply",
+        "ask",
+        "from_user",
+        "workspace",
+        "worktree",
+        "settings",
+        "seq",
+        "usage"
+      ]
+    }
+  },
+  "messages": {
+    "agent/start": {
+      "about": "Commission a new agent with an initial goal.",
+      "fields": {
+        "text": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "effort": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "string"
+        },
+        "network": {
+          "type": "string"
+        },
+        "reply_schema": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "wait_seconds": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 3600
+        },
+        "title": {
+          "type": "string"
+        },
+        "frame": {
+          "type": "string"
+        },
+        "workspace": {
+          "type": "string"
+        },
+        "place": {
+          "type": "string"
+        },
+        "fork_from": {
+          "type": "string"
+        },
+        "fork_seq": {
+          "type": "integer"
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "skills": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "boards": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "contacts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "subagents": {
+          "type": "boolean"
+        },
+        "budget_weighted_tokens": {
+          "type": "integer"
+        },
+        "turn_timeout_seconds": {
+          "type": "number"
+        },
+        "source": {
+          "type": "string"
+        },
+        "ask_policy": {
+          "type": "string",
+          "enum": ["park_for_user", "return_to_caller"]
+        },
+        "require_registration_id": {
+          "type": "string",
+          "description": "The account which verified the explicit model selection."
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "reply": {
+        "receipt": {
+          "$ref": "#/$defs/row.agent_receipt"
+        }
+      },
+      "changes": true,
+      "stamp_source": true,
+      "timeout_seconds": 3610
+    },
+    "agent/send": {
+      "about": "Steer, answer or continue an agent.",
+      "fields": {
+        "text": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "effort": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "string"
+        },
+        "network": {
+          "type": "string"
+        },
+        "reply_schema": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "wait_seconds": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 3600
+        },
+        "agent_id": {
+          "type": "string"
+        },
+        "ask_id": {
+          "type": "string"
+        },
+        "choice": {
+          "type": "string"
+        },
+        "expected_seq": {
+          "type": "integer"
+        },
+        "source": {
+          "type": "string"
+        },
+        "require_registration_id": {
+          "type": "string",
+          "description": "The account which verified the explicit model selection."
+        }
+      },
+      "required": [
+        "agent_id",
+        "text"
+      ],
+      "reply": {
+        "receipt": {
+          "$ref": "#/$defs/row.agent_receipt"
+        }
+      },
+      "changes": true,
+      "stamp_source": true,
+      "timeout_seconds": 3610
+    },
+    "agent/wait": {
+      "about": "Observe a committed change or settlement without polling.",
+      "fields": {
+        "agent_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "until": {
+          "enum": [
+            "any_settled",
+            "all_settled",
+            "quiet",
+            "any_event",
+            "message"
+          ]
+        },
+        "wait_seconds": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 3600
+        },
+        "source": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "agent_ids"
+      ],
+      "reply": {
+        "receipts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/row.agent_receipt"
+          }
+        },
+        "timed_out": {
+          "type": "boolean"
+        }
+      },
+      "changes": false,
+      "stamp_source": true,
+      "timeout_seconds": 3610
+    },
+    "agent/read": {
+      "about": "Read an agent and the next page of its public timeline.",
+      "fields": {
+        "advance_cursor": {
+          "type": "boolean",
+          "description": "Include and acknowledge new human input. Defaults to true."
+        },
+        "agent_id": {
+          "type": "string"
+        },
+        "since_seq": {
+          "type": "integer"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500
+        },
+        "source": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "agent_id"
+      ],
+      "reply": {
+        "receipt": {
+          "$ref": "#/$defs/row.agent_receipt"
+        }
+      },
+      "changes": false,
+      "stamp_source": true,
+      "timeout_seconds": 30
+    },
+    "agent/list": {
+      "about": "List agents visible to this caller.",
+      "fields": {
+        "state": {
+          "enum": [
+            "idle",
+            "running",
+            "waiting_for_answer",
+            "waiting_for_user",
+            "stopped",
+            "failed"
+          ]
+        },
+        "workspace": {
+          "type": "string"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500
+        },
+        "source": {
+          "type": "string"
+        }
+      },
+      "required": [],
+      "reply": {
+        "agents": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        }
+      },
+      "changes": false,
+      "stamp_source": true,
+      "timeout_seconds": 30
+    },
+    "agent/stop": {
+      "about": "Stop an agent tree and optionally close its managed checkout.",
+      "fields": {
+        "agent_id": {
+          "type": "string"
+        },
+        "close": {
+          "type": "boolean"
+        },
+        "discard_changes": {
+          "type": "boolean"
+        },
+        "source": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "agent_id"
+      ],
+      "reply": {
+        "receipt": {
+          "$ref": "#/$defs/row.agent_receipt"
+        }
+      },
+      "changes": true,
+      "stamp_source": true,
+      "timeout_seconds": 30
+    }
+  }
+}

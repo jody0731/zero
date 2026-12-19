@@ -1,0 +1,117 @@
+# Transport and authentication for built-in connections. The provider
+# directories supply model IDs, limits, prices and utility assignments.
+# A different URL uses its own protocol settings from models.toml.
+
+[deepseek]
+title = "DeepSeek"
+url = "https://api.deepseek.com"
+key_env = "DEEPSEEK_API_KEY"
+replays_response_items = false
+search_api = "deepseek_search"
+stt_api = "deepseek_audio"
+tts_api = "deepseek_speech"
+refuses_overlong_requests = true
+
+[ollama]
+local_discovery = true
+title = "Ollama (on this computer)"
+url = "http://localhost:11434/v1"
+bare_model_names = true
+responses_since_version = [0, 13, 3]
+supports_model_show = true
+
+[lm_studio]
+title = "LM Studio"
+url = "http://127.0.0.1:1234/v1"
+local_discovery = true
+reply_api = "chat_completions"
+
+[llama_cpp]
+title = "llama-server"
+url = "http://127.0.0.1:8080/v1"
+local_discovery = true
+reply_api = "chat_completions"
+
+[openai]
+ungoverned_effort = "disabled"
+title = "OpenAI"
+url = "https://api.openai.com/v1"
+key_env = "OPENAI_API_KEY"
+replays_encrypted_reasoning = true
+requests_reasoning_summary = true
+accepts_zero_temperature = false
+search_api = "responses_search"
+stt_api = "openai_audio"
+tts_api = "openai_speech"
+image_api = "openai_images"
+refuses_overlong_requests = true
+reports_reasoning_efforts = true
+
+[openai_chatgpt]
+ungoverned_effort = "disabled"
+title = "OpenAI (ChatGPT Subscription)"
+url = "https://api.openai.com/v1"
+auth = "openai_siwc"
+billing = "subscription"
+reply_api = "responses"
+reports_reasoning_efforts = true
+replays_response_items = false
+supports_max_output_tokens = false
+supports_input_token_count = false
+accepts_zero_temperature = false
+replays_encrypted_reasoning = true
+requests_reasoning_summary = true
+tool_namespace = "zero"
+
+[google]
+title = "Google Gemini"
+url = "https://generativelanguage.googleapis.com/v1beta"
+key_env = "GEMINI_API_KEY"
+reply_api = "google_interactions"
+search_api = "google_search"
+stt_api = "google_audio"
+tts_api = "google_speech"
+image_api = "google_images"
+video_api = "google_videos"
+requests_reasoning_summary = true
+accepts_zero_temperature = false
+refuses_overlong_requests = true
+
+[qwen]
+title = "Qwen (Alibaba Cloud, China)"
+url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+key_env = "DASHSCOPE_API_KEY"
+
+[kimi]
+title = "Kimi (Moonshot AI, China)"
+url = "https://api.moonshot.cn/v1"
+key_env = "MOONSHOT_API_KEY"
+accepts_zero_temperature = false
+search_api = "moonshot_search"
+
+[glm]
+title = "GLM (Zhipu AI, China)"
+url = "https://open.bigmodel.cn/api/paas/v4"
+key_env = "ZHIPU_API_KEY"
+responses_url = "https://open.bigmodel.cn/api/v1"
+chat_thinking_field = "thinking"
+
+[openrouter]
+title = "OpenRouter (many servers, one key)"
+url = "https://openrouter.ai/api/v1"
+key_env = "OPENROUTER_API_KEY"
+replays_encrypted_reasoning = true
+accepts_zero_temperature = false
+reports_reasoning_efforts = true
+chat_thinking_field = "reasoning"
+
+[anthropic]
+title = "Anthropic"
+url = "https://api.anthropic.com/v1"
+key_env = "ANTHROPIC_API_KEY"
+reply_api = "chat_completions"
+
+[xai]
+title = "xAI"
+url = "https://api.x.ai/v1"
+key_env = "XAI_API_KEY"

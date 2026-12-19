@@ -1,0 +1,204 @@
+<svg xmlns="http://www.w3.org/2000/svg"
+ viewBox="0 0 252 92" data-theme="dark" role="img" aria-label="ZERO">
+<style>:root { --ring-head: #c92e26; --ring-tail: #ecebea; }
+:root[data-theme="dark"] { --ring-head: #ff6157; --ring-tail: #303132; }
+
+/* One clockwise revolution in 16 steps. Start each dot partway through
+   its fade so the very first frame also forms a complete comet. */
+.dot-ring circle:nth-child(1) { --age: 0; }
+.dot-ring circle:nth-child(2) { --age: 15; }
+.dot-ring circle:nth-child(3) { --age: 14; }
+.dot-ring circle:nth-child(4) { --age: 13; }
+.dot-ring circle:nth-child(5) { --age: 12; }
+.dot-ring circle:nth-child(6) { --age: 11; }
+.dot-ring circle:nth-child(7) { --age: 10; }
+.dot-ring circle:nth-child(8) { --age: 9; }
+.dot-ring circle:nth-child(9) { --age: 8; }
+.dot-ring circle:nth-child(10) { --age: 7; }
+.dot-ring circle:nth-child(11) { --age: 6; }
+.dot-ring circle:nth-child(12) { --age: 5; }
+.dot-ring circle:nth-child(13) { --age: 4; }
+.dot-ring circle:nth-child(14) { --age: 3; }
+.dot-ring circle:nth-child(15) { --age: 2; }
+.dot-ring circle:nth-child(16) { --age: 1; }
+.dot-ring circle {
+  fill: color-mix(in srgb, var(--ring-tail) calc(var(--age) * 100% / 15), var(--ring-head));
+  animation: dot-chase 1.6s linear infinite;
+  animation-delay: calc(var(--age) * -100ms);
+}
+.turn-progress.waiting .dot-ring circle,
+:root[data-logo-motion="off"] .dot-ring circle { animation: none; }
+@media (prefers-reduced-motion: reduce) {
+  /* Standalone artwork follows the reader's preference. The app has
+     its own control for this color change, separate from window motion. */
+  :root:not([data-logo-motion="on"]) .dot-ring circle { animation: none; }
+}
+@keyframes dot-chase {
+  0%, 100% { fill: var(--ring-head); }
+  93.75% { fill: var(--ring-tail); }
+}
+</style>
+<circle cx="16" cy="16" r="4.45" fill="#eeeae5"/>
+<circle cx="26" cy="16" r="4.45" fill="#eeeae5"/>
+<circle cx="36" cy="16" r="4.45" fill="#eeeae5"/>
+<circle cx="46" cy="16" r="4.45" fill="#eeeae5"/>
+<circle cx="56" cy="16" r="4.45" fill="#eeeae5"/>
+<circle cx="66" cy="16" r="4.45" fill="#303132"/>
+<circle cx="76" cy="16" r="4.45" fill="#303132"/>
+<circle cx="86" cy="16" r="4.45" fill="#eeeae5"/>
+<circle cx="96" cy="16" r="4.45" fill="#eeeae5"/>
+<circle cx="106" cy="16" r="4.45" fill="#eeeae5"/>
+<circle cx="116" cy="16" r="4.45" fill="#eeeae5"/>
+<circle cx="126" cy="16" r="4.45" fill="#303132"/>
+<circle cx="136" cy="16" r="4.45" fill="#eeeae5"/>
+<circle cx="146" cy="16" r="4.45" fill="#eeeae5"/>
+<circle cx="156" cy="16" r="4.45" fill="#eeeae5"/>
+<circle cx="166" cy="16" r="4.45" fill="#eeeae5"/>
+<circle cx="176" cy="16" r="4.45" fill="#303132"/>
+<circle cx="186" cy="16" r="4.45" fill="#303132"/>
+<circle cx="196" cy="16" r="4.45" fill="#303132"/>
+<circle cx="236" cy="16" r="4.45" fill="#303132"/>
+<circle cx="16" cy="26" r="4.45" fill="#303132"/>
+<circle cx="26" cy="26" r="4.45" fill="#303132"/>
+<circle cx="36" cy="26" r="4.45" fill="#303132"/>
+<circle cx="46" cy="26" r="4.45" fill="#303132"/>
+<circle cx="56" cy="26" r="4.45" fill="#eeeae5"/>
+<circle cx="66" cy="26" r="4.45" fill="#303132"/>
+<circle cx="76" cy="26" r="4.45" fill="#eeeae5"/>
+<circle cx="86" cy="26" r="4.45" fill="#303132"/>
+<circle cx="96" cy="26" r="4.45" fill="#303132"/>
+<circle cx="106" cy="26" r="4.45" fill="#303132"/>
+<circle cx="116" cy="26" r="4.45" fill="#303132"/>
+<circle cx="126" cy="26" r="4.45" fill="#303132"/>
+<circle cx="136" cy="26" r="4.45" fill="#eeeae5"/>
+<circle cx="146" cy="26" r="4.45" fill="#303132"/>
+<circle cx="156" cy="26" r="4.45" fill="#303132"/>
+<circle cx="166" cy="26" r="4.45" fill="#303132"/>
+<circle cx="176" cy="26" r="4.45" fill="#eeeae5"/>
+<circle cx="186" cy="26" r="4.45" fill="#303132"/>
+<circle cx="206" cy="26" r="4.45" fill="#303132"/>
+<circle cx="216" cy="26" r="4.45" fill="#303132"/>
+<circle cx="226" cy="26" r="4.45" fill="#303132"/>
+<circle cx="16" cy="36" r="4.45" fill="#303132"/>
+<circle cx="26" cy="36" r="4.45" fill="#303132"/>
+<circle cx="36" cy="36" r="4.45" fill="#303132"/>
+<circle cx="46" cy="36" r="4.45" fill="#eeeae5"/>
+<circle cx="56" cy="36" r="4.45" fill="#303132"/>
+<circle cx="66" cy="36" r="4.45" fill="#303132"/>
+<circle cx="76" cy="36" r="4.45" fill="#eeeae5"/>
+<circle cx="86" cy="36" r="4.45" fill="#303132"/>
+<circle cx="96" cy="36" r="4.45" fill="#303132"/>
+<circle cx="106" cy="36" r="4.45" fill="#303132"/>
+<circle cx="116" cy="36" r="4.45" fill="#303132"/>
+<circle cx="126" cy="36" r="4.45" fill="#303132"/>
+<circle cx="136" cy="36" r="4.45" fill="#eeeae5"/>
+<circle cx="146" cy="36" r="4.45" fill="#303132"/>
+<circle cx="156" cy="36" r="4.45" fill="#303132"/>
+<circle cx="166" cy="36" r="4.45" fill="#303132"/>
+<circle cx="176" cy="36" r="4.45" fill="#eeeae5"/>
+<circle cx="186" cy="36" r="4.45" fill="#303132"/>
+<circle cx="206" cy="36" r="4.45" fill="#303132"/>
+<circle cx="216" cy="36" r="4.45" fill="#303132"/>
+<circle cx="226" cy="36" r="4.45" fill="#303132"/>
+<circle cx="16" cy="46" r="4.45" fill="#303132"/>
+<circle cx="26" cy="46" r="4.45" fill="#303132"/>
+<circle cx="36" cy="46" r="4.45" fill="#eeeae5"/>
+<circle cx="46" cy="46" r="4.45" fill="#303132"/>
+<circle cx="56" cy="46" r="4.45" fill="#303132"/>
+<circle cx="66" cy="46" r="4.45" fill="#303132"/>
+<circle cx="76" cy="46" r="4.45" fill="#eeeae5"/>
+<circle cx="86" cy="46" r="4.45" fill="#eeeae5"/>
+<circle cx="96" cy="46" r="4.45" fill="#eeeae5"/>
+<circle cx="106" cy="46" r="4.45" fill="#eeeae5"/>
+<circle cx="116" cy="46" r="4.45" fill="#303132"/>
+<circle cx="126" cy="46" r="4.45" fill="#303132"/>
+<circle cx="136" cy="46" r="4.45" fill="#eeeae5"/>
+<circle cx="146" cy="46" r="4.45" fill="#eeeae5"/>
+<circle cx="156" cy="46" r="4.45" fill="#eeeae5"/>
+<circle cx="166" cy="46" r="4.45" fill="#eeeae5"/>
+<circle cx="176" cy="46" r="4.45" fill="#303132"/>
+<circle cx="186" cy="46" r="4.45" fill="#303132"/>
+<circle cx="206" cy="46" r="4.45" fill="#303132"/>
+<circle cx="216" cy="46" r="4.45" fill="#303132"/>
+<circle cx="226" cy="46" r="4.45" fill="#303132"/>
+<circle cx="16" cy="56" r="4.45" fill="#303132"/>
+<circle cx="26" cy="56" r="4.45" fill="#eeeae5"/>
+<circle cx="36" cy="56" r="4.45" fill="#303132"/>
+<circle cx="46" cy="56" r="4.45" fill="#303132"/>
+<circle cx="56" cy="56" r="4.45" fill="#303132"/>
+<circle cx="66" cy="56" r="4.45" fill="#303132"/>
+<circle cx="76" cy="56" r="4.45" fill="#eeeae5"/>
+<circle cx="86" cy="56" r="4.45" fill="#303132"/>
+<circle cx="96" cy="56" r="4.45" fill="#303132"/>
+<circle cx="106" cy="56" r="4.45" fill="#303132"/>
+<circle cx="116" cy="56" r="4.45" fill="#303132"/>
+<circle cx="126" cy="56" r="4.45" fill="#303132"/>
+<circle cx="136" cy="56" r="4.45" fill="#eeeae5"/>
+<circle cx="146" cy="56" r="4.45" fill="#303132"/>
+<circle cx="156" cy="56" r="4.45" fill="#eeeae5"/>
+<circle cx="166" cy="56" r="4.45" fill="#303132"/>
+<circle cx="176" cy="56" r="4.45" fill="#303132"/>
+<circle cx="186" cy="56" r="4.45" fill="#303132"/>
+<circle cx="206" cy="56" r="4.45" fill="#303132"/>
+<circle cx="216" cy="56" r="4.45" fill="#303132"/>
+<circle cx="226" cy="56" r="4.45" fill="#303132"/>
+<circle cx="16" cy="66" r="4.45" fill="#eeeae5"/>
+<circle cx="26" cy="66" r="4.45" fill="#303132"/>
+<circle cx="36" cy="66" r="4.45" fill="#303132"/>
+<circle cx="46" cy="66" r="4.45" fill="#303132"/>
+<circle cx="56" cy="66" r="4.45" fill="#303132"/>
+<circle cx="66" cy="66" r="4.45" fill="#303132"/>
+<circle cx="76" cy="66" r="4.45" fill="#eeeae5"/>
+<circle cx="86" cy="66" r="4.45" fill="#303132"/>
+<circle cx="96" cy="66" r="4.45" fill="#303132"/>
+<circle cx="106" cy="66" r="4.45" fill="#303132"/>
+<circle cx="116" cy="66" r="4.45" fill="#303132"/>
+<circle cx="126" cy="66" r="4.45" fill="#303132"/>
+<circle cx="136" cy="66" r="4.45" fill="#eeeae5"/>
+<circle cx="146" cy="66" r="4.45" fill="#303132"/>
+<circle cx="156" cy="66" r="4.45" fill="#303132"/>
+<circle cx="166" cy="66" r="4.45" fill="#eeeae5"/>
+<circle cx="176" cy="66" r="4.45" fill="#303132"/>
+<circle cx="186" cy="66" r="4.45" fill="#303132"/>
+<circle cx="206" cy="66" r="4.45" fill="#303132"/>
+<circle cx="216" cy="66" r="4.45" fill="#303132"/>
+<circle cx="226" cy="66" r="4.45" fill="#303132"/>
+<circle cx="16" cy="76" r="4.45" fill="#eeeae5"/>
+<circle cx="26" cy="76" r="4.45" fill="#eeeae5"/>
+<circle cx="36" cy="76" r="4.45" fill="#eeeae5"/>
+<circle cx="46" cy="76" r="4.45" fill="#eeeae5"/>
+<circle cx="56" cy="76" r="4.45" fill="#eeeae5"/>
+<circle cx="66" cy="76" r="4.45" fill="#303132"/>
+<circle cx="76" cy="76" r="4.45" fill="#303132"/>
+<circle cx="86" cy="76" r="4.45" fill="#eeeae5"/>
+<circle cx="96" cy="76" r="4.45" fill="#eeeae5"/>
+<circle cx="106" cy="76" r="4.45" fill="#eeeae5"/>
+<circle cx="116" cy="76" r="4.45" fill="#eeeae5"/>
+<circle cx="126" cy="76" r="4.45" fill="#303132"/>
+<circle cx="136" cy="76" r="4.45" fill="#eeeae5"/>
+<circle cx="146" cy="76" r="4.45" fill="#303132"/>
+<circle cx="156" cy="76" r="4.45" fill="#303132"/>
+<circle cx="166" cy="76" r="4.45" fill="#303132"/>
+<circle cx="176" cy="76" r="4.45" fill="#eeeae5"/>
+<circle cx="186" cy="76" r="4.45" fill="#303132"/>
+<circle cx="196" cy="76" r="4.45" fill="#303132"/>
+<circle cx="236" cy="76" r="4.45" fill="#303132"/>
+<g class="dot-ring">
+<circle cx="216" cy="16" r="4.45" fill="#ff6157"/>
+<circle cx="226" cy="16" r="4.45" fill="#303132"/>
+<circle cx="236" cy="26" r="4.45" fill="#3e3434"/>
+<circle cx="236" cy="36" r="4.45" fill="#4c3737"/>
+<circle cx="236" cy="46" r="4.45" fill="#593b39"/>
+<circle cx="236" cy="56" r="4.45" fill="#673e3c"/>
+<circle cx="236" cy="66" r="4.45" fill="#75413e"/>
+<circle cx="226" cy="76" r="4.45" fill="#834441"/>
+<circle cx="216" cy="76" r="4.45" fill="#914743"/>
+<circle cx="206" cy="76" r="4.45" fill="#9e4b46"/>
+<circle cx="196" cy="66" r="4.45" fill="#ac4e48"/>
+<circle cx="196" cy="56" r="4.45" fill="#ba514b"/>
+<circle cx="196" cy="46" r="4.45" fill="#c8544d"/>
+<circle cx="196" cy="36" r="4.45" fill="#d65750"/>
+<circle cx="196" cy="26" r="4.45" fill="#e35b52"/>
+<circle cx="206" cy="16" r="4.45" fill="#f15e55"/>
+</g>
+</svg>

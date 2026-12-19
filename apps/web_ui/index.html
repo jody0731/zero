@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ZERO</title>
+<link rel="icon" type="image/svg+xml" href="/ui/favicon-light-still.svg"
+      media="(prefers-color-scheme: light)">
+<link rel="icon" type="image/svg+xml" href="/ui/favicon-dark-still.svg"
+      media="(prefers-color-scheme: dark)">
+<link rel="stylesheet" href="/ui/xterm.css">
+<link rel="stylesheet" href="/ui/style.css">
+<link rel="stylesheet" href="/ui/comet.css">
+<link rel="stylesheet" href="/ui/controls.css">
+<link rel="stylesheet" href="/ui/sessions.css">
+<link rel="stylesheet" href="/ui/settings.css">
+<link rel="stylesheet" href="/ui/workschemes.css">
+<link rel="stylesheet" href="/ui/run.css">
+<link rel="stylesheet" href="/ui/find.css">
+<script type="module" src="/ui/app.js"></script>
+</head>
+<body>
+<div id="frame" class="frame">
+  <aside id="sessions" class="panel sessions" aria-label="Sessions">
+    <header class="panel-head">
+      <div class="brand"><img src="/ui/wordmark-light-grid.svg" alt="ZERO" width="174" height="64"></div>
+    </header>
+    <div class="sidebar-top-actions">
+      <button id="new-session" aria-label="+ New session" class="new-session primary" type="button" disabled>
+        New session
+      </button>
+      <button id="add-project" aria-label="+ Project" class="add-project" type="button" disabled>
+        Project
+      </button>
+    </div>
+    <div class="rail-heading" id="rail-heading">Projects &amp; sessions</div>
+    <div class="rail-search">
+      <input id="session-filter" type="search" aria-label="Find sessions" placeholder="Find sessions"
+             autocomplete="off" hidden>
+    </div>
+    <ul id="session-list" class="session-list" role="list"></ul>
+    <button id="orchestration-open" aria-label="Orchestration" type="button" disabled>Orchestration</button>
+    <button id="archived" aria-label="Archived" type="button" disabled>Archived</button>
+    <button id="updates-open" type="button" hidden></button>
+    <button id="settings-open" aria-label="Settings" type="button" disabled>Settings</button>
+    <div id="server-state" class="server-state" role="status"></div>
+  </aside>
+  <div class="handle" data-handle="left" role="separator" aria-label="Resize sessions"
+       aria-orientation="vertical" tabindex="0"></div>
+  <main id="session" class="panel session" aria-label="Session">
+    <header class="panel-head session-head">
+      <button id="back" class="ghost back" type="button"
+              aria-label="Sessions" title="Projects &amp; sessions"></button>
+      <div class="titles">
+        <h1><button id="session-title" type="button"
+                    title="Rename session"></button></h1>
+      </div>
+      <span id="session-status" class="session-status"></span>
+      <button id="find-open" type="button" class="ghost" aria-label="Find in session" hidden
+              aria-expanded="false" aria-controls="session-find" aria-keyshortcuts="Control+f Meta+f"></button>
+    </header>
+    <div id="session-find" role="search" aria-label="Session" hidden>
+      <div class="find-bar">
+        <input id="find-text" type="text" autocomplete="off" placeholder="Find in session"
+               aria-label="Find in session" spellcheck="false" autocapitalize="none" enterkeyhint="search">
+        <span id="find-count" role="status" aria-atomic="true"></span>
+        <button id="find-previous" type="button" class="ghost" aria-label="Previous match"
+                title="Previous match · Shift+Enter" disabled></button>
+        <button id="find-next" type="button" class="ghost" aria-label="Next match"
+                title="Next match · Enter" disabled></button>
+        <button id="find-close" type="button" class="ghost" aria-label="Close session search"
+                title="Close · Esc"></button>
+      </div>
+    </div>
+    <div class="start-here">
+      <div class="start-mark" aria-hidden="true"></div>
+      <h2>What are we working on?</h2>
+      <p id="start-guide">Send a message, attach a file or type <kbd>/</kbd> for commands.</p>
+      <div id="start-actions" hidden>
+        <button type="button" id="start-model">Connect a model</button>
+        <button type="button" id="start-project">Add a project</button>
+      </div>
+      <button id="start-draft" type="button" class="primary" hidden>Start a conversation</button>
+    </div>
+    <div id="timeline" class="timeline" tabindex="0"
+         aria-label="Timeline"></div>
+    <button id="follow" class="follow" type="button" hidden
+            aria-label="Newest">↓</button>
+    <section id="ask" class="ask" hidden aria-live="polite"></section>
+    <form id="composer" class="composer" autocomplete="off" hidden>
+      <div id="commands" class="command-list" role="listbox" aria-label="Commands and skills" hidden></div>
+      <div id="composer-attachments" class="composer-attachments" hidden></div>
+      <textarea id="text" rows="2" aria-controls="commands" aria-autocomplete="list"
+                placeholder="Message" aria-label="Message"></textarea>
+      <div class="composer-row">
+        <span id="composer-controls" class="composer-controls"></span>
+        <span id="draft-status" class="sub" role="status"></span>
+        <span class="spacer"></span>
+        <button id="speech-stop" type="button" aria-label="Stop Auto-speak" hidden>Stop</button>
+        <button id="stop" type="button" hidden>Stop</button>
+        <button id="send" class="primary" type="submit">Send</button>
+      </div>
+    </form>
+  </main>
+  <div class="handle" data-handle="right" role="separator" aria-label="Resize side panel"
+       aria-orientation="vertical" tabindex="0"></div>
+  <aside id="details" class="panel details" aria-label="Details">
+    <header class="panel-head drawer-head">
+      <nav id="panel-tabs" aria-label="Workbench" role="tablist"></nav>
+      <button id="stage-toggle" type="button" class="ghost"></button>
+    </header>
+    <div id="panel-views"></div>
+    <div id="usage" class="sub" hidden></div>
+  </aside>
+  <button id="details-toggle" class="ghost" type="button" aria-controls="details"
+          aria-label="Expand side panel"></button>
+</div>
+<dialog id="settings-dialog" class="dialog settings-dialog" aria-labelledby="settings-title">
+  <div class="settings-rail">
+    <h2 id="settings-title">Settings</h2>
+    <nav id="settings-tabs" aria-label="Settings views"></nav>
+    <span class="sub" id="build-info"></span>
+  </div>
+  <div class="settings-view">
+    <header class="panel-head">
+      <h2 id="settings-current"></h2>
+      <span class="spacer"></span>
+      <button type="button" id="settings-discard" class="ghost" hidden>Discard edits</button>
+      <button id="settings-close" type="button">Back</button>
+    </header>
+    <section id="settings-body" aria-labelledby="settings-current"></section>
+  </div>
+</dialog>
+</body>
+</html>

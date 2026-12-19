@@ -1,0 +1,107 @@
+{
+  "row_extensions": {
+    "ask": {
+      "kind": {
+        "type": "string",
+        "enum": ["sign_in"]
+      }
+    }
+  },
+  "defs": {
+    "computer_session": {
+      "type": "object",
+      "properties": {
+        "session": {"type": "string"},
+        "browser": {"type": "boolean"},
+        "virtual": {"type": "boolean"},
+        "visible_sign_in": {"type": "boolean"}
+      },
+      "required": ["session", "browser", "virtual", "visible_sign_in"],
+      "additionalProperties": false
+    },
+    "computer_backends": {
+      "type": "object",
+      "properties": {
+        "browser": {"type": ["string", "null"]},
+        "virtual": {"type": "array", "items": {"type": "string"}},
+        "live_capture": {"type": ["string", "null"]},
+        "live_input": {"type": ["string", "null"]}
+      },
+      "required": ["browser", "virtual", "live_capture", "live_input"],
+      "additionalProperties": false
+    }
+  },
+  "messages": {
+    "computer/preview": {
+      "about": "Show a transient preview of an existing isolated worker.",
+      "fields": {
+        "session": {"type": "string"},
+        "surface": {"enum": ["browser", "virtual"]},
+        "size": {"enum": [720, 1600]},
+        "source": {"type": "string"}
+      },
+      "required": ["session", "surface"],
+      "reply": {
+        "frame": {
+          "type": ["object", "null"],
+          "properties": {
+            "width": {"type": "integer"},
+            "height": {"type": "integer"},
+            "jpeg": {"type": "string"}
+          },
+          "required": ["width", "height", "jpeg"]
+        }
+      },
+      "stamp_source": true
+    },
+    "computer/focus_sign_in": {
+      "about": "Raise the private window belonging to the current sign-in pause.",
+      "fields": {
+        "session": {"type": "string"},
+        "ask": {"type": "string"},
+        "source": {"type": "string"}
+      },
+      "required": ["session", "ask"],
+      "reply": {"focused": {"type": "boolean"}},
+      "changes": true,
+      "stamp_source": true
+    },
+    "computer/status": {
+      "about": "Read available computer-use backends, active workers, and private sign-in pauses.",
+      "fields": {
+        "session": {"type": "string", "description": "a session's id"}
+      },
+      "reply": {
+        "backends": {"$ref": "#/$defs/computer_backends"},
+        "sessions": {"type": "array", "items": {"$ref": "#/$defs/computer_session"}},
+        "paused": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "computer/sign_in_done": {
+      "about": "The user completes or cancels a waiting private sign-in and admits the outcome.",
+      "fields": {
+        "session": {"type": "string", "description": "a session's id"},
+        "ask": {"type": "string", "description": "the private sign-in ask id"},
+        "source": {"type": "string", "description": "who sends it: a client's own name"},
+        "cancel": {"type": "boolean"}
+      },
+      "required": ["session", "ask"],
+      "reply": {
+        "completed": {"type": "boolean"}
+      },
+      "changes": true,
+      "stamp_source": true
+    },
+    "computer/close": {
+      "about": "Close the isolated browser or virtual desktop for one session or all sessions.",
+      "fields": {
+        "session": {"type": "string", "description": "a session's id"},
+        "surface": {"type": "string", "enum": ["browser", "virtual", "all"]}
+      },
+      "reply": {
+        "closed": {"type": "array", "items": {"type": "string"}}
+      },
+      "changes": true
+    }
+  }
+}

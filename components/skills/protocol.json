@@ -1,0 +1,35 @@
+{
+  "messages": {
+    "skills/list": {
+      "about": "List skills available to start in a session or workspace.",
+      "fields": {
+        "session": {
+          "type": "string",
+          "description": "a session's id"
+        },
+        "workspace": {
+          "type": "string",
+          "description": "the workspace for a new session"
+        }
+      },
+      "reply": {
+        "notes": {"type": "array", "items": {"type": "string"}},
+        "skills": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {"type": "string"},
+              "description": {"type": "string"},
+              "found_in": {"enum": ["project", "zero", "user"]},
+              "user_only": {"type": "boolean"},
+              "collides_with_command": {"type": "boolean"}
+            },
+            "required": ["name", "description", "found_in", "user_only", "collides_with_command"],
+            "additionalProperties": false
+          }
+        }
+      }
+    }
+  }
+}

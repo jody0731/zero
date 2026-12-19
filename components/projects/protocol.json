@@ -1,0 +1,337 @@
+{
+  "rows": {
+    "project": {
+      "type": "object",
+      "description": "a registered project",
+      "properties": {
+        "project_id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "root": {
+          "type": "string"
+        },
+        "created_at": {
+          "type": "number"
+        },
+        "sort_order": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "project_id",
+        "name",
+        "root",
+        "created_at",
+        "sort_order"
+      ]
+    }
+  },
+  "row_extensions": {
+    "session": {
+      "project_id": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "the project this session belongs to, or null when unassigned"
+      }
+    }
+  },
+  "messages": {
+    "project/list": {
+      "about": "List registered projects.",
+      "fields": {},
+      "reply": {
+        "projects": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/row.project"
+          },
+          "description": "registered projects"
+        }
+      }
+    },
+    "project/add": {
+      "about": "Register a project for a canonical folder.",
+      "fields": {
+        "root": {
+          "type": "string",
+          "description": "absolute path to the project root folder"
+        },
+        "name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "display name for the project"
+        }
+      },
+      "required": [
+        "root"
+      ],
+      "reply": {
+        "project": {
+          "$ref": "#/$defs/row.project"
+        }
+      },
+      "changes": true
+    },
+    "project/remove": {
+      "about": "Remove a registered project and its project-scoped permission grants.",
+      "fields": {
+        "project_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "project_id"
+      ],
+      "reply": {
+        "removed": {
+          "type": "string"
+        }
+      },
+      "changes": true
+    },
+    "project/rename": {
+      "about": "Rename a registered project.",
+      "fields": {
+        "project_id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "project_id",
+        "name"
+      ],
+      "reply": {
+        "project": {
+          "$ref": "#/$defs/row.project"
+        }
+      },
+      "changes": true
+    },
+    "session/project_set": {
+      "about": "Assign a session to a project or explicitly unassign it.",
+      "fields": {
+        "session": {
+          "type": "string",
+          "description": "a session's id"
+        },
+        "project_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "target project id, or null to unassign"
+        },
+        "expected_seq": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "optimistic concurrency sequence check; aborts with status seq_advanced if the session advanced"
+        }
+      },
+      "required": [
+        "session",
+        "project_id"
+      ],
+      "reply": {
+        "session": {
+          "type": "string"
+        },
+        "project_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status": {
+          "enum": [
+            "seq_advanced"
+          ]
+        },
+        "current_seq": {
+          "type": "integer"
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/record"
+          }
+        }
+      },
+      "changes": true
+    },
+    "project/reorder": {
+      "about": "Place a project before or after another project.",
+      "fields": {
+        "project_id": {
+          "type": "string"
+        },
+        "anchor": {
+          "type": "string",
+          "description": "ID of the destination row"
+        },
+        "position": {
+          "enum": [
+            "before",
+            "after"
+          ]
+        }
+      },
+      "required": [
+        "project_id",
+        "anchor",
+        "position"
+      ],
+      "reply": {},
+      "changes": true
+    },
+    "session/pin": {
+      "about": "Add or remove a shortcut in Pinned without moving the original session.",
+      "fields": {
+        "session": {
+          "type": "string"
+        },
+        "pinned": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "session",
+        "pinned"
+      ],
+      "reply": {},
+      "changes": true
+    },
+    "session/reorder": {
+      "about": "Reorder peers in the same project and parent, or reorder shortcuts in Pinned.",
+      "fields": {
+        "section": {
+          "enum": ["tree", "pinned"],
+          "description": "The list being reordered. Defaults to tree."
+        },
+        "session": {
+          "type": "string"
+        },
+        "anchor": {
+          "type": "string",
+          "description": "ID of the destination row"
+        },
+        "position": {
+          "enum": [
+            "before",
+            "after"
+          ]
+        }
+      },
+      "required": [
+        "session",
+        "anchor",
+        "position"
+      ],
+      "reply": {},
+      "changes": true
+    }
+  },
+  "message_extensions": {
+    "session/start": {
+      "fields": {
+        "project_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "assign this new session to a project (defaults workspace to the project root when omitted)"
+        }
+      }
+    },
+    "session/send": {
+      "fields": {
+        "project_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "assign a new session to a project (defaults workspace to the project root when omitted)"
+        }
+      }
+    },
+    "session/submit": {
+      "fields": {
+        "project_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "assign a new session to a project (defaults workspace to the project root when omitted)"
+        }
+      }
+    },
+    "session/list": {
+      "fields": {
+        "project_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "only sessions in this project id, or 'unassigned' for unassigned sessions"
+        }
+      }
+    },
+    "session/read": {
+      "reply": {
+        "project_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "the registered project this session belongs to, or null when unassigned"
+        }
+      }
+    }
+  }
+}

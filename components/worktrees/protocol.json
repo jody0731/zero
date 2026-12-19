@@ -1,0 +1,633 @@
+{
+  "rows": {
+    "git_state": {
+      "type": "object",
+      "description": "Git repository state snapshot for a workspace",
+      "properties": {
+        "head_sha": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "base_sha": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "branch": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "dirty": {
+          "type": "boolean"
+        },
+        "change_revision": {
+          "description": "Opaque revision of dirty paths and their observed file metadata.",
+          "type": "string"
+        },
+        "path_revisions": {
+          "description": "Live revisions keyed by slash-separated paths relative to the session workspace.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "changed_files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "start_head_sha": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "head_sha",
+        "base_sha",
+        "branch",
+        "dirty",
+        "changed_files"
+      ]
+    },
+    "worktree": {
+      "type": "object",
+      "description": "managed linked Git worktree attached to a session",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "branch": {
+          "type": "string"
+        },
+        "base_sha": {
+          "type": "string"
+        },
+        "repo_root": {
+          "type": "string"
+        },
+        "cleaned": {
+          "type": "boolean"
+        },
+        "cleaned_at": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "branch_kept": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "commits_ahead": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "path",
+        "branch",
+        "base_sha",
+        "repo_root",
+        "cleaned"
+      ]
+    }
+  },
+  "row_extensions": {
+    "session": {
+      "worktree": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/row.worktree"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "managed linked Git worktree for this session, or null"
+      }
+    }
+  },
+  "messages": {
+    "session/cleanup_worktree": {
+      "about": "Remove a session's managed linked Git worktree once the session is idle.",
+      "fields": {
+        "session": {
+          "type": "string",
+          "description": "a session's id"
+        },
+        "keep_branch": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "whether to preserve the Git branch ref after removing the checkout (defaults to true when commits exist ahead of base_sha, else false)"
+        },
+        "force": {
+          "type": "boolean",
+          "description": "when true, removes even an uncommitted dirty worktree"
+        },
+        "expected_seq": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "optimistic concurrency sequence check; aborts with status seq_advanced if the session advanced"
+        },
+        "source": {
+          "type": "string",
+          "description": "who sends it: a client's own name"
+        }
+      },
+      "required": [
+        "session"
+      ],
+      "reply": {
+        "session": {
+          "type": "string"
+        },
+        "cleaned": {
+          "type": "boolean"
+        },
+        "path": {
+          "type": "string"
+        },
+        "branch": {
+          "type": "string"
+        },
+        "branch_kept": {
+          "type": "boolean"
+        },
+        "commits_ahead": {
+          "type": "integer"
+        },
+        "status": {
+          "enum": [
+            "seq_advanced"
+          ]
+        },
+        "current_seq": {
+          "type": "integer"
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/record"
+          }
+        }
+      },
+      "changes": true,
+      "stamp_source": true
+    },
+    "workspace/checkout": {
+      "about": "Resolve the current session's checkout for a human workbench.",
+      "fields": {
+        "session": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session"
+      ],
+      "reply": {
+        "directory": {
+          "type": "string"
+        }
+      },
+      "changes": false,
+      "stamp_source": true
+    },
+    "workspace/tree": {
+      "about": "Page through regular files and folders in this checkout.",
+      "fields": {
+        "session": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "directory": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "after": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session",
+        "directory"
+      ],
+      "reply": {
+        "path": {
+          "type": "string"
+        },
+        "entries": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "directory": {
+                "type": "boolean"
+              },
+              "size_bytes": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "name",
+              "directory",
+              "size_bytes"
+            ]
+          }
+        },
+        "next_after": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "changes": false,
+      "stamp_source": true
+    },
+    "workspace/read": {
+      "about": "Preview one file and its revision for the workspace editor.",
+      "fields": {
+        "session": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "directory": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session",
+        "directory",
+        "path"
+      ],
+      "reply": {
+        "file": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string"
+            },
+            "size_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "revision": {
+              "type": "string"
+            },
+            "media_type": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "data": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "size_bytes",
+            "revision",
+            "media_type"
+          ]
+        }
+      },
+      "changes": false,
+      "stamp_source": true
+    },
+    "workspace/save": {
+      "about": "Replace UTF-8 text at the exact revision opened in the editor.",
+      "fields": {
+        "session": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "directory": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session",
+        "directory",
+        "path",
+        "revision",
+        "text"
+      ],
+      "reply": {
+        "revision": {
+          "type": "string"
+        },
+        "size_bytes": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "changes": true,
+      "stamp_source": true
+    },
+    "workspace/diff": {
+      "about": "List changes and inspect hunks in one Git comparison.",
+      "fields": {
+        "session": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "directory": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "after": {
+          "type": "string"
+        },
+        "view": {
+          "enum": [
+            "unstaged",
+            "staged",
+            "branch",
+            "turn",
+            "since_turn"
+          ]
+        },
+        "turn_seq": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "session",
+        "directory"
+      ],
+      "reply": {
+        "diff": {
+          "type": "object",
+          "properties": {
+            "files": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "next_after": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "path": {
+              "type": "string"
+            },
+            "revision": {
+              "type": "string"
+            },
+            "header": {
+              "type": "string"
+            },
+            "hunks": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "can_stage": {
+              "type": "boolean"
+            },
+            "revisions": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "files",
+            "next_after",
+            "path",
+            "revision",
+            "header",
+            "hunks",
+            "can_stage",
+            "revisions"
+          ]
+        }
+      },
+      "changes": false,
+      "stamp_source": true
+    },
+    "workspace/stage": {
+      "about": "Stage or unstage one current hunk, selected by revision and index.",
+      "fields": {
+        "session": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "directory": {
+          "type": "string"
+        },
+        "view": {
+          "enum": [
+            "unstaged",
+            "staged"
+          ]
+        },
+        "path": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "string"
+        },
+        "hunk": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "session",
+        "directory",
+        "view",
+        "path",
+        "revision",
+        "hunk"
+      ],
+      "reply": {
+        "staged": {
+          "type": "boolean"
+        }
+      },
+      "changes": true,
+      "stamp_source": true
+    }
+  },
+  "message_extensions": {
+    "session/start": {
+      "fields": {
+        "worktree": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "on a Git workspace, true creates an isolated linked Git worktree on branch zero/<id>, or a branch string creates/attaches that branch worktree"
+        }
+      }
+    },
+    "session/send": {
+      "fields": {
+        "worktree": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "on a new Git workspace session, true creates an isolated linked Git worktree on branch zero/<id>, or a branch string creates/attaches that branch worktree"
+        }
+      }
+    },
+    "session/submit": {
+      "fields": {
+        "worktree": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "on a new Git workspace session, true creates an isolated linked Git worktree on branch zero/<id>, or a branch string creates/attaches that branch worktree"
+        }
+      }
+    },
+    "session/read": {
+      "reply": {
+        "git_state": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/row.git_state"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "live Git repository state of the session workspace, or null for non-Git workspaces"
+        },
+        "git_state_error": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "diagnostic when probing a Git workspace failed, or null"
+        },
+        "worktree": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/row.worktree"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "managed linked Git worktree metadata for this session, or null"
+        }
+      }
+    }
+  }
+}

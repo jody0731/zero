@@ -1,0 +1,67 @@
+.run-view {
+  max-width: 740px; margin: 24px auto; color: var(--text); overflow-wrap: anywhere;
+  container-type: inline-size;
+}
+.run-header { display: flex; align-items: flex-start; flex-wrap: wrap; gap: 14px; margin-bottom: 26px; }
+.run-summary { min-width: 0; flex: 1 1 175px; }
+.session:has(.run-view) #session-status { display: none; }
+.run-kind, .run-view h3 { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 590; }
+.run-kind { font-size: 16px; min-height: 31px; white-space: nowrap; }
+.run-status { margin-left: 3px; border-radius: 12px; padding: 2px 9px; font-size: 11.5px;
+  background: color-mix(in srgb, var(--signal) 10%, transparent); color: var(--signal); }
+.run-actions button, .run-owner, .run-link, .run-result button, .step-agent {
+  display: inline-flex; gap: 6px; align-items: center; justify-content: center;
+  font-size: 12px; line-height: 1.55; padding: 6px 10px; max-width: 100%;
+}
+.run-owner { padding: 3px 0; color: var(--text-3); text-align: left; }
+.run-link { margin-block: 8px; }
+.run-actions button svg, .run-owner svg, .step-agent svg { flex: none; }
+.run-result, .run-log { margin-bottom: 24px; }
+.run-result { background: var(--panel); padding: 10px 16px 16px; border-radius: 13px; }
+.run-view h3 { margin: 0 0 8px; justify-content: space-between; }
+.run-result button { border-color: transparent; background: transparent; padding: 4px 6px; color: var(--text-2); }
+.run-view pre { white-space: pre-wrap; overflow: auto; overflow-wrap: anywhere; font-size: 12.5px; line-height: 1.6;
+  max-height: calc(32 * var(--vh)); margin: 0; scrollbar-gutter: stable; }
+.run-view .workscheme-output { max-height: calc(40 * var(--vh)); font-size: 13px; }
+.run-log ol { margin: 0; padding: 0; list-style: none; }
+.run-step {
+  display: flex; align-items: flex-start; gap: 12px; position: relative; padding-left: 21px;
+}
+.run-step:not(:last-child)::before {
+  content: ""; position: absolute; left: 5px; top: 23px; bottom: -14px; border-left: 1px solid var(--line);
+}
+.run-step::after {
+  content: ""; position: absolute; top: 16px; left: 2px; width: 7px; height: 7px; border-radius: 100%;
+  background: var(--signal);
+}
+.run-step[data-state="running"]::after { box-shadow: 0 0 0 4px color-mix(in srgb, var(--green) 14%, transparent); }
+.run-step.in-parallel { padding-left: 34px; }
+.run-step details { min-width: 0; flex: 1; container-type: inline-size; }
+.run-step summary { display: flex; align-items: center; min-height: 39px; font-size: 13px; }
+.run-step summary::before { order: 3; margin-left: 10px; }
+.run-step summary:hover .step-label { text-decoration: underline; text-underline-offset: 3px; }
+.step-label { flex: 1; min-width: 0; }
+.step-status { color: var(--text-3); font-size: 11.5px; font-variant-numeric: tabular-nums;
+  min-width: 60px; text-align: right; }
+.run-step:not([data-state="completed"]) .step-status { color: var(--signal); }
+.step-agent { margin-left: 8px; max-width: 43%; padding: 4px 9px; background: var(--panel); }
+.step-agent span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.step-receipt { padding-bottom: 10px; }
+.step-receipt pre, .run-inputs pre { padding: 12px; background: var(--panel); border-radius: 9px; margin: 7px 0; }
+.run-note, .run-answer { font-size: 12.5px; margin-left: 22px; color: var(--text-2); padding-block: 8px; }
+.run-answer p { white-space: pre-wrap; margin: 4px 0 0; }
+.run-inputs { border-top: 1px solid var(--line); padding: 16px 0; color: var(--text-2); font-size: 12.5px; }
+.run-inputs code { font-size: 11px; user-select: all; }
+@container viewport (max-width: 640px) {
+  .run-view { margin: 10px auto; }
+}
+@container (max-width: 390px) {
+  .run-summary { flex-basis: 100%; }
+  .run-header { gap: 8px; }
+}
+@container (max-width: 354px) {
+  .run-step summary:has(.step-agent:not([hidden])) {
+    display: grid; grid-template-columns: minmax(0, 1fr) auto auto; grid-template-rows: minmax(39px, auto) auto;
+  }
+  .step-agent { grid-column: 1 / -1; grid-row: 2; justify-self: start; max-width: 100%; margin: 0 0 8px; }
+}

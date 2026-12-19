@@ -1,0 +1,1350 @@
+{
+  "defs": {
+    "picker_models": {
+      "description": "Unique session-ready model names for this server, or null for automatic selection.",
+      "anyOf": [
+        {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "model_failure": {
+      "type": "object",
+      "description": "What happened on a model request, with structured provider details",
+      "required": [
+        "operation",
+        "server",
+        "server_title",
+        "next_action"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "operation": {
+          "enum": [
+            "generate_reply",
+            "test_model",
+            "compact_context"
+          ]
+        },
+        "server": {
+          "type": "string"
+        },
+        "server_title": {
+          "type": "string"
+        },
+        "http_status": {
+          "type": "integer"
+        },
+        "provider_code": {
+          "type": "string"
+        },
+        "provider_message": {
+          "type": "string"
+        },
+        "observation": {
+          "type": "string"
+        },
+        "next_action": {
+          "enum": [
+            "retry",
+            "fallback",
+            "stop"
+          ]
+        },
+        "fallback": {
+          "type": "string"
+        },
+        "reset_hint": {
+          "type": "string"
+        }
+      }
+    },
+    "utility_service": {
+      "type": "object",
+      "description": "One discovered utility capability service",
+      "required": [
+        "name",
+        "title",
+        "label",
+        "keyless"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "keyless": {
+          "type": "boolean"
+        },
+        "available": {
+          "type": "boolean"
+        },
+        "model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "utility_capability": {
+      "type": "object",
+      "description": "Available services for one utility capability",
+      "required": [
+        "capability",
+        "implemented",
+        "available",
+        "auto_service",
+        "services"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "capability": {
+          "enum": [
+            "search",
+            "stt",
+            "tts",
+            "image",
+            "video"
+          ]
+        },
+        "implemented": {
+          "type": "boolean"
+        },
+        "available": {
+          "type": "boolean"
+        },
+        "auto_service": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "services": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/utility_service"
+          }
+        }
+      }
+    },
+    "oauth_account": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "registration_id",
+        "account_label",
+        "signed_in",
+        "scopes_ok",
+        "inference_ready",
+        "server",
+        "active",
+        "disconnect_pending",
+        "revocation_status",
+        "revocation_error",
+        "agent_name_hint",
+        "client_id_prefix",
+        "storage_backend"
+      ],
+      "properties": {
+        "registration_id": {
+          "type": "string"
+        },
+        "account_label": {
+          "type": "string"
+        },
+        "signed_in": {
+          "type": "boolean"
+        },
+        "scopes_ok": {
+          "type": "boolean"
+        },
+        "inference_ready": {
+          "type": "boolean"
+        },
+        "server": {
+          "type": "string"
+        },
+        "active": {
+          "type": "boolean"
+        },
+        "disconnect_pending": {
+          "type": "boolean"
+        },
+        "revocation_status": {
+          "enum": [
+            "active",
+            "pending",
+            "revoked",
+            "local_only_forced",
+            "migrated"
+          ]
+        },
+        "revocation_error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "agent_name_hint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "client_id_prefix": {
+          "type": "string"
+        },
+        "storage_backend": {
+          "type": "string",
+          "enum": [
+            "keyring",
+            "local_file"
+          ]
+        }
+      }
+    }
+  },
+  "message_extensions": {
+    "session/send": {
+      "fields": {
+        "thinking_effort": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^\\S+$",
+              "not": {
+                "const": "model_default"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "A native effort or default. Null resets to default."
+        },
+        "stt_service": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "a new session's speech-to-text service setting"
+        },
+        "tts_service": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "a new session's text-to-speech service setting"
+        },
+        "image_service": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "a new session's image generation service setting"
+        },
+        "video_service": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "a new session's video generation service setting"
+        }
+      }
+    },
+    "session/submit": {
+      "fields": {
+        "thinking_effort": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^\\S+$",
+              "not": {
+                "const": "model_default"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "A native effort or default. Null resets to default."
+        },
+        "stt_service": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "a new session's speech-to-text service setting"
+        },
+        "tts_service": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "a new session's text-to-speech service setting"
+        },
+        "image_service": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "a new session's image generation service setting"
+        },
+        "video_service": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "a new session's video generation service setting"
+        }
+      }
+    },
+    "session/set": {
+      "fields": {
+        "thinking_effort": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^\\S+$",
+              "not": {
+                "const": "model_default"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "A native effort or default. Null resets to default."
+        },
+        "stt_service": {
+          "type": "string"
+        },
+        "tts_service": {
+          "type": "string"
+        },
+        "image_service": {
+          "type": "string"
+        },
+        "video_service": {
+          "type": "string"
+        }
+      }
+    },
+    "session/read": {
+      "reply": {
+        "runs_with": {
+          "type": "object",
+          "properties": {
+            "thinking_effort": {
+              "type": "string",
+              "pattern": "^\\S+$",
+              "not": {
+                "const": "model_default"
+              }
+            },
+            "stt_service": {
+              "type": "string"
+            },
+            "tts_service": {
+              "type": "string"
+            },
+            "image_service": {
+              "type": "string"
+            },
+            "video_service": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    }
+  },
+  "messages": {
+    "model/list": {
+      "about": "Every server the server can reach, with its models by the names a session takes, or why it lists none. Pass server for one directory, or cached to reuse directories already read for this connection.",
+      "fields": {
+        "server": {
+          "type": "string"
+        },
+        "cached": {
+          "type": "boolean"
+        }
+      },
+      "reply": {
+        "servers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "description": "server, title, complete models directory, picker suggestions, reasoning and saved model names, any resolved model_limits by model name, and an error if the read failed"
+        }
+      }
+    },
+    "model/picker/set": {
+      "about": "Save this server's display choices without changing the default or any session. An empty array hides all suggestions. Null restores automatic suggestions. Send the last saved list as previous to detect concurrent changes.",
+      "fields": {
+        "server": {
+          "type": "string"
+        },
+        "previous": {
+          "$ref": "#/$defs/picker_models"
+        },
+        "models": {
+          "$ref": "#/$defs/picker_models"
+        }
+      },
+      "required": [
+        "server",
+        "previous",
+        "models"
+      ],
+      "changes": true
+    },
+    "model/window": {
+      "about": "The selected model's effective context window, null if it is unknown. A connection can name its server and proposed API URL.",
+      "fields": {
+        "model": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "model"
+      ],
+      "reply": {
+        "url": {
+          "type": "string"
+        },
+        "context_window": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "source": {
+          "enum": [
+            "saved",
+            "endpoint",
+            "catalog",
+            "unknown"
+          ]
+        },
+        "automatic_window": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_input_tokens": {
+          "type": "integer"
+        },
+        "max_output_tokens": {
+          "type": "integer"
+        }
+      }
+    },
+    "model/window/set": {
+      "about": "Remember a context window for one model on its current endpoint, or reset a saved override when context_window is null.",
+      "fields": {
+        "model": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        },
+        "context_window": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "model",
+        "url",
+        "context_window"
+      ],
+      "changes": true
+    },
+    "model/features": {
+      "about": "Read a route's native thinking choices and recorded feature support. Pass tools for the tool-equipped route. Only test true runs bounded inference probes, optionally with a particular thinking effort.",
+      "fields": {
+        "model": {
+          "type": "string"
+        },
+        "test": {
+          "type": "boolean"
+        },
+        "cached_only": {
+          "type": "boolean"
+        },
+        "tools": {
+          "type": "boolean"
+        },
+        "thinking_effort": {
+          "type": "string",
+          "pattern": "^\\S+$",
+          "not": {
+            "const": "model_default"
+          }
+        }
+      },
+      "required": [
+        "model"
+      ],
+      "reply": {
+        "model": {
+          "type": "string"
+        },
+        "api": {
+          "type": "string"
+        },
+        "registration_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The OAuth account that supplied the evidence, or null for other servers."
+        },
+        "uses_oauth": {
+          "type": "boolean",
+          "description": "True when the model server authenticates via an OAuth account registration."
+        },
+        "measured_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "features": {
+          "type": "object",
+          "properties": {
+            "strict_json": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "json_mode": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "prefill_progress": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        "tools_error": {
+          "type": "string"
+        },
+        "thinking_effort": {
+          "type": "object",
+          "properties": {
+            "status": {
+              "enum": [
+                "verified_values",
+                "verified_none",
+                "unknown"
+              ]
+            },
+            "values": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^\\S+$",
+                "not": {
+                  "const": "model_default"
+                }
+              },
+              "uniqueItems": true
+            },
+            "thinking_toggle": {
+              "type": "boolean"
+            },
+            "tools": {
+              "type": "boolean"
+            },
+            "source": {
+              "enum": [
+                "server",
+                "catalog",
+                "probe",
+                "unknown"
+              ]
+            },
+            "exhaustive": {
+              "type": "boolean"
+            },
+            "evidence": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "boolean"
+              }
+            },
+            "default_supported": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "status",
+            "values",
+            "thinking_toggle",
+            "tools",
+            "source",
+            "exhaustive",
+            "evidence",
+            "default_supported"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "changes": true,
+      "timeout_seconds": 300
+    },
+    "model/utilities": {
+      "about": "Live discovery of eligible utility services (keyed servers plus keyless or local fallbacks) for search, speech-to-text, text-to-speech, image, and video capabilities without probing the network.",
+      "fields": {
+        "model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "optional model name to preview which service Auto resolves to"
+        }
+      },
+      "reply": {
+        "active_server": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "capabilities": {
+          "type": "object",
+          "required": [
+            "search_service",
+            "stt_service",
+            "tts_service",
+            "image_service",
+            "video_service"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "search_service": {
+              "$ref": "#/$defs/utility_capability"
+            },
+            "stt_service": {
+              "$ref": "#/$defs/utility_capability"
+            },
+            "tts_service": {
+              "$ref": "#/$defs/utility_capability"
+            },
+            "image_service": {
+              "$ref": "#/$defs/utility_capability"
+            },
+            "video_service": {
+              "$ref": "#/$defs/utility_capability"
+            }
+          }
+        }
+      }
+    },
+    "model/server/list": {
+      "about": "Model servers, setup options and local evidence about the default. Reading this list makes no inference request.",
+      "reply": {
+        "discovering": {
+          "type": "boolean"
+        },
+        "readiness": {
+          "type": "string",
+          "enum": [
+            "no_usable_route",
+            "routes_without_default",
+            "default_needs_repair",
+            "ready",
+            "temporarily_unverified"
+          ]
+        },
+        "servers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": true,
+            "properties": {
+              "location": {
+                "enum": ["cloud", "local", "ssh", "lan"]
+              },
+              "setup": {
+                "type": "string",
+                "enum": [
+                  "connected",
+                  "sign_in",
+                  "api_key",
+                  "local",
+                  "custom",
+                  "unverified"
+                ]
+              },
+              "auth": {
+                "type": "string"
+              },
+              "account": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/oauth_account"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "accounts": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/oauth_account"
+                }
+              },
+              "pending_login": {
+                "type": "object",
+                "properties": {
+                  "login_id": {
+                    "type": "string"
+                  },
+                  "auth_url": {
+                    "type": "string"
+                  },
+                  "redirect_uri": {
+                    "type": "string"
+                  },
+                  "expires_at": {
+                    "type": "string",
+                    "format": "date-time"
+                  },
+                  "flow": {
+                    "enum": [
+                      "pkce_loopback",
+                      "device_code"
+                    ]
+                  },
+                  "supports_manual_callback": {
+                    "type": "boolean"
+                  },
+                  "user_code": {
+                    "type": "string"
+                  },
+                  "verification_uri": {
+                    "type": "string"
+                  },
+                  "verification_uri_complete": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "interval_seconds": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
+                },
+                "required": [
+                  "login_id",
+                  "expires_at",
+                  "flow",
+                  "supports_manual_callback"
+                ],
+                "additionalProperties": false
+              },
+              "not_ready_reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "auth_title": {
+                "type": "string"
+              },
+              "auth_flow": {
+                "enum": [
+                  "pkce_loopback",
+                  "device_code"
+                ]
+              },
+              "storage_backend": {
+                "type": "string",
+                "enum": [
+                  "keyring",
+                  "local_file"
+                ]
+              }
+            }
+          },
+          "description": "name, title, url, api, api_title, key_state, needs_key, has_saved_key, model_prefix, user_added, in_catalog, context_window, models"
+        },
+        "default": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "default_server": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "the server the default model goes to"
+        },
+        "not_ready_reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "model/server/probe": {
+      "about": "List models on a saved server, a LAN or cloud API URL, or ssh://host[:ssh-port][/model-port]. A typed URL takes the typed key or none. A name alone uses its own URL and saved key.",
+      "fields": {
+        "name": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        },
+        "key": {
+          "type": "string"
+        }
+      },
+      "reply": {
+        "url": {
+          "type": "string"
+        },
+        "models": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "description": "id, context_window, any maximum input and output, whether it reports its window on load, and in_picker and recommended for a configured endpoint"
+        }
+      }
+    },
+    "model/server/connect": {
+      "about": "A server's model tested with a call of a few tokens, then saved: the key in the credential store, the server in models.toml; the first model connected becomes the default.",
+      "fields": {
+        "name": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        },
+        "key": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "context_window": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "title": {
+          "type": "string"
+        },
+        "default": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name",
+        "model"
+      ],
+      "reply": {
+        "model": {
+          "type": "string"
+        },
+        "default": {
+          "type": "boolean"
+        }
+      },
+      "changes": true,
+      "timeout_seconds": 90
+    },
+    "model/server/key/set": {
+      "about": "Save a key and read that server's model directory. A null key removes the saved value. A directory error accompanies a successful key save and can be retried with model/list.",
+      "fields": {
+        "name": {
+          "type": "string"
+        },
+        "key": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "key"
+      ],
+      "reply": {
+        "has_saved_key": {
+          "type": "boolean"
+        },
+        "directory": {
+          "type": "object",
+          "description": "a model/list server row"
+        }
+      },
+      "changes": true
+    },
+    "model/server/test": {
+      "about": "Send a short test call to a model on a configured server. The provider may charge for it.",
+      "fields": {
+        "name": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "model"
+      ],
+      "reply": {
+        "model": {
+          "type": "string"
+        }
+      },
+      "changes": true,
+      "timeout_seconds": 90
+    },
+    "model/server/disconnect": {
+      "about": "A server's key and the user's lines for it taken out.",
+      "fields": {
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "reply": {
+        "removed": {
+          "type": "string"
+        },
+        "default_unset": {
+          "type": "boolean"
+        }
+      },
+      "changes": true
+    },
+    "model/server/login_start": {
+      "about": "Begin a model server sign-in with a browser callback or a device code.",
+      "fields": {
+        "name": {
+          "type": "string"
+        },
+        "registration_id": {
+          "type": "string"
+        },
+        "new_account": {
+          "type": "boolean"
+        },
+        "replace": {
+          "type": "boolean",
+          "default": false,
+          "description": "Start over on any pending sign-in. With no account choice, keep its account selection."
+        },
+        "device_name": {
+          "type": "string"
+        }
+      },
+      "reply": {
+        "login_id": {
+          "type": "string"
+        },
+        "auth_url": {
+          "type": "string"
+        },
+        "redirect_uri": {
+          "type": "string"
+        },
+        "expires_at": {
+          "type": "string"
+        },
+        "flow": {
+          "enum": [
+            "pkce_loopback",
+            "device_code"
+          ]
+        },
+        "supports_manual_callback": {
+          "type": "boolean"
+        },
+        "user_code": {
+          "type": "string"
+        },
+        "verification_uri": {
+          "type": "string"
+        },
+        "verification_uri_complete": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "interval_seconds": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "changes": true
+    },
+    "model/server/login_status": {
+      "about": "Read a model sign-in attempt and the saved account statuses.",
+      "fields": {
+        "name": {
+          "type": "string"
+        },
+        "login_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "login_id"
+      ],
+      "reply": {
+        "login_id": {
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "pending",
+            "completed",
+            "failed",
+            "cancelled",
+            "expired"
+          ]
+        },
+        "login_error": {
+          "type": "string"
+        },
+        "account": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/oauth_account"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "accounts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/oauth_account"
+          }
+        }
+      }
+    },
+    "model/server/login_cancel": {
+      "about": "Cancel a model sign-in attempt.",
+      "fields": {
+        "name": {
+          "type": "string"
+        },
+        "login_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "login_id"
+      ],
+      "reply": {
+        "login_id": {
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "pending",
+            "completed",
+            "failed",
+            "cancelled",
+            "expired"
+          ]
+        },
+        "login_error": {
+          "type": "string"
+        },
+        "account": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/oauth_account"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "accounts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/oauth_account"
+          }
+        }
+      },
+      "changes": true
+    },
+    "model/server/logout": {
+      "about": "Disconnect an OAuth account and report whether the provider confirmed revocation.",
+      "fields": {
+        "name": {
+          "type": "string"
+        },
+        "registration_id": {
+          "type": "string"
+        },
+        "force_local": {
+          "type": "boolean"
+        }
+      },
+      "changes": true,
+      "reply": {
+        "revocation": {
+          "enum": [
+            "revoked",
+            "pending_remote_confirmation",
+            "local_only_forced"
+          ]
+        },
+        "account": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/oauth_account"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "accounts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/oauth_account"
+          }
+        }
+      }
+    },
+    "model/server/login_complete": {
+      "about": "Complete a pending browser sign-in with its loopback callback URL.",
+      "fields": {
+        "name": {
+          "type": "string"
+        },
+        "login_id": {
+          "type": "string"
+        },
+        "callback_url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "login_id",
+        "callback_url"
+      ],
+      "reply": {
+        "login_id": {
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "pending",
+            "completed",
+            "failed",
+            "cancelled",
+            "expired"
+          ]
+        },
+        "login_error": {
+          "type": "string"
+        }
+      },
+      "changes": true,
+      "timeout_seconds": 30
+    },
+    "model/server/account/list": {
+      "about": "List saved OAuth accounts, optionally for one model server.",
+      "fields": {
+        "name": {
+          "type": "string"
+        }
+      },
+      "reply": {
+        "accounts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/oauth_account"
+          }
+        }
+      }
+    },
+    "model/server/account/use": {
+      "about": "Make a signed-in OAuth account active for its model server.",
+      "fields": {
+        "name": {
+          "type": "string"
+        },
+        "registration_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "registration_id"
+      ],
+      "reply": {
+        "account": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/oauth_account"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "accounts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/oauth_account"
+          }
+        }
+      },
+      "changes": true
+    }
+  },
+  "commands": {
+    "/model": "the model and its thinking, from the next turn: /model NAME, or pick"
+  }
+}

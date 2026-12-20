@@ -1,0 +1,1366 @@
+{
+  "$defs": {
+    "entry": {
+      "additionalProperties": false,
+      "description": "A conversation entry. Nested entries inherit origin and time.",
+      "properties": {
+        "created_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "entries": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/entry"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "fields": {
+          "anyOf": [
+            {
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "id": {
+          "anyOf": [
+            {
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "links": {
+          "anyOf": [
+            {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "relation": {
+                    "pattern": "\\S",
+                    "type": "string"
+                  },
+                  "target_id": {
+                    "pattern": "\\S",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "relation",
+                  "target_id"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "origin": {
+          "anyOf": [
+            {
+              "enum": [
+                "user",
+                "system",
+                "model",
+                "tool"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "type": {
+          "pattern": "^[^/\\s]+/[^/\\s]+$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    "entry.timeline": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/entry"
+        },
+        {
+          "additionalProperties": true,
+          "properties": {
+            "created_at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "id": {
+              "pattern": "\\S",
+              "type": "string"
+            },
+            "origin": {
+              "enum": [
+                "user",
+                "system",
+                "model",
+                "tool"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "origin",
+            "created_at"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "model.features": {
+      "additionalProperties": false,
+      "description": "What a model honours of its API's features (thinking_off, thinking_on, strict_json, json_mode), as measured: each true or false, null where never measured. Measured now when none are kept or `test` is true, a few small calls to the model. With `cached_only`, read the route's declared or measured support with no model calls. Pass tools for choices on a normal tool-equipped turn.",
+      "properties": {
+        "cached_only": {
+          "type": "boolean"
+        },
+        "id": {
+          "description": "picked by the sender, new for each message; the same id sent again gets the first reply and runs nothing",
+          "maxLength": 200,
+          "minLength": 1,
+          "type": "string"
+        },
+        "message": {
+          "const": "model/features"
+        },
+        "model": {
+          "type": "string"
+        },
+        "protocol": {
+          "description": "the protocol the request is written in; omitted requests are read as 4 and refused by servers with OLDEST > 4",
+          "type": "integer"
+        },
+        "relayed": {
+          "description": "true when a relay (ZERO's HTTP door) forwards this request for an HTTP client; heeded only from the user's own client",
+          "type": "boolean"
+        },
+        "relayed_for_pid": {
+          "description": "the process a relay sends this for, where it can tell: the server checks it as it checks a socket's own peer; heeded only from the user's own client",
+          "minimum": 2,
+          "type": "integer"
+        },
+        "test": {
+          "type": "boolean"
+        },
+        "token": {
+          "description": "the user's token, the token file's text: needed where the socket can't tell who connects; a wrong one is refused",
+          "type": "string"
+        },
+        "tools": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "message",
+        "id",
+        "model"
+      ],
+      "type": "object",
+      "x-changes": true
+    },
+    "model.features.reply": {
+      "properties": {
+        "api": {
+          "type": "string"
+        },
+        "features": {
+          "type": "object"
+        },
+        "measured_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "model": {
+          "type": "string"
+        },
+        "ok": {
+          "const": true
+        },
+        "replayed": {
+          "description": "this id was sent before: the first reply again, and nothing ran",
+          "type": "boolean"
+        },
+        "thinking_efforts": {
+          "type": "object"
+        },
+        "tools_error": {
+          "type": "string"
+        },
+        "unknown_fields": {
+          "description": "the request's fields this server's protocol doesn't have, left out",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "ok"
+      ],
+      "type": "object"
+    },
+    "row.ask": {
+      "description": "a question waiting for the user's answer",
+      "properties": {
+        "about": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "what the ask is about, where its rule says it"
+        },
+        "choice_labels": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "each of `choices` (in its order) with the words the ask's box shows for it",
+          "type": "object"
+        },
+        "choices": {
+          "description": "its answers, as session/send's `choice` takes them",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "command": {
+          "description": "the call as the ask shows it",
+          "type": "string"
+        },
+        "created_at": {
+          "type": "number"
+        },
+        "id": {
+          "description": "the ask's id: session/send's reply_to",
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "permission",
+            "question",
+            "secret"
+          ],
+          "type": "string"
+        },
+        "reason": {
+          "description": "the reason the user reads ('' for none)",
+          "type": "string"
+        },
+        "tool": {
+          "type": "string"
+        },
+        "why": {
+          "description": "the rule's words with the reason, as the models read them",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "row.mode": {
+      "description": "one of the modes a session runs in",
+      "properties": {
+        "about": {
+          "description": "its sandbox and who answers its asks, in a line",
+          "type": "string"
+        },
+        "in_cycle": {
+          "description": "a key that steps through the modes lands on it (false: chosen by its name only)",
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "server.hello": {
+      "additionalProperties": false,
+      "description": "The server's versions and what keeps it busy; a client's first look.",
+      "properties": {
+        "message": {
+          "const": "server/hello"
+        },
+        "protocol": {
+          "description": "the client's protocol; the server answers in it, from the oldest it reads to its own",
+          "type": "integer"
+        },
+        "relayed": {
+          "description": "true when a relay (ZERO's HTTP door) forwards this request for an HTTP client; heeded only from the user's own client",
+          "type": "boolean"
+        },
+        "relayed_for_pid": {
+          "description": "the process a relay sends this for, where it can tell: the server checks it as it checks a socket's own peer; heeded only from the user's own client",
+          "minimum": 2,
+          "type": "integer"
+        },
+        "token": {
+          "description": "the user's token, the token file's text: needed where the socket can't tell who connects; a wrong one is refused",
+          "type": "string"
+        }
+      },
+      "required": [
+        "message"
+      ],
+      "type": "object",
+      "x-changes": false
+    },
+    "server.hello.reply": {
+      "properties": {
+        "build": {
+          "type": "string"
+        },
+        "busy_with": {
+          "additionalProperties": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "description": "what keeps the server up, by kind (turns, queued, jobs), each the ids it names",
+          "type": "object"
+        },
+        "commands": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "default_model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "features": {
+          "description": "optional capabilities this server supports within the current protocol",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "init_request": {
+          "type": "string"
+        },
+        "last_session": {
+          "anyOf": [
+            {
+              "description": "a session's id",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "mode": {
+          "type": "string"
+        },
+        "model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "modes": {
+          "description": "the modes, least to most permissive",
+          "items": {
+            "$ref": "#/$defs/row.mode"
+          },
+          "type": "array"
+        },
+        "ok": {
+          "const": true
+        },
+        "pid": {
+          "type": "integer"
+        },
+        "protocol": {
+          "description": "the protocol this reply is in: the client's, or the server's own when the client's is newer",
+          "type": "integer"
+        },
+        "server_protocol": {
+          "description": "the newest protocol the server speaks",
+          "type": "integer"
+        },
+        "started_at": {
+          "type": "number"
+        },
+        "unknown_fields": {
+          "description": "the request's fields this server's protocol doesn't have, left out",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "version": {
+          "description": "ZERO's release the server runs",
+          "type": "string"
+        }
+      },
+      "required": [
+        "ok"
+      ],
+      "type": "object"
+    },
+    "session.read": {
+      "additionalProperties": false,
+      "description": "A session's records: those after a seq, or the newest `limit` (null: all; 0: none), before `before`; and what its next turn runs with.",
+      "properties": {
+        "after": {
+          "type": "integer"
+        },
+        "before": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "limit": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "message": {
+          "const": "session/read"
+        },
+        "protocol": {
+          "description": "the protocol the request is written in; omitted requests are read as 4 and refused by servers with OLDEST > 4",
+          "type": "integer"
+        },
+        "relayed": {
+          "description": "true when a relay (ZERO's HTTP door) forwards this request for an HTTP client; heeded only from the user's own client",
+          "type": "boolean"
+        },
+        "relayed_for_pid": {
+          "description": "the process a relay sends this for, where it can tell: the server checks it as it checks a socket's own peer; heeded only from the user's own client",
+          "minimum": 2,
+          "type": "integer"
+        },
+        "session": {
+          "description": "a session's id",
+          "type": "string"
+        },
+        "token": {
+          "description": "the user's token, the token file's text: needed where the socket can't tell who connects; a wrong one is refused",
+          "type": "string"
+        }
+      },
+      "required": [
+        "message",
+        "session"
+      ],
+      "type": "object",
+      "x-changes": false
+    },
+    "session.read.reply": {
+      "properties": {
+        "context": {
+          "anyOf": [
+            {
+              "description": "the context's tokens as the latest call saw them or a compaction left them, the line it is kept under, and the share of that call's prompt the cache served",
+              "properties": {
+                "cached_share": {
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "line": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "tokens": {
+                  "type": "integer"
+                }
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "earlier_count": {
+          "type": "integer"
+        },
+        "ok": {
+          "const": true
+        },
+        "records": {
+          "description": "the log's records",
+          "items": {
+            "description": "a record of a session's log as a native timeline Entry",
+            "properties": {
+              "audience": {
+                "description": "model: internal context, not shown in a person's conversation",
+                "type": "string"
+              },
+              "call_summaries": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "description": "each of its tool calls by id, as an ask shows it",
+                "type": "object"
+              },
+              "entry": {
+                "$ref": "#/$defs/entry.timeline"
+              },
+              "notice_source": {
+                "description": "what sent this notice; it is not a person's message",
+                "type": "string"
+              },
+              "parent": {
+                "description": "the seq a rewind returns to",
+                "type": "integer"
+              },
+              "sender_name": {
+                "type": "string"
+              },
+              "seq": {
+                "description": "its place in the session's log",
+                "type": "integer"
+              },
+              "time": {
+                "description": "when it was written (ISO 8601, with its offset)",
+                "type": "string"
+              }
+            },
+            "required": [
+              "seq",
+              "time",
+              "entry"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "runs_with": {
+          "description": "what a session's next turn runs with",
+          "properties": {
+            "auto_speak": {
+              "enum": [
+                "off",
+                "on"
+              ]
+            },
+            "image_service": {
+              "type": "string"
+            },
+            "judge_model": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "null: the session's own model"
+            },
+            "judge_thinking_effort": {
+              "type": "string"
+            },
+            "mode": {
+              "type": "string"
+            },
+            "model": {
+              "type": "string"
+            },
+            "search_service": {
+              "type": "string"
+            },
+            "stt_service": {
+              "type": "string"
+            },
+            "thinking_effort": {
+              "type": "string"
+            },
+            "tts_service": {
+              "type": "string"
+            },
+            "video_service": {
+              "type": "string"
+            },
+            "workspace": {
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "unknown_fields": {
+          "description": "the request's fields this server's protocol doesn't have, left out",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "ok"
+      ],
+      "type": "object"
+    },
+    "session.send": {
+      "additionalProperties": false,
+      "description": "Start a session or send with a legacy client. While a question is open, this message requires its reply_to id.",
+      "properties": {
+        "auto_speak": {
+          "anyOf": [
+            {
+              "enum": [
+                "off",
+                "on"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "a new session's auto-speak replies setting"
+        },
+        "choice": {
+          "description": "one of the open ask's `choices`, as picked at its box",
+          "type": "string"
+        },
+        "id": {
+          "description": "picked by the sender, new for each message; the same id sent again gets the first reply and runs nothing",
+          "maxLength": 200,
+          "minLength": 1,
+          "type": "string"
+        },
+        "image_service": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "a new session's image generation service setting"
+        },
+        "message": {
+          "const": "session/send"
+        },
+        "mode": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "protocol": {
+          "description": "the protocol the request is written in; omitted requests are read as 4 and refused by servers with OLDEST > 4",
+          "type": "integer"
+        },
+        "relayed": {
+          "description": "true when a relay (ZERO's HTTP door) forwards this request for an HTTP client; heeded only from the user's own client",
+          "type": "boolean"
+        },
+        "relayed_for_pid": {
+          "description": "the process a relay sends this for, where it can tell: the server checks it as it checks a socket's own peer; heeded only from the user's own client",
+          "minimum": 2,
+          "type": "integer"
+        },
+        "reply_to": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "the open ask's id: this text answers it"
+        },
+        "rounds": {
+          "description": "the message is to be worked on in rounds: ZERO is told, and its estimate goes to the user",
+          "type": "boolean"
+        },
+        "search_service": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "a new session's web search service setting"
+        },
+        "session": {
+          "anyOf": [
+            {
+              "description": "a session's id",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "source": {
+          "description": "who sends it: a client's own name",
+          "type": "string"
+        },
+        "stt_service": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "a new session's speech-to-text service setting"
+        },
+        "text": {
+          "type": "string"
+        },
+        "thinking_effort": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "a new session's thinking effort: off, low, high or max"
+        },
+        "title": {
+          "description": "initial title for a new session",
+          "type": "string"
+        },
+        "token": {
+          "description": "the user's token, the token file's text: needed where the socket can't tell who connects; a wrong one is refused",
+          "type": "string"
+        },
+        "tts_service": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "a new session's text-to-speech service setting"
+        },
+        "video_service": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "a new session's video generation service setting"
+        },
+        "when_busy": {
+          "enum": [
+            "steer",
+            "queue"
+          ]
+        },
+        "workspace": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "a new session's folder"
+        }
+      },
+      "required": [
+        "message",
+        "id",
+        "text",
+        "source"
+      ],
+      "type": "object",
+      "x-changes": true
+    },
+    "session.send.reply": {
+      "properties": {
+        "admitted": {
+          "description": "false: this id was sent before and its message is already in",
+          "type": "boolean"
+        },
+        "handled_as": {
+          "enum": [
+            "started",
+            "steered",
+            "queued",
+            "reply"
+          ]
+        },
+        "ok": {
+          "const": true
+        },
+        "replayed": {
+          "description": "this id was sent before: the first reply again, and nothing ran",
+          "type": "boolean"
+        },
+        "session": {
+          "description": "a session's id",
+          "type": "string"
+        },
+        "unknown_fields": {
+          "description": "the request's fields this server's protocol doesn't have, left out",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "ok"
+      ],
+      "type": "object"
+    },
+    "session.set": {
+      "additionalProperties": false,
+      "description": "Change a session's mode, model, workspace, thinking effort or judge from its next turn.",
+      "properties": {
+        "auto_speak": {
+          "enum": [
+            "off",
+            "on"
+          ]
+        },
+        "id": {
+          "description": "picked by the sender, new for each message; the same id sent again gets the first reply and runs nothing",
+          "maxLength": 200,
+          "minLength": 1,
+          "type": "string"
+        },
+        "image_service": {
+          "type": "string"
+        },
+        "judge_model": {
+          "description": "empty: the session's own model",
+          "type": "string"
+        },
+        "judge_thinking_effort": {
+          "type": "string"
+        },
+        "message": {
+          "const": "session/set"
+        },
+        "mode": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "protocol": {
+          "description": "the protocol the request is written in; omitted requests are read as 4 and refused by servers with OLDEST > 4",
+          "type": "integer"
+        },
+        "relayed": {
+          "description": "true when a relay (ZERO's HTTP door) forwards this request for an HTTP client; heeded only from the user's own client",
+          "type": "boolean"
+        },
+        "relayed_for_pid": {
+          "description": "the process a relay sends this for, where it can tell: the server checks it as it checks a socket's own peer; heeded only from the user's own client",
+          "minimum": 2,
+          "type": "integer"
+        },
+        "search_service": {
+          "type": "string"
+        },
+        "session": {
+          "description": "a session's id",
+          "type": "string"
+        },
+        "stt_service": {
+          "type": "string"
+        },
+        "thinking_effort": {
+          "type": "string"
+        },
+        "token": {
+          "description": "the user's token, the token file's text: needed where the socket can't tell who connects; a wrong one is refused",
+          "type": "string"
+        },
+        "tts_service": {
+          "type": "string"
+        },
+        "video_service": {
+          "type": "string"
+        },
+        "workspace": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "message",
+        "id",
+        "session"
+      ],
+      "type": "object",
+      "x-changes": true
+    },
+    "session.set.reply": {
+      "properties": {
+        "next_turn": {
+          "description": "a running or waiting turn holds the old values",
+          "type": "boolean"
+        },
+        "ok": {
+          "const": true
+        },
+        "replayed": {
+          "description": "this id was sent before: the first reply again, and nothing ran",
+          "type": "boolean"
+        },
+        "set": {
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "description": "what was set, by name",
+          "type": "object"
+        },
+        "unknown_fields": {
+          "description": "the request's fields this server's protocol doesn't have, left out",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "ok"
+      ],
+      "type": "object"
+    },
+    "session.watch": {
+      "additionalProperties": false,
+      "description": "A session's records after a seq, then each new one as it comes.",
+      "properties": {
+        "after": {
+          "type": "integer"
+        },
+        "keeps_server_up": {
+          "description": "false: this watch doesn't keep the server up; when the server leaves idle the watch ends with bye \"idle\" (default true)",
+          "type": "boolean"
+        },
+        "limit": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "message": {
+          "const": "session/watch"
+        },
+        "protocol": {
+          "description": "the protocol the request is written in; omitted requests are read as 4 and refused by servers with OLDEST > 4",
+          "type": "integer"
+        },
+        "relayed": {
+          "description": "true when a relay (ZERO's HTTP door) forwards this request for an HTTP client; heeded only from the user's own client",
+          "type": "boolean"
+        },
+        "relayed_for_pid": {
+          "description": "the process a relay sends this for, where it can tell: the server checks it as it checks a socket's own peer; heeded only from the user's own client",
+          "minimum": 2,
+          "type": "integer"
+        },
+        "session": {
+          "description": "a session's id",
+          "type": "string"
+        },
+        "token": {
+          "description": "the user's token, the token file's text: needed where the socket can't tell who connects; a wrong one is refused",
+          "type": "string"
+        }
+      },
+      "required": [
+        "message",
+        "session"
+      ],
+      "type": "object",
+      "x-changes": false
+    },
+    "session.watch.event": {
+      "description": "one event a line, until a bye",
+      "properties": {
+        "bye": {
+          "type": "string"
+        },
+        "context": {
+          "anyOf": [
+            {
+              "description": "the context's tokens as the latest call saw them or a compaction left them, the line it is kept under, and the share of that call's prompt the cache served",
+              "properties": {
+                "cached_share": {
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "line": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "tokens": {
+                  "type": "integer"
+                }
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "draft": {
+          "description": "the current model step as it streams",
+          "properties": {
+            "calls": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "reasoning": {
+              "type": "integer"
+            },
+            "step": {
+              "type": "integer"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "earlier_count": {
+          "type": "integer"
+        },
+        "record": {
+          "description": "a record of a session's log as a native timeline Entry",
+          "properties": {
+            "audience": {
+              "description": "model: internal context, not shown in a person's conversation",
+              "type": "string"
+            },
+            "call_summaries": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "description": "each of its tool calls by id, as an ask shows it",
+              "type": "object"
+            },
+            "entry": {
+              "$ref": "#/$defs/entry.timeline"
+            },
+            "notice_source": {
+              "description": "what sent this notice; it is not a person's message",
+              "type": "string"
+            },
+            "parent": {
+              "description": "the seq a rewind returns to",
+              "type": "integer"
+            },
+            "sender_name": {
+              "type": "string"
+            },
+            "seq": {
+              "description": "its place in the session's log",
+              "type": "integer"
+            },
+            "time": {
+              "description": "when it was written (ISO 8601, with its offset)",
+              "type": "string"
+            }
+          },
+          "required": [
+            "seq",
+            "time",
+            "entry"
+          ],
+          "type": "object"
+        },
+        "settled": {
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "description": "nothing more happens on its own: the open ask, and what still runs on its own by kind, as each part names it (the jobs' and the subagents' ids, work in rounds in a line)",
+          "properties": {
+            "ask": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/row.ask"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "withdrawn": {
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "setting.list": {
+      "additionalProperties": false,
+      "description": "ZERO's settings, each with its value, and what is wrong with config.toml (null: nothing).",
+      "properties": {
+        "message": {
+          "const": "setting/list"
+        },
+        "protocol": {
+          "description": "the protocol the request is written in; omitted requests are read as 4 and refused by servers with OLDEST > 4",
+          "type": "integer"
+        },
+        "relayed": {
+          "description": "true when a relay (ZERO's HTTP door) forwards this request for an HTTP client; heeded only from the user's own client",
+          "type": "boolean"
+        },
+        "relayed_for_pid": {
+          "description": "the process a relay sends this for, where it can tell: the server checks it as it checks a socket's own peer; heeded only from the user's own client",
+          "minimum": 2,
+          "type": "integer"
+        },
+        "token": {
+          "description": "the user's token, the token file's text: needed where the socket can't tell who connects; a wrong one is refused",
+          "type": "string"
+        }
+      },
+      "required": [
+        "message"
+      ],
+      "type": "object",
+      "x-changes": false
+    },
+    "setting.list.reply": {
+      "properties": {
+        "error": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ok": {
+          "const": true
+        },
+        "settings": {
+          "description": "name, group, label, default, kind, choices, minimum, unset_means, shown, needs, runs_on, value",
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "unknown_fields": {
+          "description": "the request's fields this server's protocol doesn't have, left out",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "ok"
+      ],
+      "type": "object"
+    },
+    "setting.set": {
+      "additionalProperties": false,
+      "description": "Write one of ZERO's settings to config.toml (an app's own table, the full screen's [tui], is the app's).",
+      "properties": {
+        "id": {
+          "description": "picked by the sender, new for each message; the same id sent again gets the first reply and runs nothing",
+          "maxLength": 200,
+          "minLength": 1,
+          "type": "string"
+        },
+        "message": {
+          "const": "setting/set"
+        },
+        "name": {
+          "type": "string"
+        },
+        "protocol": {
+          "description": "the protocol the request is written in; omitted requests are read as 4 and refused by servers with OLDEST > 4",
+          "type": "integer"
+        },
+        "relayed": {
+          "description": "true when a relay (ZERO's HTTP door) forwards this request for an HTTP client; heeded only from the user's own client",
+          "type": "boolean"
+        },
+        "relayed_for_pid": {
+          "description": "the process a relay sends this for, where it can tell: the server checks it as it checks a socket's own peer; heeded only from the user's own client",
+          "minimum": 2,
+          "type": "integer"
+        },
+        "token": {
+          "description": "the user's token, the token file's text: needed where the socket can't tell who connects; a wrong one is refused",
+          "type": "string"
+        },
+        "value": {}
+      },
+      "required": [
+        "message",
+        "id",
+        "name",
+        "value"
+      ],
+      "type": "object",
+      "x-changes": true
+    },
+    "setting.set.reply": {
+      "properties": {
+        "ok": {
+          "const": true
+        },
+        "replayed": {
+          "description": "this id was sent before: the first reply again, and nothing ran",
+          "type": "boolean"
+        },
+        "set": {
+          "type": "object"
+        },
+        "unknown_fields": {
+          "description": "the request's fields this server's protocol doesn't have, left out",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "ok"
+      ],
+      "type": "object"
+    }
+  }
+}

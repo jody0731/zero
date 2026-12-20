@@ -18,9 +18,13 @@ REQUIRED_FEATURES = ("interactive_terminal", "updates")
 RELEASE_HEADING = re.compile(r"(?m)^## (\d+(?:\.\d+)*)\b")
 # ZERO's folder
 ROOT = Path(__file__).resolve().parents[1]
-# What stays on the development side: the tests and evals, and the records of
-# how the generation was built
-LEFT_OUT = ("dev", "DESIGN.md", "CHANGES.md")
+# Development directories and files, relative to the checkout root.
+LEFT_OUT = ("dev", "DESIGN.md", "CHANGES.md", "AGENTS.md", ".github/workflows/zero-native.yml")
+
+
+def development_only(relative):
+    path = Path(relative)
+    return path.parts[0] in LEFT_OUT or path.as_posix() in LEFT_OUT
 
 
 def manifest(root, name):
@@ -33,7 +37,7 @@ def manifest(root, name):
         relative = Path(text)
         if (not relative.parts or relative.anchor or ".." in relative.parts
                 or "\\" in text or ":" in text or relative.as_posix() != text
-                or relative.parts[0] in LEFT_OUT):
+                or development_only(relative)):
             raise ValueError(f"Bad path {text!r} in {inventory}")
     return names
 

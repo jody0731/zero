@@ -281,8 +281,6 @@ def repository_hash(root):
     digest = hashlib.sha256()
     for relative in version.shipped_files(root):
         path = root / relative
-        if relative.parts[0] == ".github" and root.parts[-3:] == ("agents", "zero", "src"):
-            path = root.parents[2] / relative
         digest.update(relative.as_posix().encode("utf-8") + b"\0"
                       + bytes.fromhex(install_folder.digest(path)))
     return digest.hexdigest()

@@ -1,0 +1,63 @@
+[
+  {
+    "type": "future/imported_report",
+    "id": "report",
+    "origin": "system",
+    "created_at": "2026-11-21T09:00:00-05:00",
+    "links": [],
+    "fields": {
+      "text": "The inspection report arrived.",
+      "unfamiliar": [
+        null,
+        true,
+        4.5,
+        {
+          "type": "fictional/value",
+          "origin": "user"
+        }
+      ]
+    },
+    "entries": [
+      {
+        "type": "future/summary",
+        "id": null,
+        "fields": {
+          "text": "Two records match."
+        }
+      },
+      {
+        "type": "future/evidence",
+        "origin": "tool",
+        "created_at": null,
+        "fields": {
+          "text": "Imported text.",
+          "labels": {
+            "confirmed": false
+          }
+        }
+      }
+    ]
+  },
+  {
+    "type": "chat/user_message",
+    "id": "attachment",
+    "origin": "user",
+    "created_at": "2026-11-21T09:00:04-05:00",
+    "fields": {
+      "text": "Compare that report with this note."
+    },
+    "entries": [
+      {
+        "type": "future/note",
+        "origin": "tool",
+        "fields": {
+          "text": "Named attachment.",
+          "tags": [
+            "inventory",
+            "archive"
+          ]
+        }
+      }
+    ]
+  }
+]

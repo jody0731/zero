@@ -1,0 +1,164 @@
+[
+  {
+    "type": "sessions/system_prompt",
+    "id": "instructions",
+    "origin": "system",
+    "created_at": "2026-11-21T09:00:00-05:00",
+    "fields": {
+      "text": "Help compare the inventory files."
+    }
+  },
+  {
+    "type": "chat/user_message",
+    "id": "question",
+    "origin": "user",
+    "created_at": "2026-11-21T09:00:01-05:00",
+    "fields": {
+      "text": "Compare the inventory and manifests.",
+      "source": "cli"
+    }
+  },
+  {
+    "type": "chat/assistant_reply",
+    "id": "batch",
+    "origin": "model",
+    "created_at": "2026-11-21T09:00:02-05:00",
+    "entries": [
+      {
+        "type": "chat/reasoning",
+        "fields": {
+          "text": "Read both inventories."
+        }
+      },
+      {
+        "type": "chat/text",
+        "fields": {
+          "text": "I’ll read both files first."
+        }
+      },
+      {
+        "type": "tools/call",
+        "id": "read-inventory",
+        "fields": {
+          "call_id": "first",
+          "name": "read",
+          "arguments": "{\"path\":\"inventory\"}"
+        }
+      },
+      {
+        "type": "tools/call",
+        "id": "read-manifest",
+        "fields": {
+          "call_id": "second",
+          "name": "read",
+          "arguments": "{\"path\":\"manifest\"}"
+        }
+      },
+      {
+        "type": "model/provider_item",
+        "fields": {
+          "route": "original",
+          "kind": "response_item",
+          "item": {
+            "type": "reasoning",
+            "id": "rs_fixture",
+            "summary": [],
+            "encrypted_content": "opaque-continuation"
+          }
+        }
+      },
+      {
+        "type": "model/provider_item",
+        "fields": {
+          "route": "original",
+          "kind": "reasoning_detail",
+          "item": {
+            "type": "reasoning.encrypted",
+            "data": "opaque-chat"
+          }
+        }
+      }
+    ]
+  },
+  {
+    "type": "tools/result",
+    "id": "inventory-returned",
+    "origin": "tool",
+    "created_at": "2026-11-21T09:00:03-05:00",
+    "links": [
+      {
+        "relation": "answers",
+        "target_id": "read-inventory"
+      }
+    ],
+    "fields": {
+      "result": "Inventory lists three crates.",
+      "ran": true
+    }
+  },
+  {
+    "type": "chat/user_message",
+    "id": "steer",
+    "origin": "user",
+    "created_at": "2026-11-21T09:00:04-05:00",
+    "fields": {
+      "text": "Count the damaged crates separately.",
+      "source": "cli",
+      "mid_turn": true
+    }
+  },
+  {
+    "type": "sessions/fork_note",
+    "id": "fork",
+    "origin": "system",
+    "created_at": "2026-11-21T09:00:05-05:00",
+    "links": [
+      {
+        "relation": "forked_from",
+        "target_id": "batch"
+      }
+    ],
+    "fields": {
+      "text": "This branch continues at the inventory review."
+    }
+  },
+  {
+    "type": "context/compaction_handoff",
+    "id": "handoff",
+    "origin": "system",
+    "created_at": "2026-11-21T09:00:06-05:00",
+    "fields": {
+      "summary": "The manifest is still needed to compare counts."
+    }
+  },
+  {
+    "type": "tools/result",
+    "id": "manifest-returned",
+    "origin": "tool",
+    "created_at": "2026-11-21T09:00:07-05:00",
+    "links": [
+      {
+        "relation": "answers",
+        "target_id": "second"
+      }
+    ],
+    "fields": {
+      "result": "Manifest lists one damaged crate.",
+      "ran": true
+    }
+  },
+  {
+    "type": "chat/assistant_reply",
+    "id": "answer",
+    "origin": "model",
+    "created_at": "2026-11-21T09:00:08-05:00",
+    "entries": [
+      {
+        "type": "chat/text",
+        "fields": {
+          "text": "Three crates, one damaged."
+        }
+      }
+    ]
+  }
+]

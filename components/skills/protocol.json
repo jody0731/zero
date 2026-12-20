@@ -1,0 +1,135 @@
+{
+  "messages": {
+    "skills/list": {
+      "about": "List skills available to start in a session or workspace.",
+      "fields": {
+        "session": {
+          "type": "string",
+          "description": "a session's id"
+        },
+        "workspace": {
+          "type": "string",
+          "description": "the workspace for a new session"
+        }
+      },
+      "reply": {
+        "notes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "skills": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "description": {
+                "type": "string"
+              },
+              "found_in": {
+                "enum": [
+                  "project",
+                  "zero",
+                  "user",
+                  "builtin"
+                ]
+              },
+              "user_only": {
+                "type": "boolean"
+              },
+              "collides_with_command": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "name",
+              "description",
+              "found_in",
+              "user_only",
+              "collides_with_command"
+            ],
+            "additionalProperties": false
+          }
+        }
+      }
+    },
+    "skills/orchestration/list": {
+      "about": "List the orchestration skills available in a workspace and read a named skill.",
+      "fields": {
+        "source": {
+          "type": "string"
+        },
+        "workspace": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "reply": {
+        "skills": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        },
+        "workspace": {
+          "type": "string"
+        }
+      },
+      "stamp_source": true
+    },
+    "skills/orchestration/save": {
+      "about": "Save a personal or project orchestration skill at the reviewed revision.",
+      "fields": {
+        "source": {
+          "type": "string"
+        },
+        "workspace": {
+          "type": "string"
+        },
+        "scope": {
+          "enum": [
+            "project",
+            "user"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "instructions": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "scope",
+        "name",
+        "workspace",
+        "description",
+        "instructions",
+        "revision"
+      ],
+      "changes": true,
+      "stamp_source": true,
+      "reply": {
+        "path": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

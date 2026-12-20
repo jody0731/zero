@@ -1,0 +1,167 @@
+{
+  "messages": {
+    "board/command": {
+      "about": "Open a board, append a post or read a page.",
+      "fields": {
+        "action": {
+          "enum": [
+            "open",
+            "post",
+            "read"
+          ]
+        },
+        "board_id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "members": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "text": {
+          "type": "string"
+        },
+        "since_seq": {
+          "type": "integer"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500
+        },
+        "source": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "reply": {
+        "board": {
+          "type": "object",
+          "additionalProperties": true
+        }
+      },
+      "changes": true,
+      "stamp_source": true,
+      "timeout_seconds": 30
+    },
+    "board/feed": {
+      "about": "Inspect a board in one agent tree without joining or advancing a cursor.",
+      "fields": {
+        "source": {
+          "type": "string"
+        },
+        "session": {
+          "type": "string"
+        },
+        "board_id": {
+          "type": "string"
+        },
+        "before_seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        }
+      },
+      "required": [
+        "session"
+      ],
+      "reply": {
+        "boards": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "board_id": {
+                "type": "string"
+              },
+              "seq": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "name": {
+                "type": "string"
+              },
+              "members": {
+                "type": "array",
+                "items": {
+                  "description": "Session ID for an agent, user for the human, or a caller handle.",
+                  "type": "string"
+                }
+              }
+            },
+            "required": [
+              "board_id",
+              "seq",
+              "name",
+              "members"
+            ]
+          }
+        },
+        "board_id": {
+          "type": "string"
+        },
+        "can_post": {
+          "type": "boolean"
+        },
+        "has_earlier": {
+          "type": "boolean"
+        },
+        "posts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "board_id": {
+                "type": "string"
+              },
+              "seq": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "author": {
+                "description": "The author's identifier from members.",
+                "type": "string"
+              },
+              "text": {
+                "type": "string"
+              },
+              "mentions": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": [
+              "board_id",
+              "seq",
+              "author",
+              "text",
+              "mentions"
+            ]
+          }
+        }
+      },
+      "stamp_source": true
+    }
+  },
+  "row_extensions": {
+    "session": {
+      "board_revision": {
+        "type": "integer",
+        "minimum": 0,
+        "description": "Board memberships and last post sequences for activity tracking."
+      }
+    }
+  }
+}

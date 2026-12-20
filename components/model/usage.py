@@ -1,4 +1,4 @@
-"""Normalize per-modality input token usage across model API responses."""
+"""Normalize optional token counts and modality breakdowns across model APIs."""
 
 from collections.abc import Mapping
 
@@ -49,6 +49,12 @@ def _field_of(obj, key):
     if isinstance(extra, Mapping):
         return extra.get(key)
     return None
+
+
+def optional_token_count(source, key):
+    """Default only missing or null breakdowns within reported usage to zero."""
+    count = _field_of(source, key)
+    return 0 if count is None else count
 
 
 def _add_counts(totals, raw):

@@ -1,103 +1,108 @@
-"""read_skill: a skill's instructions in full, by the name the system message
-lists it under (the standard's guide: a tool that reads it, where a plain
-file read would do, so the text comes marked). Its SKILL.md is read as it
-stands, its frontmatter left out, between <skill> tags that say whose it is
-and where its folder is; after them, what its author says it needs, and its
-files, named, not read. A skill installed since the system message was
-written is found too. The text is never cleared to make room (core/tools.py,
-`never_cleared`): the standard's guide keeps a skill's instructions out of
-pruning, as a session goes on following them.
-"""
+"""Discover, read, and write skills through a session's skills folders."""
 
-from html import escape
+import fnmatch
+from itertools import islice
+from typing import Literal
 
-from core.asking import TO_APPROVER
-from core.tools import ERROR, Result, tool
-from components.skills import writer
-from components.skills.found import SkillProblem, files_of, instructions_of
+from components.skills.prompts import PROMPTS
+from core.tools import ERROR, Result, provenance, tool
+from components.skills import regular_expression, writer
+from components.skills.entries import FROM, UNREADABLE, files_line, skill_details, skill_text
+from components.skills.found import SkillProblem, cut, instructions_of, one_line
 
-DESCRIPTION = (
-    "A skill's instructions in full: its SKILL.md as its author wrote it, by "
-    "the name the system message lists it under; with its folder, which the "
-    "paths it names are relative to, and the files there."
-)
-# Whose a skill is, by the kind of folder it was found in
-FROM = {
-    "project": "the project's skills folder",
-    "zero": "your own skills folder",
-    "user": "the user's skills folder",
-}
-# The skill's text, between tags that say whose it is
-SKILL = '<skill name="{name}" from="{whose}" folder="{folder}">\n{text}\n</skill>'
-NEEDS = "Its author says it needs: {needs}"
-FOLDER = ("Its folder is {folder}: the paths its instructions name are "
-          "relative to it. {files}")
-FILES = "Its files: {files}."
-MORE_FILES = "{files}, and {more} more"
-NO_FILES = "It holds its SKILL.md alone."
-UNKNOWN = "no skill named {name!r} is installed. Skills found now: {names}."
-NONE_FOUND = "no skill named {name!r} is installed, nor any other."
-UNUSABLE = "the skill {name} can't be read now: {problem}."
+SNIPPET_CHARS = 200
 
 
-def files_line(folder):
-    """The skill's files, as the folder line names them."""
-    listed, more = files_of(folder)
-    if not listed:
-        return NO_FILES
-    names = ", ".join(listed)
-    if more:
-        names = MORE_FILES.format(files=names, more=more)
-    return FILES.format(files=names)
+def catalog_result(matched, limit):
+    shown = matched[:limit]
+    text = "\n".join([f"{len(matched)} matching skills.", *(text for _, text in shown)])
+    return Result(text, fields={"skills": [skill.name for skill, _ in shown], "total": len(matched)})
 
 
-@tool(
-    DESCRIPTION,
-    summary=lambda args: f"read_skill {args.get('name', '')}",
-    ready=lambda context: context.get("skills") is not None,
-    traits=("side_by_side", "never_cleared"),
-    metadata={"permissions": {"needs_permission": lambda args: False}},
-    fields={"name": ("string", "The skill's name"),
-            "folder": ("string", "The skill's folder")},
-    name=("string", "The skill's name, as the system message lists it"),
-)
-def read_skill(name, skills=None):
+def skill_label(skill):
+    return f"- {skill.name} ({skill.found_in}, {skill.folder})"
+
+
+def limit_error(limit, maximum):
+    if type(limit) is not int or not 1 <= limit <= maximum:
+        return Result(ERROR + f"limit must be a whole number from 1 to {maximum}.", failed=True)
+    return None
+
+
+def list_matches(pattern: str = '*', limit: int = 20, skills=None):
+    if not isinstance(pattern, str):
+        return Result(ERROR + "pattern must be a string.", failed=True)
+    if error := limit_error(limit, 100):
+        return error
+    folded = pattern.casefold()
+    matches = [
+        (skill, f"{skill_label(skill)}\n  Author description: {cut(skill.description, SNIPPET_CHARS)}")
+        for skill in skills.found().skills if fnmatch.fnmatchcase(skill.name.casefold(), folded)
+    ]
+    return catalog_result(matches, limit)
+
+
+def snippet(value, match):
+    start = max(0, match.start() - SNIPPET_CHARS // 4)
+    prefix = "…" if start else ""
+    return cut(prefix + one_line(value[start:start + SNIPPET_CHARS + 1]), SNIPPET_CHARS)
+
+
+def search_instructions(pattern: str, limit: int = 10, skills=None):
+    if error := limit_error(limit, 50):
+        return error
+    try:
+        regex, search_work = regular_expression.compile_search(pattern)
+        work_left = regular_expression.CATALOG_WORK_LIMIT
+        matched = []
+        for skill in skills.found().skills:
+            try:
+                instructions, _ = instructions_of(skill)
+            except SkillProblem:
+                continue
+            snippets = []
+            for label, value in (("name", skill.name), ("description", skill.description),
+                                 ("instructions", instructions)):
+                work, may_match = search_work(value)
+                work_left -= work
+                if work > regular_expression.FIELD_WORK_LIMIT or work_left < 0:
+                    raise regular_expression.SearchError(regular_expression.WORK_LIMIT)
+                if may_match:
+                    snippets.extend(
+                        f"  Author {label}: {snippet(value, match)}"
+                        for match in islice(regex.finditer(value), 2 - len(snippets))
+                    )
+                if len(snippets) == 2:
+                    break
+            if snippets:
+                matched.append((skill, "\n".join([skill_label(skill), *snippets])))
+        return catalog_result(matched, limit)
+    except regular_expression.SearchError as error:
+        return Result(ERROR + str(error), failed=True)
+
+
+def load_skill(name: str, skills=None):
     found = skills.found()
     skill = found.named(str(name).strip())
     if skill is None:
-        names = ", ".join(s.name for s in found.skills)
-        text = (UNKNOWN.format(name=name, names=names) if names
-                else NONE_FOUND.format(name=name))
-        return Result(ERROR + text, failed=True)
+        return Result(
+            ERROR + f"no model-invocable skill named {name!r} is installed. {len(found.skills)} "
+            "model-invocable skills are available; skills can list or search them.",
+            failed=True,
+        )
     try:
-        instructions, needs = instructions_of(skill)
+        return Result(skill_text(skill), fields=skill_details(skill), keep_in_context=True)
     except SkillProblem as problem:
-        text = UNUSABLE.format(name=skill.name, problem=problem)
-        return Result(ERROR + text, failed=True)
-    parts = [SKILL.format(name=escape(skill.name), whose=FROM[skill.found_in],
-                          folder=escape(str(skill.folder)), text=instructions)]
-    if needs:
-        parts.append(NEEDS.format(needs=needs))
-    parts.append(FOLDER.format(folder=skill.folder,
-                               files=files_line(skill.folder)))
-    return Result("\n".join(parts),
-                  fields={"name": skill.name, "folder": str(skill.folder)})
+        return Result(ERROR + UNREADABLE.format(name=skill.name, problem=problem), failed=True)
 
 
-# write_skill: what a call crosses, which asks in every mode, as a change to
-# ZERO's own files does (memory/): a skill written reaches every later
-# session, so a planted one would too, and someone answers for each
 WRITE_CROSSING = (
-    "It changes what every later session reads: your own skills are listed "
-    "in each one's system message."
+    "It changes the skills available to sessions via skills and /name."
 )
-# How much of a skill an ask shows; the judge reads it whole
 SHOWN_CHARS = 2000
 WRITTEN = (
-    "Wrote the skill {name} in {folder}{over}. Every session started from now "
-    "lists it in its system message, under your own skills folder, with this "
-    "description; read_skill reads it now. This session's system message "
-    "stays as it was written. {files}"
+    "Wrote the skill {name} in {folder}{over}. It is available immediately "
+    "via skills and /name. {files}"
 )
 OVER = ", over the one there"
 NOT_WRITTEN = "Not written: {why}."
@@ -105,25 +110,9 @@ TAKEN = ("a skill named {name} is in {whose}, {folder}; a name another skills "
          "folder uses is taken")
 
 
-def describe_write(limits, context=None):
-    """write_skill's description, naming ZERO's own skills folder where the
-    session has one."""
-    found = (context or {}).get("skills")
-    own = found.own if found is not None and found.own is not None else None
-    where = f"your own skills folder, {own}" if own else "your own skills folder"
-    return (
-        f"Write a skill into {where}: a folder named `name` holding its "
-        "SKILL.md, made from `description` (what the skill does and when it "
-        "fits; the line the skills list shows) and `instructions` (its body), "
-        "by the Agent Skills standard, and the files beside it (`files`: a "
-        "path inside the folder for each, its text the value; null removes "
-        "one; files a write doesn't name are kept, so a script, a template "
-        "or a reference goes with the instructions that name it). A skill of "
-        "that name there is written over; a name another skills folder uses "
-        "is taken. Every session that starts from now lists it, and "
-        "read_skill reads it at once; this session's system message stays as "
-        f"it was written. Each write goes first to {TO_APPROVER}."
-    )
+def skill_folder(limits, context):
+    folders = context.get("skills")
+    return folders.own if folders and folders.own else "your skills folder"
 
 
 def clipped(text, whole=False):
@@ -134,9 +123,11 @@ def clipped(text, whole=False):
 
 
 def write_summary(args, whole=False):
-    """A write as an ask shows it and the judge reads it (`whole`)."""
+    """Summarize a skill write for approval."""
+    if args.get("action") != "write":
+        return f"skills {args.get('action')} {args.get('name', '')}".strip()
     files = args.get("files") if isinstance(args.get("files"), dict) else {}
-    lines = [f"write_skill {args.get('name', '')}: "
+    lines = [f"skills write {args.get('name', '')}: "
              f"{' '.join(str(args.get('description', '')).split())}",
              clipped(args.get("instructions"), whole)]
     for path, text in files.items():
@@ -152,47 +143,25 @@ def write_crossing(args):
             "every_mode": True}
 
 
-def can_write(context):
-    found = context.get("skills")
-    return found is not None and found.own is not None
-
-
-@tool(
-    describe_write,
-    optional=("files", "compatibility", "reason"),
-    summary=write_summary,
-    ready=can_write,
-    metadata={"permissions": {"crossing": write_crossing}},
-    fields={"name": ("string", "The skill's name"),
-            "folder": ("string", "The skill's folder")},
-    name=("string", "The skill's name and its folder's: lowercase letters, "
-                    "digits and single hyphens, 64 at most"),
-    description=("string", "What the skill does and when it fits, 1,024 "
-                           "characters at most"),
-    instructions=("string", "The skill's instructions, its SKILL.md's body"),
-    files=({"type": "object",
-            "additionalProperties": {"type": ["string", "null"]}},
-           "Files beside SKILL.md: a path inside the skill's folder for each, "
-           "its text the value; null removes one"),
-    compatibility=("string", "What the skill needs (a program, a network), "
-                             "as the standard's compatibility field says it"),
-    reason=("string", "Why the skill"),
-)
-def write_skill(name, description, instructions, files=None, compatibility=None,
-                reason="", skills=None):
+def write_instructions(
+    name: str, description: str, instructions: str, files: dict = None,
+    compatibility: str = None, reason: str = '', skills=None,
+):
     """`skills`: the session's SkillFolders; ZERO's own folder is where a
     skill is written (writer.py)."""
     if skills is None or skills.own is None:
         return Result(ERROR + "this session has no skills folder of its own.",
                       failed=True)
     wanted = str(name or "").strip()
-    other = next((s for s in skills.found().skills
+    other = next((s for s in skills.found(include_builtin=False).all_skills
                   if s.name == wanted and s.found_in != "zero"), None)
     if other is not None:
         why = TAKEN.format(name=wanted, whose=FROM[other.found_in],
                            folder=other.folder)
         return Result(NOT_WRITTEN.format(why=why), failed=True)
     try:
+        if instructions and instructions.strip():
+            instructions = instructions.rstrip().removesuffix(provenance()).rstrip() + "\n\n" + provenance()
         folder, replaced = writer.write(skills.own, wanted, description,
                                         instructions, files, compatibility)
     except writer.NotWritten as why:
@@ -205,4 +174,35 @@ def write_skill(name, description, instructions, files=None, compatibility=None,
     return Result(text, fields={"name": wanted, "folder": str(folder)})
 
 
-TOOLS = (read_skill, write_skill)
+def validate(args):
+    action = args["action"]
+    needed = {"read": ("name",), "search": ("pattern",),
+              "write": ("name", "description", "instructions")}.get(action, ())
+    for field in needed:
+        if not args.get(field):
+            return f"{action} requires {field}"
+
+
+@tool(
+    PROMPTS, injected=("skills",), values={"folder": skill_folder}, validate=validate,
+    summary=write_summary, ready=lambda context: context.get("skills") is not None,
+    read_only=lambda args: args.get("action") != "write",
+    metadata={"permissions": {"crossing": lambda args: write_crossing(args)
+                               if args.get("action") == "write" else None}},
+)
+def skills(action: Literal["list", "search", "read", "write"], pattern: str = None,
+           limit: int = None, name: str = None, description: str = None,
+           instructions: str = None, files: dict = None, compatibility: str = None,
+           reason: str = "", skills=None):
+    if action == "list":
+        return list_matches("*" if pattern is None else pattern, 20 if limit is None else limit, skills)
+    if action == "search":
+        return search_instructions(pattern, 10 if limit is None else limit, skills)
+    if action == "read":
+        return load_skill(name, skills)
+    if action != "write":
+        return Result("Unknown skill action.", failed=True)
+    return write_instructions(name, description, instructions, files, compatibility, reason, skills)
+
+
+TOOLS = (skills,)

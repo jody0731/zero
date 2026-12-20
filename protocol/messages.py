@@ -4,9 +4,9 @@ Every app goes through it: the full screen, the plain commands (each mirrors
 one message), other agents (through `zero mcp serve`) and apps to come, in any
 language. A client sends one JSON object on one line and gets one line back:
 
-    {"message": "server/hello", "protocol": 8}
-        → {"ok": true, "protocol": 8, "version": "0.7.9.3", "pid": 1234, ...}
-    {"message": "session/submit", "protocol": 8, "id": "<uuid>", "text": "...",
+    {"message": "server/hello", "protocol": 15}
+        → {"ok": true, "protocol": 15, "version": "0.8.0", "pid": 1234, ...}
+    {"message": "session/submit", "protocol": 15, "id": "<uuid>", "text": "...",
      "source": "cli", "workspace": "/a/folder", "when_busy": "steer"}
         → {"ok": true, "admitted": true, "session": "<id>",
            "handled_as": "started" | "steered" | "queued" | "reply"}
@@ -46,20 +46,17 @@ session was deleted; "idle": the server left idle, and a watch sent with
 
 A component's messages (job/…, grant/…, model/…) are described here and
 handled in the component's own server part, as a tool is described in core's
-registry and runs in its own folder; so a client imports this, and never a
-component. Which messages only look, so that ZERO's own commands may send
-them, is said by whoever serves them (server/server.py, a part's `looking`).
+registry and runs in its own folder; a client imports this protocol.
 """
 
 import copy
 import json
 from pathlib import Path
 
-# The variable every command ZERO runs finds its session's id in: a
-# workflow's zero names that session in `for_session` (subagent/send)
+# The variable a command started through the jobs service finds its session id in.
 SESSION_ID_ENV = "ZERO_SESSION_ID"
-WORKFLOW_SOCKET_ENV = "ZERO_WORKFLOW_SOCKET"
-WORKFLOW_TOKEN_ENV = "ZERO_WORKFLOW_TOKEN"
+AUTHORIZATION_REFUSED = "authorization_refused"
+REQUIRES_USER = "requires_user"
 
 STRING = {"type": "string"}
 INTEGER = {"type": "integer"}
@@ -115,9 +112,7 @@ MESSAGE_ID = {**STRING, "minLength": 1, "maxLength": 200,
                              "and runs nothing"}
 SOURCE = {**STRING, "description": "who sends it: a client's own name"}
 # What every request may carry besides its message's own fields
-PROTOCOL_FIELD = {**INTEGER, "description": "the protocol the request is "
-                  "written in; omitted requests are read as 4 and refused "
-                  "by servers with OLDEST > 4"}
+PROTOCOL_FIELD = {**INTEGER, "description": "protocol spoken by the client"}
 TOKEN_FIELD = {**STRING, "description": "the user's token, the token file's "
                "text: needed where the socket can't tell who connects; a "
                "wrong one is refused"}
@@ -131,9 +126,31 @@ RELAYED_FOR_PID = {**INTEGER, "minimum": 2, "description": "the process a "
 RELAYED_FIELD = {**BOOLEAN, "description": "true when a relay (ZERO's HTTP "
                  "door) forwards this request for an HTTP client; heeded "
                  "only from the user's own client"}
+ACTOR = shape("who sent a message or commissioned a session", {
+    "kind": one_of("user", "caller", "agent"),
+    "id": STRING,
+    "label": STRING,
+})
+MODE_RANK = {"readOnly": 0, "workspace": 1, "full": 2}
+MODES = tuple(MODE_RANK)
+NETWORK_RANK = {"off": 0, "on": 1}
+NETWORKS = tuple(NETWORK_RANK)
+NETWORK = one_of(*NETWORKS)
+CALLER_CEILING = {
+    **shape(
+        "authenticated caller confinement ceiling (max_mode, max_network)",
+        {
+            "max_mode": maybe(one_of(*MODES)),
+            "max_network": maybe(NETWORK),
+        },
+    ),
+    "additionalProperties": False,
+}
 EVERY_REQUEST = {"protocol": PROTOCOL_FIELD, "token": TOKEN_FIELD,
                  "relayed_for_pid": RELAYED_FOR_PID,
-                 "relayed": RELAYED_FIELD}
+                 "relayed": RELAYED_FIELD,
+                 "actor": ACTOR,
+                 "ceiling": CALLER_CEILING}
 # A watch that leaves the server free to go when idle (a web page left open
 # shouldn't keep it up all day): ended with a `bye` of "idle" when it goes
 KEEPS_SERVER_UP = {**BOOLEAN, "description": "false: this watch doesn't keep "
@@ -168,6 +185,12 @@ CHOICE_LABELS = {
 # The kernel's own rows (component `protocol.json` files add theirs and extend
 # these via `rows` / `row_extensions`): schema.json names them row.<name>
 ROWS = {
+    "capability": shape("A status row and the destination that owns its settings", {
+        "id": STRING, "name": STRING, "state": one_of("live", "off", "fault"),
+        "detail": STRING, "page": one_of("general", "health", "advanced", "mcp", "pairing"),
+        "target": STRING,
+    }),
+    "network": shape("one setting for a session's network access", {"name": NETWORK, "about": STRING}),
     "ask": shape("a question waiting for the user's answer", {
         "kind": {"type": "string", "enum": ["permission", "question"]},
         "id": {**STRING, "description": "the ask's id: session/send's "
@@ -181,8 +204,7 @@ ROWS = {
         "about": {**maybe(STRING), "description": "what the ask is about, "
                   "where its rule says it"},
         "created_at": NUMBER,
-        "choices": {**STRINGS, "description": "its answers, as session/send's "
-                    "`choice` takes them"},
+        "choices": {**STRINGS, "description": "answer options accepted by session/send"},
         "choice_labels": CHOICE_LABELS,
     }),
     "session": shape("a session as the list shows it", {
@@ -190,11 +212,14 @@ ROWS = {
         "title": STRING,
         "source": {**STRING, "description": "who started it: a client's "
                    "name"},
-        "model": STRING, "mode": STRING,
+        "model": STRING, "mode": STRING, "network": NETWORK,
         "workspace": {**STRING, "description": "the folder its commands run "
                       "in; / is the whole machine"},
         "state": one_of("idle", "running", "waiting", "failed"),
         "created_at": NUMBER, "updated_at": NUMBER,
+        "pinned": BOOLEAN,
+        "sort_order": {**STRING, "description": "stable ordering key within the original tree, descending"},
+        "pin_order": {**STRING, "description": "independent shortcut key for pinned sessions, descending"},
         "archived": BOOLEAN,
         "parent": {**maybe(SESSION), "description": "the session it sits "
                    "under (a fork, a subagent)"},
@@ -206,6 +231,11 @@ ROWS = {
         "pending": {**STRINGS, "description": "what a set changed that a "
                     "running or waiting turn still holds from before"},
         "ask": maybe(row("ask")),
+        "summary_revision": {**INTEGER, "minimum": 0, "description": "monotonic "
+                             "counter incremented on each committed change touching this session"},
+        "frame": {**STRING, "description": "the active instructions for this agent"},
+        "commissioned_by": {**maybe(ACTOR), "description": "the actor that "
+                            "commissioned this session"},
     }),
 }
 
@@ -219,6 +249,11 @@ ENTRY = {
     "description": "A conversation entry. Nested entries inherit origin and time.",
     "required": ["type"],
     "additionalProperties": False,
+    "if": {"properties": {"type": {"const": "tools/result"}}},
+    "then": {"properties": {"fields": {"properties": {
+        "closed": {"enum": ["unknown", "not_started"],
+                   "description": "Whether a recovery closure knows the tool never started."},
+    }}}},
     "properties": {
         "type": ENTRY_TYPE,
         "id": maybe(ENTRY_ID),
@@ -242,7 +277,7 @@ TIMELINE_ENTRY = {
     }],
 }
 
-# Protocol 8 wire record: a native timeline Entry with its log position and
+# Wire record: a native timeline Entry with its log position and
 # server-computed display hints (zero flat Protocol 4-7 fields at top level).
 RECORD_FIELDS = {
     "seq": {**INTEGER, "description": "its place in the session's log"},
@@ -303,17 +338,86 @@ SESSION_LIST_STREAM = {
     ],
 }
 
+EXPECTED_SEQ = {**INTEGER, "minimum": 0,
+                "description": "optimistic concurrency sequence check; aborts with "
+                               "status seq_advanced if the session advanced"}
+SEQ_ADVANCED_REPLY = {
+    "status": one_of("seq_advanced"),
+    "current_seq": INTEGER,
+    "events": RECORD_ROWS,
+}
 ADMITTED = {
     "admitted": {**BOOLEAN, "description": "false: this id was sent before "
                  "and its message is already in"},
     "session": SESSION,
     "handled_as": one_of("started", "steered", "queued", "reply"),
+    **SEQ_ADVANCED_REPLY,
 }
-CHOICES = ("yes", "session", "saved", "no")
+CHOICES = ("yes", "session", "project", "saved", "no")
 # What a session's next turn runs with (extended by component `protocol.json`).
+CONFINEMENT = one_of("read-only", "workspace-only")
+CONFINED_SESSION = {
+    "mode": STRING, "network": NETWORK, "model": STRING, "workspace": STRING,
+    "thinking_effort": STRING, "confinement": CONFINEMENT,
+}
+CONFINED_PINS = CONFINED_SESSION.keys() - {"network"}
 RUNS_WITH = shape("what a session's next turn runs with", {
-    "mode": STRING, "model": STRING, "workspace": STRING,
+    "mode": STRING, "network": NETWORK, "model": STRING, "workspace": STRING, "confinement": CONFINEMENT,
 })
+ASK_POLICY = one_of("park_for_user", "return_to_caller")
+TURN_USAGE = maybe(shape("Token and elapsed-time usage for the latest settled turn", {
+    "weighted_tokens": NUMBER,
+    "input_tokens": INTEGER,
+    "cached_tokens": INTEGER,
+    "output_tokens": INTEGER,
+    "elapsed_seconds": NUMBER,
+}))
+PENDING_ASK = maybe(shape("Structured approval ask returned to caller under return_to_caller", {
+    "tool": STRING,
+    "call_id": maybe(STRING),
+    "command": STRING,
+    "why": STRING,
+    "reason": STRING,
+    "about": maybe(STRING),
+    "kind": STRING,
+    "requires_user": BOOLEAN,
+    "choices": STRINGS,
+}, open_to_more=True))
+EFFECTIVE_PINS = shape("Effective runtime settings and durable policy pins for a session", {
+    "model": maybe(STRING),
+    "thinking_effort": maybe(STRING),
+    "effort": maybe(STRING),
+    "model_pin": maybe(STRING),
+    "effort_pin": maybe(STRING),
+    "mode": maybe(STRING),
+    "network": maybe(NETWORK),
+    "workspace": maybe(STRING),
+    "confinement": maybe(CONFINEMENT),
+    "ask_policy": ASK_POLICY,
+    "budget_weighted_tokens": maybe(INTEGER),
+    "timeout_seconds": maybe(NUMBER),
+    "writable_paths": maybe(STRINGS),
+    "skills": STRINGS,
+}, open_to_more=True)
+POLICY_REQUEST_FIELDS = {
+    "effort": maybe(STRING),
+    "ask_policy": maybe(ASK_POLICY),
+    "skills": maybe(STRINGS),
+}
+FORK_REQUEST_FIELDS = {
+    "fork_session_id": maybe(SESSION),
+    "fork_seq": maybe({**INTEGER, "minimum": 1}),
+}
+SETTING = shape("one setting and its current value", {
+    "name": STRING, "group": STRING, "label": STRING, "default": ANY,
+    "kind": one_of("boolean", "choice", "effort", "int", "mode", "model",
+                   "number", "service", "string"),
+    "choices": STRINGS, "minimum": NUMBER, "maximum": maybe(NUMBER),
+    "unset_means": maybe(STRING), "shown": BOOLEAN,
+    "needs": {"type": "array", "items": {**STRINGS, "minItems": 2, "maxItems": 2}},
+    "runs_on": maybe(STRING), "value": ANY,
+})
+SETTING["required"] = list(SETTING["properties"])
 # What keeps the server up, by kind: the sessions or jobs each names
 BUSY_WITH = {"type": "object", "additionalProperties": STRINGS,
              "description": "what keeps the server up, by kind (turns, "
@@ -326,8 +430,7 @@ SETTLED = {
     "additionalProperties": {"anyOf": [STRINGS, STRING, {"type": "null"}]},
     "description": "nothing more happens on its own: the open ask, and what "
                    "still runs on its own by kind, as each part names it "
-                   "(the jobs' and the subagents' ids, work in rounds in a "
-                   "line)",
+                   "(job and subagent ids)",
 }
 
 
@@ -356,14 +459,16 @@ def message(about, fields=None, required=(), reply=None, stream=None,
 # Extra JSON Schema `$defs` contributed by component `protocol.json` files.
 DEFS = {}
 
-# The 21 kernel messages; component messages and extensions load from
+# The kernel messages; component messages and extensions load from
 # `components/*/protocol.json` below without importing any component code.
 MESSAGES = {
+    "server/authorize": message(
+        "Verify the caller's control-door access without reading session state.",
+        {},
+    ),
     "server/hello": message(
         "The server's versions and what keeps it busy; a client's first look.",
-        {"protocol": {**INTEGER, "description": "the client's protocol; the "
-                      "server answers in it, from the oldest it reads to its "
-                      "own"}},
+        {"protocol": PROTOCOL_FIELD},
         reply={
             "protocol": {**INTEGER, "description": "the protocol this reply "
                          "is in: the client's, or the server's own when the "
@@ -372,18 +477,54 @@ MESSAGES = {
                                 "protocol the server speaks"},
             "version": {**STRING, "description": "ZERO's release the server "
                         "runs"},
-            "build": STRING, "pid": INTEGER,
+            "build": STRING, "development": BOOLEAN, "pid": INTEGER,
             "started_at": NUMBER, "busy_with": BUSY_WITH,
             "last_session": maybe(SESSION),
-            "mode": STRING, "model": maybe(STRING),
+            "mode": maybe(STRING), "network": NETWORK, "model": maybe(STRING),
+            "thinking_effort": maybe(STRING),
             "modes": {"type": "array", "items": row("mode"),
                       "description": "the modes, least to most permissive"},
+            "networks": rows("network", "the network settings, least to most permissive"),
             "default_model": maybe(STRING),
+            "default_workspace": STRING,
             "commands": {"type": "object", "additionalProperties": STRING},
             "init_request": STRING,
             "features": {**STRINGS, "description": "optional capabilities this "
                          "server supports within the current protocol"},
         },
+    ),
+    "server/status": message(
+        "The effective capabilities for the current session or defaults. Verify makes free endpoint checks.",
+        {"source": SOURCE, "session": SESSION, "draft": RUNS_WITH, "verify": BOOLEAN, "engine": STRING,
+         "terminal": {"type": "boolean", "description": "Return the user-facing table instead of the row objects."}},
+        required=("source",), stamp_source=True, timeout_seconds=30,
+        reply={"core": rows("capability", "Essential for work"),
+               "extensions": rows("capability", "Optional or connected"),
+               "verified": BOOLEAN, "terminal": STRING},
+    ),
+    "server/health": message(
+        "Run the isolated local doctor. Only diagnostics is the shareable bundle.",
+        {"source": SOURCE, "workspace": STRING}, required=("source",), stamp_source=True,
+        timeout_seconds=50,
+        reply={
+            "checks": {"type": "array", "items": {
+                "type": "object", "additionalProperties": False, "properties": {
+                    "capability_id": STRING, "title": STRING,
+                    "status": one_of("ok", "note", "blocked"), "detail": STRING,
+                    "remedy_id": maybe(STRING), "remedy": maybe(STRING),
+                    "measurements": {"type": "object", "additionalProperties": {
+                        "type": ["integer", "boolean", "string"]}},
+                },
+            }},
+            "diagnostics": STRING,
+        },
+    ),
+    "server/about": message(
+        "The running engine, installation and license texts.",
+        {"source": SOURCE}, required=("source",), stamp_source=True,
+        reply={"version": STRING, "build": STRING, "engine": STRING, "home": STRING,
+               "owners": {"type": "object", "properties": {"cli": BOOLEAN, "desktop": BOOLEAN}},
+               "development": BOOLEAN, "license": STRING, "notices": STRING},
     ),
     "server/stop": message(
         "Stop the server; while anything runs it says what, unless forced. "
@@ -394,13 +535,21 @@ MESSAGES = {
         reply={"stopping": BOOLEAN, "busy_with": BUSY_WITH},
         changes=True,
     ),
+    "session/start": message(
+        "Create an idle session, optionally with pinned offline confinement.",
+        {"title": STRING, "source": SOURCE, **CONFINED_SESSION,
+         **POLICY_REQUEST_FIELDS, **FORK_REQUEST_FIELDS},
+        required=("title", "source"),
+        reply={"session": SESSION},
+        changes=True,
+    ),
     "session/send": message(
         "Start a session or send with a legacy client. While a question is "
         "open, this message requires its reply_to id.",
         {
             "title": {**STRING, "description": "initial title for a new session"},
             "text": STRING, "session": maybe(SESSION),
-            "mode": maybe(STRING), "model": maybe(STRING), "source": SOURCE,
+            "mode": maybe(STRING), "network": maybe(NETWORK), "model": maybe(STRING), "source": SOURCE,
             "reply_to": {**maybe(STRING), "description": "the open ask's id: "
                          "this text answers it"},
             "workspace": {**maybe(STRING), "description": "a new session's "
@@ -408,6 +557,9 @@ MESSAGES = {
             "when_busy": one_of("steer", "queue"),
             "choice": {**STRING, "description": "one of the open ask's "
                        "`choices`, as picked at its box"},
+            "expected_seq": EXPECTED_SEQ,
+            **POLICY_REQUEST_FIELDS,
+            **FORK_REQUEST_FIELDS,
         },
         required=("text", "source"),
         reply=ADMITTED,
@@ -415,21 +567,26 @@ MESSAGES = {
     ),
     "session/continue": message(
         "A turn that ended without an answer goes on, with no new message.",
-        {"session": SESSION, "source": SOURCE},
+        {"session": SESSION, "source": SOURCE, "expected_seq": EXPECTED_SEQ},
         required=("session", "source"),
         reply=ADMITTED,
         changes=True,
     ),
     "session/stop": message(
         "Stop a session's running turn; what it hadn't taken comes back.",
-        {"session": SESSION, "source": SOURCE},
+        {"session": SESSION, "source": SOURCE,
+         "turn": STRING, "decline_ask": STRING,
+         "expected_seq": EXPECTED_SEQ},
         required=("session", "source"),
         reply={"stopped": BOOLEAN,
+               "stopped_descendants": STRINGS,
+               "settled": BOOLEAN,
                "withdrawn": {"type": "array", "items": shape(
                    "a message the turn hadn't taken", {
                        "id": STRING, "text": STRING, "source": STRING,
                        "attachments": STRINGS,
-                   }, open_to_more=True)}},
+                   }, open_to_more=True)},
+               **SEQ_ADVANCED_REPLY},
         changes=True,
     ),
     "session/list": message(
@@ -439,18 +596,79 @@ MESSAGES = {
             "archived": {**maybe(BOOLEAN), "description": "only the archived "
                          "(true), the others (false), or all (null)"},
             "workspace": {**maybe(STRING), "description": "only this folder's"},
+            "state": {**maybe(one_of("running", "waiting_for_approval", "waiting", "idle", "failed")),
+                      "description": "only sessions in this lifecycle state"},
+            "limit": {**maybe({**INTEGER, "minimum": 1, "maximum": 500}),
+                      "description": "maximum session summaries returned (1 to 500)"},
             "watch": BOOLEAN,
             "keeps_server_up": KEEPS_SERVER_UP,
         },
         reply={"sessions": rows("session", "one row a session")},
         stream=SESSION_LIST_STREAM,
     ),
+    "session/wait_sessions": message(
+        "Wait at zero polling cost until one or more watched sessions advance "
+        "past their after_seq cursor or reach a settled turn state.",
+        {
+            "sessions": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "session_id": SESSION,
+                        "after_seq": maybe({**INTEGER, "minimum": 0}),
+                    },
+                    "required": ["session_id"],
+                    "additionalProperties": False,
+                },
+                "description": "sessions and last-seen event sequence cursors",
+            },
+            "wait_for": one_of("turn_settled", "any_event"),
+            "timeout_seconds": {
+                **NUMBER,
+                "minimum": 0,
+                "maximum": 3600,
+                "description": "maximum seconds to wait before returning timed_out=true",
+            },
+            "keeps_server_up": KEEPS_SERVER_UP,
+            "allow_missing": {
+                **BOOLEAN,
+                "description": "when true (used on reconnect), missing sessions return status deleted instead of failing the request",
+            },
+        },
+        required=("sessions",),
+        reply={
+            "timed_out": BOOLEAN,
+            "ready": {
+                "type": "array",
+                "items": shape("a session that satisfied the wait condition", {
+                    "session_id": SESSION,
+                    "status": one_of(
+                        "answered", "blocked_on_approval", "waiting_for_approval",
+                        "stopped", "failed", "running", "idle", "deleted",
+                    ),
+                    "seq": {**INTEGER, "minimum": 0},
+                    "last_actor": maybe(ACTOR),
+                    "reply": maybe(PUBLIC_REPLY),
+                    "pending_ask": PENDING_ASK,
+                    "git_state": maybe({"type": "object", "additionalProperties": True}),
+                    "git_state_error": maybe(STRING),
+                    "usage": TURN_USAGE,
+                    "events": RECORD_ROWS,
+                }),
+                "description": "sessions that matched the wait condition",
+            },
+        },
+        timeout_seconds=310,
+    ),
     "session/deliveries": message(
         "Delivery status of the named messages in this session.",
-        {"session": SESSION, "ids": {**STRINGS, "maxItems": 100}},
+        {"session": SESSION, "ids": {**STRINGS, "maxItems": 100}, "source": STRING},
         required=("session", "ids"),
         reply={"deliveries": {"type": "object", "additionalProperties":
                               one_of("queued", "delivered", "done", "withdrawn")}},
+        stamp_source=True,
     ),
     "session/read": message(
         "A session's records: those after a seq, or the newest `limit` "
@@ -460,17 +678,29 @@ MESSAGES = {
          "before": maybe(INTEGER)},
         required=("session",),
         reply={"records": RECORD_ROWS, "earlier_count": INTEGER,
-               "runs_with": RUNS_WITH, "context": CONTEXT_METER},
+               "tail_seq": {**INTEGER, "minimum": 0},
+               "status": one_of(
+                   "answered", "blocked_on_approval", "waiting_for_approval",
+                   "stopped", "failed", "running", "idle",
+               ),
+               "reply": maybe(PUBLIC_REPLY),
+               "runs_with": RUNS_WITH, "effective_pins": EFFECTIVE_PINS,
+               "usage": TURN_USAGE, "pending_ask": PENDING_ASK,
+               "context": CONTEXT_METER},
     ),
     "session/watch": message(
         "A session's records after a seq, then each new one as it comes.",
         {"session": SESSION, "after": INTEGER, "limit": maybe(INTEGER),
-         "keeps_server_up": KEEPS_SERVER_UP},
+         "keeps_server_up": KEEPS_SERVER_UP, "draft_deltas": BOOLEAN},
         required=("session",),
         stream={"record": RECORD, "settled": SETTLED,
                 "draft": shape("the current model step as it streams", {
                     "step": INTEGER, "text": STRING, "reasoning": INTEGER,
-                    "calls": STRINGS,
+                    "reasoning_text": STRING, "calls": STRINGS,
+                }),
+                "draft_delta": shape("an incremental update to the current streaming model step", {
+                    "step": INTEGER, "offset": INTEGER, "delta": STRING,
+                    "reasoning": INTEGER, "reasoning_delta": STRING, "calls": STRINGS,
                 }),
                 "withdrawn": OBJECT, "earlier_count": INTEGER,
                 "context": CONTEXT_METER, "bye": STRING},
@@ -488,13 +718,13 @@ MESSAGES = {
         changes=True,
     ),
     "session/archive": message(
-        "Archive a session: out of the list, kept.",
-        {"session": SESSION}, required=("session",),
+        "Hide one session or a finished lifecycle branch, keeping its history and checkouts.",
+        {"session": SESSION, "branch": BOOLEAN}, required=("session",),
         changes=True,
     ),
     "session/unarchive": message(
-        "Bring an archived session back to the list.",
-        {"session": SESSION}, required=("session",),
+        "Bring one session or a lifecycle branch back to the list.",
+        {"session": SESSION, "branch": BOOLEAN}, required=("session",),
         changes=True,
     ),
     "session/delete": message(
@@ -529,11 +759,13 @@ MESSAGES = {
     "session/fork": message(
         "A new session from a session's conversation, up to before one of the "
         "user's messages or all of it, its records copied as they are; the "
-        "same workspace, mode and model. The session goes on untouched.",
+        "same workspace, mode, network and model. The session goes on untouched.",
         {"session": SESSION,
          "seq": {**INTEGER, "description": "the user's message's seq, one of "
                  "session/user_messages'; none: all of the conversation, its "
                  "last turn ended"},
+         "fork_seq": {**INTEGER, "minimum": 1, "description": "inclusive "
+                      "record seq to fork through"},
          "source": SOURCE},
         required=("session",),
         reply={"session": {**row("session"), "description": "the new "
@@ -543,23 +775,33 @@ MESSAGES = {
         changes=True,
     ),
     "session/set": message(
-        "Change a session's mode, model, workspace, thinking effort or judge "
+        "Change a session's mode, network, model, workspace, thinking effort or utility "
         "from its next turn.",
-        {"session": SESSION, "mode": STRING, "model": STRING,
-         "workspace": STRING},
+        {"session": SESSION, "mode": STRING, "network": NETWORK, "model": STRING,
+         "workspace": STRING, "confinement": CONFINEMENT,
+         "budget_weighted_tokens": maybe({**INTEGER, "minimum": 1}),
+         "timeout_seconds": maybe({**NUMBER, "exclusiveMinimum": 0}),
+         "writable_paths": maybe(STRINGS),
+         **POLICY_REQUEST_FIELDS,
+         "source": SOURCE, "expected_seq": EXPECTED_SEQ},
         required=("session",),
-        reply={"set": {"type": "object", "additionalProperties": maybe(STRING),
+        reply={"set": {"type": "object",
+                       "additionalProperties": {
+                           "anyOf": [STRING, BOOLEAN, INTEGER, NUMBER, STRINGS, {"type": "null"}],
+                       },
                        "description": "what was set, by name"},
+               "effective_pins": EFFECTIVE_PINS,
                "next_turn": {**BOOLEAN, "description": "a running or waiting "
-                             "turn holds the old values"}},
+                             "turn holds the old values"},
+               "feedback": {**STRINGS, "description": "effort resets or availability"},
+               **SEQ_ADVANCED_REPLY},
         changes=True,
+        stamp_source=True,
     ),
     "setting/list": message(
         "ZERO's settings, each with its value, and what is wrong with "
         "config.toml (null: nothing).",
-        reply={"settings": open_rows("name, group, label, default, kind, "
-                                     "choices, minimum, unset_means, shown, "
-                                     "needs, runs_on, value"),
+        reply={"settings": {"type": "array", "items": SETTING},
                "error": maybe(STRING)},
     ),
     "setting/set": message(
@@ -571,10 +813,23 @@ MESSAGES = {
     ),
 }
 # A distinct wire name makes older servers refuse new submissions before admission.
+MESSAGES["session/send"]["fields"]["require_registration_id"] = {
+    **STRING,
+    "description": "For a pinned OAuth turn, the account that verified the tool effort.",
+}
 MESSAGES["session/submit"] = {
     **copy.deepcopy(MESSAGES["session/send"]),
     "about": "Submit a message. Only reply_to answers a question. Other messages "
              "queue while the session waits for a reply.",
+}
+MESSAGES["session/submit"]["fields"]["require_settings"] = {
+    **shape("Submit only to an idle session with these exact pins", CONFINED_SESSION),
+    "required": ["mode", "model", "workspace", "thinking_effort"],
+    "additionalProperties": False,
+}
+MESSAGES["session/submit"]["fields"]["require_registration_id"] = {
+    **STRING,
+    "description": "For a pinned OAuth turn, the account that verified the tool effort.",
 }
 
 
@@ -696,3 +951,35 @@ def request(name, /, **fields):
     if unknown:
         raise ValueError(f"{name} takes no {', '.join(unknown)}")
     return {"message": name, **fields}
+
+
+def busy_text(busy):
+    """'1 turn and 2 jobs are running', from busy_with()'s reasons."""
+    labels = (
+        ("turns", "turn", "turns"),
+        ("queued", "queued message", "queued messages"),
+        ("jobs", "job", "jobs"),
+        ("terminals", "terminal", "terminals"),
+        ("dictation", "dictation", "dictations"),
+        ("speech", "speech request", "speech requests"),
+        ("model_sign_in", "model sign-in", "model sign-ins"),
+        ("mcp_sign_in", "MCP sign-in", "MCP sign-ins"),
+        ("sign_in", "computer sign-in", "computer sign-ins"),
+        ("observing", "observer", "observers"),
+    )
+    parts = []
+    total = 0
+    for name, one, many in labels:
+        count = len(busy.get(name, ()))
+        if count:
+            total += count
+            parts.append(f"{count} {one if count == 1 else many}")
+    unknown = sum(len(values) for name, values in busy.items()
+                  if name not in {entry[0] for entry in labels})
+    if unknown:
+        total += unknown
+        parts.append(f"{unknown} other " + ("operation" if unknown == 1 else "operations"))
+    if not parts:
+        return "nothing is running"
+    text = parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1]
+    return f"{text} {'is' if total == 1 else 'are'} running"

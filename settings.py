@@ -14,11 +14,13 @@ file states its format (`file_format`); a setting this ZERO doesn't know (a
 newer one's, say) is reported, left out of the values and kept in the file.
 """
 
+import io
 import json
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from threading import RLock
 
 import paths
 
@@ -26,10 +28,11 @@ import paths
 @dataclass(frozen=True)
 class Setting:
     """One setting: its group and label in the settings view (/settings), what
-    holds without it, and what it takes. `kind`: "choice" (one of `choices`),
-    "mode", "model", "string", "int" (a number, `minimum` or more) or "number" (above
-    0); either at most `maximum`, where it has one (a share in percent, an
-    API's own range). `unset_means`: what None means, where a setting can be
+    holds without it, and what it takes. `kind`: "boolean" (true or false),
+    "choice" (one of `choices`), "mode", "model", "string", "effort" (a native
+    token or "default"), "int" (a number, `minimum` or more) or "number"
+    (above 0); either at most `maximum`, where it has one (a share in percent,
+    an API's own range). `unset_means`: what None means, where a setting can be
     left unset. `shown`:
     False for a setting the view leaves out (config.toml may still set it).
     `needs`: (value, feature) pairs, the feature of its model's API each value
@@ -105,9 +108,6 @@ HEADER = (
 )
 # config.toml's format, its first line (paths.FILE_FORMAT_KEY)
 FILE_FORMAT = 1
-# The full screen's settings, at the file's top before 0.6.2.8: it moves them
-# into its table when it starts; until then, not the server's to report
-FACES_BEFORE = ("theme", "mouse")
 
 
 class SettingsError(Exception):
@@ -125,31 +125,45 @@ def check(setting, value):
         if setting.unset_means or setting.none_means_default:
             return None
         return f"{name} needs a value"
-    # A bool is an int in Python, and never a count of steps or minutes
-    if isinstance(value, bool):
-        return f"{name} has the wrong type"
-    if setting.kind in ("choice", "mode", "model", "service", "string"):
-        if not isinstance(value, str) or not value.strip():
-            return f"{name} has the wrong type"
-        if setting.kind == "choice" and value not in setting.choices:
-            return f"{name} is one of {', '.join(setting.choices)}"
-    elif setting.kind == "int":
-        if not isinstance(value, int):
-            return f"{name} has the wrong type"
-        if value < setting.minimum:
-            return f"{name} must be {setting.minimum} or more"
-        if setting.maximum is not None and value > setting.maximum:
-            return f"{name} must be {setting.maximum} or less"
+    if setting.kind == "boolean":
+        if not isinstance(value, bool):
+            return f"{name} must be true or false"
     else:
-        if not isinstance(value, (int, float)):
+        # A bool is an int in Python, and never a count of steps or minutes
+        if isinstance(value, bool):
             return f"{name} has the wrong type"
-        if value <= 0:
-            return f"{name} must be above 0"
-        if setting.maximum is not None and value > setting.maximum:
-            return f"{name} must be {setting.maximum} or less"
+        if setting.kind == "effort":
+            if not is_effort(value) or value == "model_default":
+                return f"{name} needs one thinking effort value"
+        elif setting.kind in ("choice", "mode", "model", "service", "string"):
+            if not isinstance(value, str) or not value.strip():
+                return f"{name} has the wrong type"
+            if setting.kind == "choice" and value not in setting.choices:
+                return f"{name} is one of {', '.join(setting.choices)}"
+        elif setting.kind == "int":
+            if not isinstance(value, int):
+                return f"{name} has the wrong type"
+            if value < setting.minimum:
+                return f"{name} must be {setting.minimum} or more"
+            if setting.maximum is not None and value > setting.maximum:
+                return f"{name} must be {setting.maximum} or less"
+        else:
+            if not isinstance(value, (int, float)):
+                return f"{name} has the wrong type"
+            if value <= 0:
+                return f"{name} must be above 0"
+            if setting.maximum is not None and value > setting.maximum:
+                return f"{name} must be {setting.maximum} or less"
     if setting.validate is not None:
         return setting.validate(value)
     return None
+
+
+def is_effort(value):
+    """Whether this is an effort token, with no spaces or control characters."""
+    return isinstance(value, str) and bool(value) and value.isprintable() and (
+        not any(character.isspace() for character in value)
+    )
 
 
 def load(path=None, notes=None):
@@ -157,7 +171,10 @@ def load(path=None, notes=None):
     Its tables are the faces' and left out. What this ZERO doesn't know of
     the file (a newer format, a setting it has no such name for) goes to
     `notes`, a list, when one is given."""
-    path = Path(path) if path else paths.config_file()
+    return _load(Path(path) if path else paths.config_file(), notes)
+
+
+def _load(path, notes):
     try:
         data = tomllib.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -169,7 +186,7 @@ def load(path=None, notes=None):
     if isinstance(found, int) and found > FILE_FORMAT:
         told.append(paths.newer_note(path, found, FILE_FORMAT))
     data = {name: value for name, value in data.items()
-            if not isinstance(value, dict) and name not in FACES_BEFORE}
+            if not isinstance(value, dict)}
     data = renamed(data)
     unknown = set(data) - set(DEFAULTS)
     if unknown:
@@ -183,16 +200,17 @@ def load(path=None, notes=None):
     return {**DEFAULTS, **data}
 
 
-# Settings gone since 0.6.x, read and left out (the next save drops them):
-# fixed caps on what the model reads, step budgets, and spend caps, plus their
-# earlier aliases.
+# Retired settings and their aliases are dropped on the next save.
 RETIRED = (
     "bash_output_chars", "output_limit", "read_chars",
     "web_fetch_chars", "web_chars", "web_search_results", "web_results",
-    "judge_outputs",
+    "judge_model", "judge_thinking_effort", "judge_effort",
+    "judge_silence_seconds", "judge_timeout", "judge_retries",
+    "judge_reply_tokens", "judge_output_chars", "judge_outputs",
     "max_steps", "extra_steps", "step_grant",
     "standing_budget_minutes", "standing_budget_dollars", "max_seconds",
 )
+RETIRED_MODES = paths.RETIRED_MODES
 
 
 class LiveSettings(Mapping):
@@ -238,6 +256,13 @@ class LiveSettings(Mapping):
         return f"LiveSettings(fixed={self.fixed!r})"
 
 
+# The offline updater owns the conversion. These names are absent from ALIASES.
+COMMAND_RENAMES = (
+    *((key, "command_foreground_seconds") for key in paths.RETIRED_COMMAND_DURATIONS),
+    (paths.RETIRED_COMMAND_OUTPUT, "command_output_kept_chars"),
+)
+
+
 def renamed(values):
     """`values` under the settings' names as they are now; a new name beats
     its old one where a file has both; retired ones left out."""
@@ -250,7 +275,10 @@ def renamed(values):
         if name in RETIRED:
             continue
         setting = BY_NAME.get(name)
-        if value is None and setting is not None and setting.none_means_default:
+        if setting is not None and (
+            (value is None and setting.none_means_default)
+            or (setting.kind == "effort" and value == "model_default")
+        ):
             value = setting.default
         result[name] = value
     return result
@@ -268,25 +296,47 @@ def save(values, path=None):
             value = values.get(setting.name, setting.default)
             if value is not None and value != setting.default:
                 lines.append(f"{setting.name} = {toml(value)}\n")
-        for name, value in unknown_settings(text).items():
-            lines.append(f"{name} = {toml(value)}\n")
-        tables = "".join(text for header, text in sections(text) if header)
-        if tables:
-            lines.append("\n" + tables.lstrip("\n"))
+        lines.extend(unowned_toml(text))
         paths.write_whole(path, "".join(lines))
 
 
 def unknown_settings(text):
-    """The top-level settings of config.toml's text this ZERO doesn't know,
-    as they are; none when the text can't be read."""
+    """Parsed top-level values this ZERO leaves to other readers."""
     try:
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError:
         return {}
-    # The full screen's old top-level ones are kept for it to move
     known = {*DEFAULTS, *ALIASES, *RETIRED, paths.FILE_FORMAT_KEY}
-    return {name: value for name, value in data.items()
-            if name not in known and not isinstance(value, dict)}
+    return {name: value for name, value in data.items() if name not in known}
+
+
+def toml_statements(text):
+    """Split only at complete statements. Arrays and quoted strings can
+    contain lines that look exactly like a section header or an assignment."""
+    statement = []
+    for line in io.StringIO(text):
+        statement.append(line)
+        raw = "".join(statement)
+        try:
+            parsed = tomllib.loads(raw)
+        except tomllib.TOMLDecodeError:
+            continue
+        yield raw, parsed
+        statement.clear()
+    if statement:
+        raise SettingsError("Incomplete TOML statement")
+
+
+def unowned_toml(text):
+    """Keep unowned root assignments and the table sections in their original form."""
+    unknown = unknown_settings(text)
+    tables = False
+    for raw, values in toml_statements(text):
+        if not tables and raw.lstrip().startswith("["):
+            yield "\n"
+            tables = True
+        if tables or values.keys() & unknown.keys():
+            yield raw
 
 
 def read(path):
@@ -331,7 +381,7 @@ def stamp(path):
         info = path.stat()
     except OSError:
         return None
-    return info.st_mtime_ns, info.st_size
+    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size
 
 
 class Config:
@@ -342,32 +392,43 @@ class Config:
 
     def __init__(self, path=None):
         self.path = Path(path) if path else paths.config_file()
+        self.lock = RLock()
         self.stamp = stamp(self.path)
         self.error = None
         # What the last read didn't know of the file (paths.unknown_note)
         self.notes = []
         try:
-            self.values = load(self.path, self.notes)
+            self.values = _load(self.path, self.notes)
             for note in self.notes:
                 print(f"ZERO's server: {note}", flush=True)
         except SettingsError as e:
             self.values = dict(DEFAULTS)
             self.error = str(e)
             print(f"ZERO's server: {e}; starting on the defaults", flush=True)
+        # Published as one tuple so concurrent reads skip self.lock while unchanged.
+        self._state = (self.stamp, self.values)
 
     def __call__(self):
         now = stamp(self.path)
-        if now != self.stamp:
-            self.stamp = now
-            try:
-                notes = []
-                self.values = load(self.path, notes)
-                self.notes = notes
-                self.error = None
-            except SettingsError as e:
-                self.error = str(e)
-                print(f"ZERO's server: {e}; keeping the settings it had", flush=True)
-        return self.values
+        seen, values = self._state
+        if now == seen:
+            return values
+        with self.lock:
+            now = stamp(self.path)
+            seen, values = self._state
+            if now != seen:
+                try:
+                    notes = []
+                    values = _load(self.path, notes)
+                    self.notes = notes
+                    self.error = None
+                    self.values = values
+                except SettingsError as e:
+                    self.error = str(e)
+                    print(f"ZERO's server: {e}; keeping the settings it had", flush=True)
+                self.stamp = now
+                self._state = (now, self.values)
+            return self._state[1]
 
     def listing(self):
         """Every setting with its value, for the settings view: its name,
@@ -391,14 +452,16 @@ class Config:
         setting = BY_NAME[name]
         if value is None and setting.none_means_default:
             value = setting.default
-        self()
-        if self.error is not None:
-            return "config.toml can't be read: fix it first"
         problem = check(name, value)
         if problem:
             return problem
-        save({**self.values, name: value}, self.path)
-        self.stamp = None
-        self()
+        with self.lock:
+            values = self()
+            if self.error is not None:
+                return "config.toml can't be read: fix it first"
+            save({**values, name: value}, self.path)
+            self.stamp = None
+            self._state = (None, self.values)
+            self()
         return None
 

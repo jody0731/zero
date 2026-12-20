@@ -1,7 +1,6 @@
 """Text-to-speech (TTS) utility API adapters: OpenAI, Google, DeepSeek.
 
-OpenAI Realtime (`gpt-realtime-2.1-mini`) synthesizes audio in a single
-WebSocket turn (ahead of `gpt-4o-mini-tts`'s Jan 6, 2027 shutdown);
+OpenAI Realtime synthesizes audio in a single WebSocket turn.
 `openai_speech_compat` serves standard `POST /v1/audio/speech` for custom
 OpenAI-compatible servers. Google Gemini TTS uses `generateContent` with
 `responseModalities=["AUDIO"]`. DeepSeek uses `POST /v1/tools/tts` with no
@@ -17,10 +16,13 @@ import time
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
 import httpx2
-from websockets.sync.client import connect as ws_connect_default
 
+from components.model.apis.transport import client as http_client
+from components.model.prompts import PROMPTS
+from components.model.apis.credentials import utility_api_key
 from components.model.apis.http_errors import error_detail, response_error_text
-from core.llm import safe_error_text
+from core.llm import clean_error_text
+from components.model.apis.websocket import WebSocketRedirect, pinned_connect
 
 
 class TTSError(Exception):
@@ -65,9 +67,9 @@ def pcm16_to_wav(pcm_bytes, *, sample_rate=24000, channels=1, sample_width=2):
     return header + pcm_bytes
 
 
-def _http_error(reply, key):
+def _http_error(reply):
     return TTSError(response_error_text(
-        reply, "The speech service redirected the request.", key=key,
+        reply, "The speech service redirected the request.",
     ))
 
 
@@ -99,7 +101,7 @@ def _parse_pcm_rate(media_type, default=24000):
 
 
 class OpenAISpeech:
-    """OpenAI Realtime single-turn TTS (`gpt-realtime-2.1-mini`) over WebSocket."""
+    """OpenAI Realtime single-turn TTS over WebSocket."""
 
     NAME = "openai_speech"
     REQUIRES_MODEL = True
@@ -128,16 +130,13 @@ class OpenAISpeech:
         query = urlencode({"model": service.model})
         sep = "&" if "?" in service.url else "?"
         url = f"{service.url}{sep}{query}"
-        headers = {"Authorization": f"Bearer {service.key}"}
-        connector = ws_connect or ws_connect_default
+        headers = {"Authorization": f"Bearer {utility_api_key(service, TTSError)}"}
+        connector = ws_connect or pinned_connect
         pcm_chunks = []
         speak_instructions = (
             instructions.strip()
             if isinstance(instructions, str) and instructions.strip()
-            else (
-                "Read the user's message aloud verbatim. Do not add, omit, "
-                "or comment on the text."
-            )
+            else PROMPTS.text("read_aloud")
         )
         try:
             if check is not None:
@@ -227,10 +226,10 @@ class OpenAISpeech:
                                 resp.get("status_details")
                                 if isinstance(resp, dict) else None
                             )
-                            status = safe_error_text(status, service.key) or "unknown"
+                            status = clean_error_text(status) or "unknown"
                             details = details if isinstance(details, dict) else {}
-                            reason = safe_error_text(details.get("reason"), service.key)
-                            error = error_detail(details, key=service.key)
+                            reason = clean_error_text(details.get("reason"))
+                            error = error_detail(details)
                             detail = " · ".join(
                                 part for part in (reason, error) if part
                             )
@@ -238,15 +237,15 @@ class OpenAISpeech:
                                 f"OpenAI Realtime speech did not complete "
                                 f"({status})."
                             )
-                            raise TTSError(safe_error_text(
+                            raise TTSError(clean_error_text(
                                 f"{text} {detail}" if detail else text,
                             ))
                         completed = True
                         break
                     elif kind == "error":
-                        detail = error_detail(event, key=service.key)
+                        detail = error_detail(event)
                         text = "OpenAI Realtime speech error."
-                        raise TTSError(safe_error_text(
+                        raise TTSError(clean_error_text(
                             f"{text} {detail}" if detail else text,
                         ))
                 if not completed:
@@ -254,6 +253,8 @@ class OpenAISpeech:
                         "OpenAI Realtime speech closed before sending a "
                         "completed response.done."
                     )
+        except WebSocketRedirect as error:
+            raise TTSError(f"HTTP {error.status}. The speech service redirected the request.") from None
         except TTSError:
             raise
         except TimeoutError:
@@ -323,16 +324,14 @@ class OpenAISpeechCompat:
         }
         if isinstance(instructions, str) and instructions.strip():
             body["instructions"] = instructions.strip()
-        headers = {"Authorization": f"Bearer {service.key}"}
+        headers = {"Authorization": f"Bearer {utility_api_key(service, TTSError)}"}
         try:
-            with httpx2.Client(
-                timeout=seconds, transport=transport, follow_redirects=False,
-            ) as client:
+            with http_client(service.url, timeout=seconds, transport=transport) as client:
                 if check is not None:
                     check()
                 reply = client.post(service.url, json=body, headers=headers)
                 if not reply.is_success:
-                    raise _http_error(reply, service.key)
+                    raise _http_error(reply)
                 audio = reply.content
                 ctype = (
                     reply.headers.get("content-type", "audio/wav")
@@ -358,7 +357,7 @@ class OpenAISpeechCompat:
 
 
 class GoogleSpeech:
-    """Google Gemini TTS (`gemini-3.8-flash-lite-tts`, `responseModalities=AUDIO`)."""
+    """Google Gemini TTS (`responseModalities=AUDIO`)."""
 
     NAME = "google_speech"
     REQUIRES_MODEL = True
@@ -400,16 +399,14 @@ class GoogleSpeech:
             },
         }
         url = f"{service.url.rstrip('/')}/{service.model}:generateContent"
-        headers = {"x-goog-api-key": service.key}
+        headers = {"x-goog-api-key": utility_api_key(service, TTSError)}
         try:
-            with httpx2.Client(
-                timeout=seconds, transport=transport, follow_redirects=False,
-            ) as client:
+            with http_client(service.url, timeout=seconds, transport=transport) as client:
                 if check is not None:
                     check()
                 reply = client.post(url, json=body, headers=headers)
                 if not reply.is_success:
-                    raise _http_error(reply, service.key)
+                    raise _http_error(reply)
                 payload = reply.json()
         except TTSError:
             raise
@@ -491,16 +488,14 @@ class DeepSeekSpeech:
             "format": "wav",
             "filter_markdown": True,
         }
-        headers = {"Authorization": f"Bearer {service.key}"}
+        headers = {"Authorization": f"Bearer {utility_api_key(service, TTSError)}"}
         try:
-            with httpx2.Client(
-                timeout=seconds, transport=transport, follow_redirects=False,
-            ) as client:
+            with http_client(service.url, timeout=seconds, transport=transport) as client:
                 if check is not None:
                     check()
                 reply = client.post(service.url, json=body, headers=headers)
                 if not reply.is_success:
-                    raise _http_error(reply, service.key)
+                    raise _http_error(reply)
                 ctype = (
                     reply.headers.get("content-type", "")
                     .split(";", 1)[0].strip().lower()

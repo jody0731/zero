@@ -1,17 +1,17 @@
 """Component manifest for skills."""
 
-from pathlib import Path
-
 from core.components import ComponentManifest, SessionBuild
 from paths import skills_folder
+from components.skills.entries import ENTRY_SPECS
 from components.skills.found import SkillFolders
 from components.skills.hooks import Skills
+from components.skills.service import RESERVED_COMMANDS, SkillsService
 
 
 def prepare_session(build: SessionBuild):
     if "skills" in build.options:
         skills = build.options["skills"]
-    elif build.state.get("default_user_instructions"):
+    elif build.state.get("default_user_instructions") or build.options.get("declarative_skills"):
         skills = SkillFolders(build.workspace, skills_folder())
     else:
         skills = None
@@ -37,23 +37,19 @@ def session_hooks(build: SessionBuild):
     skills = build.state.get("skills")
     if skills is None:
         return []
-    line_chars = build.state.get("line_chars") or build.tool_context.get(
-        "line_chars"
-    )
-    return [Skills(skills, line_chars)]
+    pinned = tuple(build.options.get("declarative_skills") or ())
+    return [Skills(skills, reserved_commands=RESERVED_COMMANDS, pinned_skills=pinned)]
 
 
-def doctor(workspace=None):
-    target = Path.cwd() if workspace is None else workspace
-    notes = SkillFolders(target, skills_folder()).found().notes
-    return [("!", note) for note in notes]
+def service(build):
+    return SkillsService(skills_folder())
 
 
 MANIFEST = ComponentManifest(
     name="skills",
     order=50,
-    system_sources=("hooks.py",),
+    entries=ENTRY_SPECS,
     prepare_session=prepare_session,
     session_hooks=session_hooks,
-    doctor=doctor,
+    service=service,
 )

@@ -5,7 +5,7 @@ from contextlib import contextmanager
 import os
 from pathlib import Path
 import queue
-import select
+import selectors
 import stat
 import threading
 import time
@@ -14,16 +14,16 @@ import weakref
 from components.attachments import metadata as attachment_metadata
 from components.attachments.service import SessionAttachments
 from components.media import dictation, speech, transcribe
+from components.media.auto_speak import Narration
 from components.media.dictation import DictationError, DictationManager
 from components.media.speech import SpeechError, SpeechManager, extract_reply_text
-from components.model import SERVICE_CURRENT_SERVER, SERVICE_OFF, servers
+from components.model import SERVICE_AUTO, SERVICE_OFF, servers
 from components.model.apis.stt import LocalWhisper, STTError
 from components.model.apis.stt_live import MAX_SAMPLE_RATE, MIN_SAMPLE_RATE
 from components.model.servers import ModelServerError
 from components.sandbox.sandbox import harness_free_env
-from core import timeline
+from core import attribution, entries, timeline
 from core.control import Stopped
-from core.llm import redact_key
 from server.services import Principal, Refused, Service
 
 MEDIA_SCHEMA = """
@@ -50,7 +50,6 @@ class MediaService(Service):
     schema = MEDIA_SCHEMA
     tables = ("media_video_ops",)
     features = ("dictation", "speech")
-    looking_messages = ()
     principal_messages = (
         "dictation/start",
         "dictation/chunk",
@@ -58,8 +57,13 @@ class MediaService(Service):
         "dictation/cancel",
         "dictation/watch",
         "speech/synthesize",
+        "speech/stop",
         "media/transcribe",
     )
+
+    def attach(self, runtime):
+        super().attach(runtime)
+        self.dictation.control_paths = runtime.paths.control
 
     def __init__(
         self,
@@ -76,6 +80,7 @@ class MediaService(Service):
             ws_connect=ws_connect,
             services_provider=stt_services_provider,
         )
+        self.narration = Narration()
         self.speech = SpeechManager(
             transport=transport,
             ws_connect=ws_connect,
@@ -90,12 +95,15 @@ class MediaService(Service):
         self.dictation.begin()
 
     def shutdown(self):
+        self.narration.shutdown()
         self.dictation.shutdown()
 
     def busy_with(self):
         reasons = {}
         reasons.update(self.dictation.busy_with())
         reasons.update(self.speech.busy_with())
+        if pending := self.narration.pending():
+            reasons.setdefault("speech", []).extend(pending)
         return reasons
 
     def messages(self):
@@ -105,6 +113,7 @@ class MediaService(Service):
             "dictation/stop": self.dictation_stop,
             "dictation/cancel": self.dictation_cancel,
             "speech/synthesize": self.speech_synthesize,
+            "speech/stop": self.speech_stop,
             "media/transcribe": self.media_transcribe,
         }
 
@@ -112,14 +121,6 @@ class MediaService(Service):
         return {
             "dictation/watch": self.watch_dictation,
         }
-
-    def _check_user_caller(self, principal, action):
-        if (
-            principal.scope is not None
-            or principal.is_command
-            or principal.command_session is not None
-        ):
-            raise Refused(f"{action} requires a user client")
 
     def _session_attachments(self, sid):
         attachments_svc = self.runtime.services.get("attachments")
@@ -138,13 +139,13 @@ class MediaService(Service):
             model = runs.get("model") or row.get("model") or self.runtime.model
             setting_val = runs.get(setting_name)
             if setting_val is None:
-                setting_val = cfg.get(setting_name, SERVICE_CURRENT_SERVER)
+                setting_val = cfg.get(setting_name, SERVICE_AUTO)
             return model, setting_val
         model = override_model or self.runtime.model
         setting_val = (
             override_setting
             if override_setting is not None
-            else cfg.get(setting_name, SERVICE_CURRENT_SERVER)
+            else cfg.get(setting_name, SERVICE_AUTO)
         )
         return model, setting_val
 
@@ -248,7 +249,8 @@ class MediaService(Service):
 
     def session_built(self, sid, session):
         """Inject durable video op claim/update callbacks without importing server."""
-        self._sessions[sid] = session
+        if not session.tool_context.get("preview"):
+            self._sessions[sid] = session
         session.tool_context["video_op_claim"] = (
             lambda op_key, **kw: self._claim_video_op(sid, op_key, **kw)
         )
@@ -272,17 +274,23 @@ class MediaService(Service):
             **options,
         )
 
-    def turn_ended(self, sid, outcome):
+    def turn_ended(self, sid, outcome, *, records=None, receipt=None, info=None, prepared=...):
         """Trigger deduplicated Auto-speak when an answered turn has auto_speak on."""
         if outcome != "answered":
             return
         session = self._sessions.get(sid)
-        if session is not None:
+        if records is not None:
+            runs = timeline.settings_now(records)
+            if runs.get("auto_speak") != "on":
+                return
+            model = runs.get("model") or self.runtime.model
+            tts_setting = runs.get("tts_service", SERVICE_AUTO)
+        elif session is not None:
             if session.settings.get("auto_speak") != "on":
                 return
             model = getattr(session.model, "name", None) or self.runtime.model
             tts_setting = session.settings.get(
-                "tts_service", SERVICE_CURRENT_SERVER,
+                "tts_service", SERVICE_AUTO,
             )
         else:
             try:
@@ -292,31 +300,52 @@ class MediaService(Service):
             if runs.get("auto_speak") != "on":
                 return
             model = runs.get("model") or self.runtime.model
-            tts_setting = runs.get("tts_service", SERVICE_CURRENT_SERVER)
+            tts_setting = runs.get("tts_service", SERVICE_AUTO)
         if tts_setting == SERVICE_OFF:
             return
-        records = self.runtime.read_branch(sid)
-        reply_id, text = extract_reply_text(records)
+        records = self.runtime.read_branch(sid) if records is None else records
+        inherited = attribution.copied_through(records[0] if records else None)
+        index = next((index for index in range(len(records) - 1, -1, -1)
+                      if records[index].seq > inherited and entries.has(records[index].entry, "turn_end")), None)
+        if index is None:
+            return
+        turn = timeline.unfinished_turn(records[:index])
+        if not turn or turn[0].seq <= inherited or records[index].entry.get("inbox") not in (
+            None, turn[0].entry.get("inbox"),
+        ):
+            return
+        reply_id, text = extract_reply_text(turn)
         if not reply_id or not text:
             return
+        if tts_setting in (None, SERVICE_AUTO):
+            reply = next(record.entry for record in turn if record.entry.id == reply_id)
+            model = reply.get("fallback") or timeline.running_with(records[:index]).get("model") or model
 
-        def worker():
-            try:
-                self._speak_reply(
-                    sid, reply_id, text, model, tts_setting, auto_speak=True,
-                )
-            except Exception:
-                pass
+        self.narration.start(
+            sid, turn[0].seq, reply_id, text,
+            lambda part, current: self._speak_reply(sid, reply_id, part, model, tts_setting, narrating=current),
+            self.runtime.publish, self.runtime.watcher_hub.live_audience(sid, turn[0].seq),
+        )
 
-        threading.Thread(
-            target=worker, name=f"auto-speak-{sid}", daemon=True,
-        ).start()
+    def session_deleted(self, sid):
+        self.narration.stop(sid)
+
+    def speech_stop(self, request, principal):
+        if not attribution.is_user_actor(principal.actor):
+            raise Refused("Only the user can stop Auto-speak.")
+        sid = request.get("session")
+        reply = request.get("reply_entry_id")
+        if not isinstance(sid, str) or not isinstance(reply, str) or not sid or not reply:
+            raise Refused("Choose a session and reply to stop.")
+        stopped = self.narration.stop(sid, reply)
+        if stopped:
+            self.runtime.publish(sid, {"auto_speak": {"phase": "stopped", "reply_entry_id": reply}})
+        return {"ok": True, "stopped": stopped}
 
     # Dictation messages
 
     def dictation_start(self, request, principal=None):
         principal = principal or Principal()
-        self._check_user_caller(principal, "dictation/start")
         sid = request.get("session")
         if sid is not None and not isinstance(sid, str):
             raise Refused("session must be a string")
@@ -353,7 +382,6 @@ class MediaService(Service):
 
     def dictation_chunk(self, request, principal=None):
         principal = principal or Principal()
-        self._check_user_caller(principal, "dictation/chunk")
         did = request.get("dictation_id")
         seq = request.get("seq")
         data = request.get("data")
@@ -381,17 +409,20 @@ class MediaService(Service):
 
     def dictation_stop(self, request, principal=None):
         principal = principal or Principal()
-        self._check_user_caller(principal, "dictation/stop")
         did = request.get("dictation_id")
+        allow_draft = request.get("allow_draft", False)
+        if type(allow_draft) is not bool:
+            raise Refused("allow_draft must be a boolean")
         try:
-            done = self.dictation.stop(did, principal.owner_key)
+            done = self.dictation.stop(did, principal.owner_key, allow_draft=allow_draft)
         except DictationError as exc:
+            if exc.draft:
+                return {"ok": False, "error": str(exc), "draft": exc.draft}
             raise Refused(str(exc)) from None
         return {"ok": True, **done}
 
     def dictation_cancel(self, request, principal=None):
         principal = principal or Principal()
-        self._check_user_caller(principal, "dictation/cancel")
         did = request.get("dictation_id")
         try:
             done = self.dictation.cancel(did, principal.owner_key)
@@ -400,44 +431,41 @@ class MediaService(Service):
         return {"ok": True, **done}
 
     def watch_dictation(self, conn, request, protocol, principal, send_event):
-        """Stream live dictation deltas/final segments over the Unix socket."""
+        """Stream live dictation deltas and final segments over the local connection."""
         principal = principal or Principal()
-        self._check_user_caller(principal, "dictation/watch")
         did = request.get("dictation_id")
         try:
-            history, box, unsubscribe = self.dictation.subscribe(
+            reader = self.dictation.subscribe(
                 did, principal.owner_key,
             )
         except DictationError as exc:
             send_event({"ok": False, "error": str(exc)})
             return
-        peer = select.poll()
-        peer.register(conn, select.POLLIN | select.POLLHUP | select.POLLERR)
+        peer = selectors.DefaultSelector()
         try:
-            for ev in history:
-                send_event(ev)
-                if "bye" in ev:
-                    return
+            peer.register(conn, selectors.EVENT_READ)
             while True:
-                if peer.poll(0):
+                if peer.select(0):
                     return
                 try:
-                    ev = box.get(timeout=0.25)
+                    ev = reader.get(timeout=0.25)
                 except queue.Empty:
                     continue
+                if ev.get("event") == "error":
+                    # The local watch consumes bye frames without yielding them.
+                    send_event({k: v for k, v in ev.items() if k != "bye"})
+                    ev = {"event": "done", "bye": "error", "dictation_id": did}
                 send_event(ev)
                 if "bye" in ev:
                     return
         except OSError:
             return
         finally:
-            unsubscribe()
+            peer.close()
 
     # Spoken replies & direct CLI transcription
 
     def speech_synthesize(self, request, principal=None):
-        principal = principal or Principal()
-        self._check_user_caller(principal, "speech/synthesize")
         sid = request.get("session")
         if sid is not None and not isinstance(sid, str):
             raise Refused("session must be a string")
@@ -490,7 +518,7 @@ class MediaService(Service):
                 service=service,
                 voice=voice,
             )
-        except (SpeechError, timeline.NewerLog) as exc:
+        except (SpeechError, *timeline.UNOPENABLE_LOG_ERRORS) as exc:
             raise Refused(str(exc)) from None
         return {
             "ok": True,
@@ -506,7 +534,6 @@ class MediaService(Service):
     def media_transcribe(self, request, principal=None):
         """Transcribe a local audio path or attachment directly (for CLI/TUI)."""
         principal = principal or Principal()
-        self._check_user_caller(principal, "media/transcribe")
         raw_path = request.get("path")
         attachment_id = request.get("attachment_id")
         if bool(raw_path) == bool(attachment_id):
@@ -594,13 +621,12 @@ class MediaService(Service):
         }
         if chosen.api is LocalWhisper:
             kwargs["env"] = harness_free_env()
+            kwargs["control_paths"] = self.runtime.paths.control
         try:
             answer = chosen.api.transcribe(chosen, audio_path, **kwargs)
         except STTError as exc:
             raise Refused(str(exc)) from None
         text = answer.text
-        if key := redact_key(chosen.key):
-            text = text.replace(key, "[redacted]")
         reply = {
             "ok": True,
             "text": text,

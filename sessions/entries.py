@@ -8,12 +8,18 @@ from uuid import uuid4
 
 from core import attribution, entries, replay
 from core.entries import Entry, EntrySpec, Link
-from core.timeline import LOG_FORMAT, LogRecord, branch_note
+from core.timeline import LOG_FORMAT, LogRecord
 
 
 def user_text(entry):
     sent = replay.sent(entry)
-    if entry.get("mid_turn") and entry.get("source") != "mcp":
+    actor = attribution.actor_of(entry)
+    is_human = (
+        attribution.is_user_actor(actor)
+        if actor is not None
+        else (entry.get("source") is None or attribution.is_user_source(entry.get("source")))
+    )
+    if entry.get("mid_turn") and is_human:
         return f"{replay.MID_TURN}\n{sent}"
     return sent
 
@@ -30,10 +36,14 @@ def declare(type, role, *traits, project=entries.plain, public=(),
 
 
 MESSAGE_FIELDS = ("text", "source", "inbox", "steer", "mid_turn", "continue",
-                  "reference", "interaction")
+                  "reference", "interaction", "actor")
 
 
 ENTRY_SPECS = (
+    declare("sessions/history", "history", "searchable", "durable_boundary",
+            project=entries.text, public=("text",)),
+    declare("sessions/history_end", "history_end", "history_end", "searchable",
+            "durable_boundary", project=entries.text, public=("text", "outcome")),
     declare("chat/user_message", "user_message", "user_message", "model_visible",
             "searchable", "durable_boundary", project=user_text, public=MESSAGE_FIELDS),
     declare("chat/assistant_reply", "assistant_reply", "assistant_reply",
@@ -48,11 +58,11 @@ ENTRY_SPECS = (
             fields_schema={"text": str, "route": (str, type(None))}),
     declare("tools/call", "tool_call", "tool_call", "model_visible", "executable",
             public=("call_id", "name", "arguments"),
-            fields_schema={"call_id": str, "name": str, "arguments": str},
+            fields_schema={"call_id": str, "name": str, "arguments": str, "namespace": str},
             required_fields=("name", "arguments")),
     declare("tools/result", "tool_result", "tool_result", "model_visible",
             "searchable", "durable_boundary", project=lambda node: node.get("result"),
-            public=("step", "call", "tool", "arguments", "result", "ran", "denied",
+            public=("step", "call", "tool", "arguments", "result", "ran", "denied", "closed",
                     "bad_call", "failed", "saved_path", "output_at", "called_through",
                     "fields", "interaction")),
     declare("sessions/header", "header", "header", "durable_boundary",
@@ -63,20 +73,22 @@ ENTRY_SPECS = (
             "searchable", "durable_boundary", project=replay.sent,
             public=(*MESSAGE_FIELDS, "summary", "left_behind", "started_from_seq")),
     declare("sessions/fork_note", "fork", "fork", "note", "model_visible",
-            project=branch_note, public=("text", "kind", "forked_from")),
+            project=entries.text, public=("text", "kind", "forked_from")),
     declare("sessions/rewind_note", "rewind", "rewind", "model_visible",
-            "durable_boundary", project=branch_note,
+            "durable_boundary", project=entries.text,
             public=("text", "left_from", "left_to")),
     declare("sessions/switch_note", "switch", "switch", "model_visible",
             project=entries.text,
-            public=("text", "kind", "from", "to", "model_failure")),
+            public=("text", "kind", "from", "to", "model_failure", "actor")),
     declare("sessions/harness_note", "note", "note", "model_visible",
             project=entries.text,
             public=("text", "kind", "model_failure", "record_type")),
+    declare("sessions/observing", "observing", "ask", "private_continuation", "durable_boundary"),
+    declare("sessions/observed", "observed", "answer", "private_continuation", "durable_boundary"),
     declare("sessions/ask", "ask", "ask", "searchable", "durable_boundary",
             project=lambda node: node.get("command", ""),
             public=("ask", "step", "call", "kind", "tool", "command", "why", "reason",
-                    "about", "choices", "choice_labels", "interaction")),
+                    "about", "choices", "choice_labels", "interaction", "storage_notice")),
     declare("sessions/answer", "answer", "answer", "model_visible", "searchable",
             "durable_boundary", project=user_text,
             public=(*MESSAGE_FIELDS, "ask", "call", "kind", "choice", "question_text",
@@ -84,7 +96,9 @@ ENTRY_SPECS = (
     declare("sessions/step", "step", "step", public=("step", "seconds")),
     declare("sessions/turn_end", "turn_end", "turn_end", "durable_boundary",
             public=("inbox", "outcome", "answer", "reply", "detail", "error", "seconds",
-                    "agent_seconds", "wait_seconds", "model_failure")),
+                    "agent_seconds", "wait_seconds", "elapsed_seconds",
+                    "weighted_tokens", "usage", "pending_ask", "model_failure",
+                    "actor", "git_state", "git_state_error")),
     declare("sessions/retry", "retry", "retry",
             public=("step", "retry", "delay", "error", "model_failure")),
 )
@@ -97,7 +111,7 @@ ROLE_BY_RECORD = {
 }
 
 
-def build_record(seq, kind, parent=None, *, time=None, fields=None, session=None,
+def build_record(seq, kind, parent=None, *, recorded_at=None, fields=None, session=None,
                  entry_id=None):
     """Build the timeline entry and its bookkeeping at the writer's boundary."""
     if isinstance(kind, Entry):
@@ -105,7 +119,7 @@ def build_record(seq, kind, parent=None, *, time=None, fields=None, session=None
             raise ValueError("an entry already carries its fields")
         entry = kind.require_root()
     else:
-        stamp = time or datetime.now().astimezone().isoformat(timespec="seconds")
+        stamp = recorded_at or datetime.now().astimezone().isoformat(timespec="seconds")
         entry = build_entry(kind, stamp, dict(fields or {}), parent, entry_id)
         if session is not None:
             entry = attribution.logged_interaction(entry, session)
@@ -114,7 +128,7 @@ def build_record(seq, kind, parent=None, *, time=None, fields=None, session=None
     return LogRecord(seq, entry, parent, LOG_FORMAT if seq == 1 else None)
 
 
-def build_entry(kind, time, fields, parent, entry_id):
+def build_entry(kind, recorded_at, fields, parent, entry_id):
     origin = {"user": "user", "assistant": "model", "tool": "tool",
               "answer": "user"}.get(kind, "system")
     role = ROLE_BY_RECORD.get(kind)
@@ -141,6 +155,9 @@ def build_entry(kind, time, fields, parent, entry_id):
         fields["text"] = fields.pop("system_prompt")
     if kind == "tool" and (target := fields.get("call")):
         links.append(Link("answers", target))
+    if kind in ("ask", "answer") and fields.get("kind") == "observation":
+        origin = "system"
+        role = "observing" if kind == "ask" else "observed"
     if kind == "ask" and (target := fields.get("call")):
         links.append(Link("asks_about", target))
     if kind == "answer" and (target := fields.get("ask")):
@@ -156,14 +173,14 @@ def build_entry(kind, time, fields, parent, entry_id):
             supplied,
             id=supplied.id or entry_id or uuid4().hex,
             origin=supplied.origin or origin,
-            created_at=supplied.created_at or time,
+            created_at=supplied.created_at or recorded_at,
             fields={**(supplied.fields or {}), **fields},
             entries=(*(supplied.entries or ()), *children)
             if children else supplied.entries,
         )
     envelope = {
         "id": entry_id or (fields.get("ask") if kind == "ask" else None),
-        "origin": origin, "created_at": time, "links": tuple(links) or None,
+        "origin": origin, "created_at": recorded_at, "links": tuple(links) or None,
         "fields": fields or None, "entries": children or None,
     }
     envelope["id"] = envelope["id"] or uuid4().hex
@@ -193,7 +210,7 @@ _log_encoder = _LogEncoder(ensure_ascii=False)
 
 
 def encode_record(record: LogRecord):
-    """The UTF-8 bytes of a complete format 8 line."""
+    """The UTF-8 bytes of a complete native log line."""
     line = {"seq": record.seq, "entry": record.entry.require_root()}
     if record.seq == 1:
         line.update(type="session", format=LOG_FORMAT)
@@ -211,7 +228,9 @@ def fork_header(record: LogRecord, last_entry, forked_from, row):
     """The copied header with its new row and its link to the fork point."""
     entry = record.entry
     links = tuple(link for link in entry.links or () if link.relation != "forked_from")
-    entry = replace(entry, fields={**(entry.fields or {}), "forked_from": forked_from,
-                                   "row": row},
+    fields = dict(entry.fields or {})
+    fields.pop("repair_inbox", None)
+    fields.pop("repair_turn_end", None)
+    entry = replace(entry, fields={**fields, "forked_from": forked_from, "row": row},
                     links=(*links, Link("forked_from", last_entry.id)))
     return replace(record, entry=entry)

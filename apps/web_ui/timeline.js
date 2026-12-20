@@ -1,12 +1,15 @@
-/* Protocol 8 timeline rendering, block-memoized draft adoption, and clean folds. */
+/* Timeline rendering, block-memoized draft adoption, and clean folds. */
 
+import { actionButton, notify } from "./controls.js";
 import { look } from "./api.js";
 import { registry } from "./components.js";
 import {
-  $, GAP_SECONDS, PAGE_RECORDS, RESULT_CHARS, clock, el, formatBytes,
-  modelFailureView, seconds, sourceWho, state,
+  $, GAP_SECONDS, PAGE_RECORDS, RESULT_CHARS, clock, copyText, el, formatBytes,
+  modelFailureLines, modelFailureView, rowOf, seconds, state,
 } from "./dom.js";
 import * as entries from "./entries.js";
+import { dotRing, icon } from "./icons.js";
+import { bindFold, expanded, setExpanded } from "./layout.js";
 import { patchMarkdown } from "./markdown.js";
 
 let hooks = {
@@ -85,7 +88,7 @@ async function toggleListen(turn, button) {
   } catch (error) {
     button.disabled = false;
     button.textContent = "Listen";
-    alert(error.message);
+    notify(error.message);
   }
 }
 
@@ -99,7 +102,19 @@ export function initTimeline(callbacks) {
 
 export function atEnd() {
   const timeline = $("timeline");
-  return timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight < 80;
+  return timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight < 2;
+}
+
+// Hidden events must not pull a reader back down, or light up Newest.
+function followChanges() {
+  const timeline = $("timeline");
+  const height = timeline.scrollHeight;
+  const following = atEnd();
+  return () => {
+    if (timeline.scrollHeight === height || timeline.hasAttribute("data-finding")) return;
+    if (following) scrollToEnd();
+    else if (!atEnd()) $("follow").hidden = false;
+  };
 }
 
 export function scrollToEnd() {
@@ -108,34 +123,57 @@ export function scrollToEnd() {
   $("follow").hidden = true;
 }
 
+// The outbox is a paint of the composer's in-flight sends. Only the journal
+// assigns a sequence number, and its inbox id replaces exactly one preview.
+export function showSending(id, text, attachments) {
+  const timeline = $("timeline");
+  const node = el("div", "entry you sending");
+  node.dataset.outgoing = id;
+  node.setAttribute("aria-label", "Sending");
+  if (text) node.append(el("div", "bubble", text));
+  for (const file of attachments) node.append(el("div", "meta", file.name));
+  node.append(el("div", "who", "Sending…"));
+  timeline.append(node);
+  scrollToEnd();
+}
+
+export function outgoing(id) {
+  let node = $("timeline").lastElementChild;
+  while (node?.dataset.outgoing) {
+    if (node.dataset.outgoing === id) return node;
+    node = node.previousElementSibling;
+  }
+}
+
+function appendEntry(node) {
+  const timeline = $("timeline");
+  let point = null;
+  let last = timeline.lastElementChild;
+  while (last?.dataset.outgoing) {
+    point = last;
+    last = last.previousElementSibling;
+  }
+  timeline.insertBefore(node, point);
+}
+
 export function earlierButton() {
   const button = el("button", "earlier ghost", `Earlier · ${state.earlier}`);
   button.type = "button";
-  button.addEventListener("click", loadEarlier);
+  button.addEventListener("click", () => loadEarlier().catch(error => notify(error.message)));
   return button;
 }
 
-export async function loadEarlier() {
+export async function loadEarlier(limit = PAGE_RECORDS, active = () => true) {
   const first = state.records.length ? state.records[0].seq : null;
   if (first === null) return;
   const id = state.open;
-  const reply = await look("session/read", {
-    session: id, before: first, limit: PAGE_RECORDS,
-  });
-  if (state.open !== id) return;
-  const expanded = new Set(Array.from($("timeline").querySelectorAll(
-    ".process[open] [data-seq]",
-  )).map((node) => node.dataset.seq));
-  const folds = new Set(Array.from($("timeline").querySelectorAll(
-    "details[open][data-fold]",
-  )).map((node) => node.dataset.fold));
-  const calls = new Set(Array.from($("timeline").querySelectorAll(
-    "details[open][data-call]",
-  )).map((node) => node.dataset.call));
+  const version = state.openVersion;
+  const reply = await look("session/read", { session: id, before: first, limit });
+  if (version !== state.openVersion || !active() || state.records[0]?.seq !== first) return;
   // Drawn again whole, the earlier ones first
   const records = reply.records.concat(state.records);
   const draft = state.draft;
-  const progressOpen = state.turn?.process.open;
+  const readingActivity = state.turn && !state.turn.process.hidden;
   state.earlier = reply.earlier_count;
   state.records = [];
   state.calls = new Map();
@@ -143,87 +181,79 @@ export async function loadEarlier() {
   state.lastSeq = 0;
   state.turn = null;
   const timeline = $("timeline");
-  const height = timeline.scrollHeight;
-  timeline.replaceChildren();
-  if (state.earlier) timeline.append(earlierButton());
+  const offset = timeline.scrollHeight - timeline.scrollTop;
+  timeline.replaceChildren(...timeline.querySelectorAll("[data-outgoing]"));
+  if (state.earlier) timeline.prepend(earlierButton());
   for (const record of records) addRecord(record, false);
-  for (const process of timeline.querySelectorAll(".process")) {
-    process.open = Array.from(process.querySelectorAll("[data-seq]"))
-      .some((node) => expanded.has(node.dataset.seq));
-  }
-  for (const fold of timeline.querySelectorAll("details")) {
-    if (folds.has(fold.dataset.fold) || calls.has(fold.dataset.call)) {
-      fold.open = true;
-    }
-  }
   if (draft) drawDraft(draft);
-  if (state.turn && progressOpen !== undefined) state.turn.process.open = progressOpen;
+  if (state.turn && readingActivity) state.turn.reveal(true);
   hooks.drawAsk();
-  timeline.scrollTop = timeline.scrollHeight - height;
+  timeline.scrollTop = timeline.scrollHeight - offset;
 }
 
 export function addRecord(record, live = true) {
   if (record.seq <= state.lastSeq) return;
-  const following = live && atEnd();
+  const follow = live ? followChanges() : null;
   state.lastSeq = record.seq;
   state.records.push(record);
+  const row = rowOf(state.open);
   const kind = entries.entryType(record);
-  if (kind === "media/speech_cache") {
-    if (live && entries.field(record, "auto_speak") && entries.field(record, "attachment_id")) {
-      playAttachmentAudio(entries.field(record, "attachment_id"), state.open);
-    }
-    return;
-  }
+  const inbox = entries.field(record, "inbox");
+  if (inbox) outgoing(inbox)?.remove();
+  if (kind !== "chat/assistant_reply") clearDraft();
+  if (kind === "media/speech_cache") return;
   if (entries.UNDRAWN_TYPES.has(kind) || record.audience === "model") return;
   if (entries.isTurnStart(record)) {
-    if (state.turn) finishProgress(state.turn, "Progress");
+    if (state.turn) finishProgress(state.turn);
     state.turnStarted = record.time;
   }
-  if (kind !== "chat/assistant_reply") clearDraft();
-  const timeline = $("timeline");
   if (record.time) {
     const at = new Date(record.time).getTime() / 1000;
     if (!state.turn && state.lastTime !== null
         && at - state.lastTime > GAP_SECONDS) {
-      timeline.append(el("div", "divider", `${seconds(at - state.lastTime)} later`));
+      appendEntry(el("div", "divider", `${seconds(at - state.lastTime)} later`));
     }
     state.lastTime = at;
   }
   const node = entryFor(record);
   if (node) {
-    const isNotice = entries.isNotice(record);
-    const isSteer = Boolean(entries.field(record, "steer"));
-    if (entries.isTurnInput(record) && !isNotice && !isSteer) {
-      timeline.append(node);
-      turnFor(record);
-    } else if (kind === "sessions/answer" || entries.isTurnInput(record)) {
-      const turn = turnFor(record);
-      if (isNotice) {
+    const input = entries.isTurnInput(record);
+    if (entries.isNotice(record) || entries.isReceipt(record)
+        || entries.NOTE_TYPES.has(kind) || (node.classList.contains("divider") && !kind.endsWith("_failed"))) {
+      // Between turns the session already exposes the resulting state in Overview.
+      const turn = entries.isNotice(record) ? turnFor(record) : state.turn;
+      if (turn) {
         turn.hasProcess = true;
+        node.dataset.seq = record.seq;
         turn.process.append(node);
-      } else {
-        turn.replies.append(node);
       }
+    } else if (input && !entries.field(record, "steer")) {
+      appendEntry(node);
+      turnFor(record);
+    } else if (kind === "sessions/answer" || input) {
+      turnFor(record).replies.append(node);
     } else {
-      timeline.append(node);
+      appendEntry(node);
     }
   }
-  if (following) scrollToEnd();
-  else if (live) $("follow").hidden = false;
+  follow?.();
 }
 
-function who(name, record, more) {
+function who(name, record, more, speakerKind = null) {
   const line = el("div", "who");
-  line.append(el("b", null, name));
+  if (name) {
+    const tag = el("b", "speaker-tag", name);
+    if (speakerKind) tag.dataset.speakerKind = speakerKind;
+    line.append(tag);
+  }
   const time = record && record.time ? clock(record.time) : "";
   const rest = [time, more].filter(Boolean).join(" · ");
-  if (rest) line.append(document.createTextNode(` · ${rest}`));
+  if (rest) line.append(document.createTextNode(name ? " · " + rest : rest));
   return line;
 }
 
 function entryFor(record) {
   const kind = entries.entryType(record);
-  const fields = entries.fieldsOf(record);
   const custom = registry.getEntry(kind);
   if (custom) return custom(record, { el, state, entries, who });
   if (entries.isTurnInput(record)) return userEntry(record);
@@ -236,12 +266,15 @@ function entryFor(record) {
     case "tools/result": return toolEntry(record);
     case "sessions/ask": return askEntry(record);
     case "sessions/answer": return answerEntry(record);
+    case "sessions/history":
+    case "sessions/history_end": {
+      const text = entries.field(record, "text");
+      return text ? el("div", "history-event", text) : null;
+    }
     case "sessions/turn_end": return turnEnd(record);
     case "sessions/retry": return modelFailureEntry(record);
     case "sessions/rewind_note": return el("div", "divider", "Rewound");
     case "sessions/switch_note": return el("div", "divider", switchText(record));
-    case "sessions/header":
-      return el("div", "divider", fields.note || "Started");
     default: return null;
   }
 }
@@ -319,12 +352,13 @@ export function userEntry(record) {
   const text = entries.messageText(record);
   const attachmentsNode = renderAttachments(record);
   const event = entries.interaction(record);
-  const node = el("div", "entry you");
+  const speaker = entries.speakerOf(record);
+  const node = el("div", speaker.kind === "user" ? "entry you" : "entry external-speaker");
   node.dataset.seq = record.seq;
   if (entries.isNotice(record)) {
     node.className = "entry notice";
     const name = record.notice_source || "Background notice";
-    node.append(who(event?.sender_session ? record.sender_name : name, record));
+    node.append(who(event?.sender_session ? record.sender_name : name, record, "", "notice"));
     if (text) node.append(el("div", "bubble", text));
     if (attachmentsNode) node.append(attachmentsNode);
     for (const action of registry.toolActions()) {
@@ -336,58 +370,94 @@ export function userEntry(record) {
   const isCont = entries.isContinue(record);
   const more = event?.action === "queue" ? "queued"
     : fields.steer ? "steer" : (isCont ? "go on" : "");
-  node.append(who(record.sender_name || sourceWho(fields.source), record, more));
-  if (isCont && !text && !attachmentsNode) return node;
-  if (text || !attachmentsNode) node.append(el("div", "bubble", text));
-  if (attachmentsNode) node.append(attachmentsNode);
-  if (state.rewindPoints.has(record.seq)) {
-    const session = state.open;
-    const button = el("button", "message-action", "Rewind and edit");
-    button.type = "button";
-    button.addEventListener("click", () => hooks.rewindMessage(session, record.seq));
-    node.append(button);
+  const byline = who(speaker.kind === "user" ? "" : speaker.label, record, more, speaker.kind);
+  if (entries.entryType(record) === "sessions/answer" && fields.question_text) {
+    node.append(el("div", "meta", fields.question_text));
   }
+  if (speaker.kind !== "user") node.append(byline);
+  if (text || !attachmentsNode) node.append(el("div", "bubble", text || (isCont ? "Continue" : fields.choice)));
+  if (speaker.kind === "user") {
+    node.setAttribute("aria-label", "You");
+    node.dataset.speakerKind = "user";
+    if (text) byline.append(copyButton("Copy", () => text));
+  }
+  if (attachmentsNode) node.append(attachmentsNode);
+  updateRewind(byline, record.seq);
+  if (speaker.kind === "user") node.append(byline);
   return node;
+}
+
+export function updateRewind(byline, seq) {
+  const old = byline.querySelector(".rewind");
+  if (!state.rewindPoints.has(seq)) {
+    old?.remove();
+  } else if (!old) {
+    const session = state.open;
+    const button = el("button", "message-action rewind", "Rewind and edit");
+    button.type = "button";
+    button.addEventListener("click", () => hooks.rewindMessage(session, seq));
+    byline.append(button);
+  }
+}
+
+function copyButton(label, content) {
+  const button = el("button", "message-action", label);
+  button.type = "button";
+  button.addEventListener("click", async () => {
+    try {
+      await copyText(content());
+      button.textContent = "Copied";
+      setTimeout(() => { button.textContent = label; }, 1800);
+    } catch (error) { notify(error.message); }
+  });
+  return button;
 }
 
 function turnFor(record) {
   if (state.turn) return state.turn;
   const node = el("article", "entry zero turn");
-  const isNotice = entries.isNotice(record);
-  node.append(who("ZERO", { time: state.turnStarted || record?.time },
-    isNotice ? `Following up on ${record.notice_source || "Background notice"}` : ""));
-  const process = el("details", "process");
-  const summary = el("summary", null, "Thinking…");
-  const liveStep = el("div", "process-step live-step", "Thinking");
-  process.append(summary, liveStep);
-  const progress = el("div", "turn-progress active");
-  progress.append(process);
+  const line = who("ZERO", { time: state.turnStarted || record?.time }, "", "zero");
+  const progress = el("button", "turn-progress active");
+  const summary = el("span", "activity-title", "Activity");
+  const metrics = el("span", "activity-metrics");
+  const process = el("div", "process");
+  const liveStep = el("div", "process-step live-step", "Waiting for a response");
+  const seq = record?.seq ?? state.lastSeq + 1;
+  process.id = "activity-" + seq;
+  process.append(liveStep);
+  progress.type = "button";
+  progress.setAttribute("aria-controls", process.id);
+  progress.append(summary, metrics, dotRing());
+  line.append(progress);
   const replies = el("div", "turn-replies");
   const actions = el("div", "turn-actions");
-  const copy = el("button", "message-action", "Copy response");
-  copy.type = "button";
-  copy.hidden = true;
   const texts = [];
-  copy.addEventListener("click", async () => {
-    try {
-      await navigator.clipboard.writeText(texts.join("\n\n"));
-      copy.textContent = "Copied";
-      setTimeout(() => { copy.textContent = "Copy response"; }, 1800);
-    } catch (error) { alert(`Could not copy: ${error.message}`); }
-  });
+  const copy = copyButton("Copy response", () => texts.join("\n\n"));
+  copy.hidden = true;
   const listen = el("button", "message-action listen-button", "Listen");
   listen.type = "button";
   listen.hidden = true;
   listen.setAttribute("aria-pressed", "false");
   actions.append(copy, listen);
-  node.append(replies, progress, actions);
-  $("timeline").append(node);
+  node.append(line, process, replies, actions);
+  appendEntry(node);
   const turn = {
     node, progress, process, summary, replies, copy, listen, texts, liveStep,
     lastReplyId: null,
-    phase: "Thinking", hasProcess: false,
+    metrics, hasProcess: false, key: `activity:${state.open}:${seq}`,
+    reveal(open) {
+      process.hidden = !open;
+      progress.setAttribute("aria-expanded", String(open));
+    },
   };
+  turn.reveal(expanded(turn.key, false));
+  progress.addEventListener("click", () => {
+    delete process.dataset.findReveal;
+    turn.reveal(process.hidden);
+    setExpanded(turn.key, !process.hidden);
+  });
   state.turn = turn;
+  hooks.drawAsk();
   listen.addEventListener("click", () => toggleListen(turn, listen));
   return turn;
 }
@@ -399,16 +469,14 @@ function assistantEntry(record) {
   const content = entries.assistantText(record);
   const turn = turnFor(record);
   turn.liveStep.remove();
+  finishRetry(turn, fields);
   if (reasoning || calls.length) {
     turn.hasProcess = true;
     const node = el("div", "process-step");
     node.dataset.seq = record.seq;
     turn.process.append(node);
     if (reasoning) {
-      const fold = el("details", "thinking");
-      fold.dataset.fold = `thinking-${record.seq}`;
-      fold.append(el("summary", null, "Thinking"), el("div", "body", reasoning));
-      node.append(fold);
+      node.append(patchMarkdown(el("div", "reasoning"), reasoning));
     }
     for (const call of calls) {
       node.append(workEntry(
@@ -450,15 +518,16 @@ function assistantEntry(record) {
   }
   const attachmentsNode = renderAttachments(record);
   if (attachmentsNode) turn.replies.append(attachmentsNode);
-  showProgress(turn, calls.length ? "Working" : "Thinking");
+  showProgress(turn);
   return null;
 }
 
 function workEntry(call, name, args) {
-  const fold = el("details", "call");
+  const fold = bindFold(el("details", "call"), `call:${state.open}:${call}`);
   fold.dataset.call = call;
-  fold.append(el("summary", null, "Working"), el("div", "body", "In progress"));
-  if (name) fold.append(el("strong", null, name));
+  const line = el("summary");
+  line.append(el("strong", null, name || "Tool call"), el("span", "body", "In progress"));
+  fold.append(line);
   if (args && args !== "{}") fold.append(el("pre", null, args));
   state.calls.set(call, fold);
   return fold;
@@ -477,11 +546,13 @@ function toolEntry(record) {
     const turn = turnFor(record);
     turn.hasProcess = true;
     turn.liveStep.remove();
-    showProgress(turn, "Working");
+    showProgress(turn);
     turn.process.append(step);
   }
-  fold.querySelector(".body").textContent = fields.denied ? "Declined"
-    : fields.failed || fields.bad_call ? "Failed" : "Finished";
+  fold.querySelector(".body").textContent = fields.closed === "unknown" ? "Outcome unknown"
+    : fields.closed === "not_started" ? "Not run"
+    : fields.denied ? "Declined"
+    : fields.ran === false || fields.failed || fields.bad_call ? "Failed" : "Finished";
   const result = fields.result || "";
   if (result) {
     const output = result.length > RESULT_CHARS
@@ -493,9 +564,7 @@ function toolEntry(record) {
   const attachmentsNode = renderAttachments(record);
   if (attachmentsNode) {
     const items = entries.attachmentsOf(record);
-    const isDeliverable = fields.tool === "present_file"
-      || items.some((item) => item.delivery === "reference");
-    if (isDeliverable) {
+    if (entries.isDeliverable(record, items)) {
       attachmentsNode.dataset.tool = fields.tool || "deliverable";
       turnFor(record).replies.append(attachmentsNode);
     } else {
@@ -504,7 +573,7 @@ function toolEntry(record) {
   }
   const suggestionsNode = renderSearchSuggestions(record);
   if (suggestionsNode) {
-    suggestionsNode.dataset.tool = fields.tool || "web_search";
+    suggestionsNode.dataset.tool = fields.tool || "search_web";
     turnFor(record).replies.append(suggestionsNode);
   }
   for (const action of registry.toolActions()) {
@@ -517,21 +586,23 @@ function toolEntry(record) {
 function askEntry(record) {
   const turn = turnFor(record);
   turn.hasProcess = true;
-  showProgress(turn, turn.phase, true);
+  showProgress(turn, true);
   return null;
 }
 
 function answerEntry(record) {
   const fields = entries.fieldsOf(record);
   const turn = turnFor(record);
-  showProgress(turn, turn.phase, false);
-  const node = el("div", "entry you");
+  showProgress(turn, false);
+  if (!entries.isReceipt(record)) return userEntry(record);
+  const node = el("div", "receipt");
   const event = entries.interaction(record);
   const action = { approve: "approved", decline: "declined" }[event?.action]
-    || "answered";
+    || (fields.yes === true ? "approved" : fields.yes === false ? "declined" : "answered");
   const target = event?.target?.ask || entries.askId(record);
-  node.append(who(record.sender_name || sourceWho(fields.source), record,
-    [action, target].filter(Boolean).join(" · ")));
+  const speaker = entries.speakerOf(record);
+  node.append(who(speaker.label, record,
+    [action, target].filter(Boolean).join(" · "), speaker.kind));
   if (fields.question_text) {
     node.append(el("div", "meta", fields.question_text));
   }
@@ -542,14 +613,17 @@ function answerEntry(record) {
 
 function turnEnd(record) {
   const fields = entries.fieldsOf(record);
+  for (const child of entries.childrenOf(record)) {
+    if (child.type === "tools/result" && child.origin === "tool") {
+      toolEntry({ ...record, entry: child });
+    }
+  }
   const failure = entries.modelFailure(record);
-  const failed = fields.outcome === "failed" || fields.error;
-  const text = [fields.outcome, seconds(fields.seconds),
-    fields.error || fields.detail || ""].filter(Boolean).join(" · ");
+  const failed = ["failed", "quota_exhausted"].includes(fields.outcome) || fields.error;
   const turn = turnFor(record);
   if (failure) {
     turn.hasProcess = true;
-    turn.replies.append(modelFailureView(failure));
+    turn.replies.append(modelFailureView(failure, record.seq));
   }
   if (!turn.texts.length && fields.answer) {
     const reply = el("div", "public-reply");
@@ -559,13 +633,45 @@ function turnEnd(record) {
     turn.copy.hidden = false;
     turn.listen.hidden = false;
   }
-  finishProgress(
-    turn,
-    failure ? `Stopped · ${seconds(fields.seconds)}` : text || "Completed",
-    { outcome: fields.outcome, hasFailure: Boolean(failure) },
-  );
-  if (failed) turn.summary.classList.add("failed");
+  const error = fields.error || fields.detail;
+  if (!failure && error) turn.replies.append(el("div", failed ? "error" : "sub", error));
+  finishProgress(turn, {
+    seq: record.seq, outcome: failure ? "stopped" : fields.outcome, failed,
+    duration: fields.seconds ?? fields.elapsed_seconds,
+  });
   return null;
+}
+
+// A retry belongs to one model call. Only that call's answer proves recovery.
+function retryEntry(turn, record, failure) {
+  const { step, retry } = entries.fieldsOf(record);
+  const server = failure.server;
+  const title = failure.server_title || server;
+  const prior = turn.retry;
+  if (!prior || prior.step !== step || prior.server !== server || retry !== prior.attempt + 1) {
+    finishRetry(turn);
+    const details = el("details", "model-retry");
+    const label = el("summary");
+    details.append(label);
+    bindFold(details, `failure:${state.open}:${record.seq}`);
+    turn.retry = { step, server, title, details, label };
+    turn.replies.append(details);
+  }
+  const { details, label } = turn.retry;
+  turn.retry.attempt = retry;
+  label.textContent = `Retrying ${title}…` + (retry > 1 ? ` · ${retry}` : "");
+  details.append(el("div", null, modelFailureLines(failure).join("\n")));
+}
+
+function finishRetry(turn, answer) {
+  if (!turn.retry) return;
+  const { step, server, title, attempt, label, details } = turn.retry;
+  turn.retry = null;
+  const recovered = answer && answer.step === step && answer.retries === attempt
+    && (!answer.fallback || answer.fallback.split("/")[0] === server);
+  label.textContent = (recovered ? "Recovered · " : "") + title
+    + ` · ${attempt} ${attempt === 1 ? "retry" : "retries"}`;
+  turn.process.append(details);
 }
 
 function modelFailureEntry(record) {
@@ -573,43 +679,68 @@ function modelFailureEntry(record) {
   if (failure) {
     const turn = turnFor(record);
     turn.hasProcess = true;
-    turn.replies.append(modelFailureView(failure));
+    if (failure.next_action === "retry") {
+      retryEntry(turn, record, failure);
+    } else {
+      finishRetry(turn);
+      turn.replies.append(modelFailureView(failure, record.seq));
+    }
   }
   return null;
 }
 
-export function showProgress(turn, phase,
-                             waiting = turn.progress.classList.contains("waiting")) {
-  turn.phase = phase;
-  turn.progress.classList.toggle("waiting", waiting);
-  const label = waiting ? "Waiting for you" : phase + "…";
-  if (turn.summary.textContent !== label) turn.summary.textContent = label;
+function activityMetrics(turn, duration) {
+  const count = state.calls.size;
+  const elapsed = duration == null ? "" : duration < .1 ? "< 0.1 s" : seconds(duration);
+  const text = [count ? count + (count === 1 ? " call" : " calls") : "", elapsed].filter(Boolean).join(" · ");
+  if (turn.metrics.textContent !== text) turn.metrics.textContent = text;
 }
 
-export function finishProgress(turn, label, options = {}) {
+export function showProgress(turn, waiting = turn.progress.classList.contains("waiting")) {
+  turn.progress.classList.toggle("waiting", waiting);
+  const label = waiting ? "Waiting for you" : "Activity";
+  if (turn.summary.textContent !== label) turn.summary.textContent = label;
+  activityMetrics(turn);
+}
+
+export function finishProgress(turn, { outcome, seq, duration, failed } = {}) {
   turn.liveStep.remove();
+  finishRetry(turn);
+  turn.progress.querySelector(".dot-ring")?.remove();
   for (const fold of state.calls.values()) {
     const status = fold.querySelector(".body");
     if (status.textContent === "In progress") status.textContent = "No result recorded";
   }
-  const omitBlank = options.outcome === "answered"
-    && !turn.hasProcess && !options.hasFailure;
-  turn.progress.classList.remove("active", "waiting");
-  if (omitBlank) {
+  const normal = !outcome || ["answered", "completed", "done"].includes(outcome);
+  if (normal && !turn.hasProcess && !failed) {
     turn.progress.remove();
+    turn.process.remove();
   } else {
-    turn.summary.textContent = label;
-    turn.node.insertBefore(turn.progress, turn.replies);
+    // End sequence is stable even when a page starts partway through a turn.
+    if (seq) {
+      turn.key = `activity:${state.open}:end:${seq}`;
+      turn.reveal(expanded(turn.key, !turn.process.hidden));
+    }
+    turn.progress.classList.remove("active", "waiting");
+    if (failed) turn.progress.classList.add("failed");
+    turn.summary.textContent = normal ? "Activity" : outcome.replaceAll("_", " ");
+    activityMetrics(turn, duration);
+    if (!turn.process.firstElementChild) {
+      turn.progress.disabled = true;
+      turn.progress.removeAttribute("aria-controls");
+      turn.progress.removeAttribute("aria-expanded");
+      turn.process.remove();
+    }
   }
   state.turn = null;
   state.calls.clear();
+  hooks.drawAsk();
 }
 
 function noteEntry(record) {
   const fields = entries.fieldsOf(record);
   const kind = fields.kind || "note";
   const name = kind.startsWith("job") ? "Job"
-    : kind.startsWith("round") ? "Rounds"
     : kind.startsWith("subagent") ? "Subagent" : "ZERO";
   const node = el("div", "entry");
   node.append(who(name, record, kind.replace(/_/g, " ")));
@@ -617,24 +748,61 @@ function noteEntry(record) {
   return node;
 }
 
-export function drawDraft(draft) {
-  state.draft = draft;
-  const turn = turnFor({});
-  const following = atEnd();
-  let node = $("draft");
-  if (!node) {
-    node = el("div", "public-reply draft");
-    node.id = "draft";
-  }
+function characterCount(text) {
+  // The server counts Unicode characters. String.length counts UTF-16 units.
+  let count = 0;
+  for (const character of text) count += 1;
+  return count;
+}
+
+export function applyDraftDelta({ step, offset, delta, reasoning, reasoning_delta: summary, calls }) {
+  const current = state.draft;
+  const length = current?.textLength ?? 0;
+  if (!Number.isInteger(step) || (current && current.step !== step)
+      || offset !== length || typeof delta !== "string") return;
+  if (summary && (current?.reasoning ?? 0) + characterCount(summary) !== reasoning) return;
+  drawDraft({
+    ...current, step, text: (current?.text ?? "") + delta, reasoning, calls,
+    reasoning_text: (current?.reasoning_text ?? "") + (summary ?? ""),
+  }, length + characterCount(delta));
+}
+
+export function drawDraft(draft, textLength = characterCount(draft.text ?? "")) {
+  state.draft = { ...draft, textLength };
   const text = draft.reply && !draft.reply.answer?.trim() ? "" : draft.text;
-  drawPublicReply(node, draft.reply, text, state.lastSeq + 1);
-  const phase = draft.calls?.length || text ? "Working" : "Thinking";
-  showProgress(turn, phase);
-  turn.liveStep.textContent = phase;
+  let node = $("draft");
+  const follow = text || node || !state.turn?.process.hidden ? followChanges() : null;
+  const turn = turnFor({});
+  if (draft.reasoning_text) {
+    if (!turn.liveSummary) {
+      turn.liveStep.replaceChildren();
+      turn.liveStep.classList.add("reasoning");
+    }
+    if (turn.liveSummary !== draft.reasoning_text) {
+      patchMarkdown(turn.liveStep, draft.reasoning_text);
+      turn.liveSummary = draft.reasoning_text;
+    }
+  } else {
+    const step = draft.calls?.length ? "Preparing a tool call"
+      : text ? "Writing the response" : "Waiting for a response";
+    if (turn.liveSummary || turn.liveStep.textContent !== step) {
+      turn.liveSummary = "";
+      turn.liveStep.classList.remove("reasoning");
+      turn.liveStep.textContent = step;
+    }
+  }
   if (!turn.liveStep.parentNode) turn.process.append(turn.liveStep);
-  node.hidden = !text;
-  if (node.parentNode !== turn.replies) turn.replies.append(node);
-  if (following) scrollToEnd();
+  if (text) {
+    if (!node) {
+      node = el("div", "public-reply draft");
+      node.id = "draft";
+      turn.replies.append(node);
+    }
+    drawPublicReply(node, draft.reply, text, state.lastSeq + 1);
+  } else {
+    node?.remove();
+  }
+  follow?.();
 }
 
 function drawPublicReply(node, reply, fallback, seq) {
@@ -664,16 +832,13 @@ function drawPublicReply(node, reply, fallback, seq) {
         const button = el("button", "reply-label", label);
         button.type = "button";
         button.setAttribute("aria-controls", key);
-        try { body.hidden = sessionStorage.getItem(key) === "folded"; }
-        catch { /* This browser keeps fold state only in the open reply. */ }
+        body.hidden = !expanded(key);
         button.setAttribute("aria-expanded", String(!body.hidden));
         button.addEventListener("click", () => {
+          delete body.dataset.findReveal;
           body.hidden = !body.hidden;
           button.setAttribute("aria-expanded", String(!body.hidden));
-          try {
-            if (body.hidden) sessionStorage.setItem(key, "folded");
-            else sessionStorage.removeItem(key);
-          } catch { /* Folding also works without browser storage. */ }
+          setExpanded(key, !body.hidden);
         });
         section.append(button);
       }

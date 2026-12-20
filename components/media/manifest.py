@@ -2,17 +2,13 @@
 
 import shutil
 
-import settings
 from components.media import SETTINGS, entries, tools as media_tools, transcribe
 from components.media.service import MediaService
-from components.model import SERVICE_CURRENT_SERVER, SERVICE_OFF
-from components.model import servers as model_servers
-from components.model.servers import ModelServerError
+from components.model import SERVICE_AUTO
 from core import tools
-from core.components import ComponentManifest, ServiceBuild, SessionBuild
+from core.components import ComponentManifest, Diagnostic, ServiceBuild, SessionBuild
 
-AUDIO_CAPTURE_BINARIES = ("pw-record", "arecord")
-AUDIO_PLAYBACK_BINARIES = ("pw-play", "paplay", "ffplay", "aplay")
+from operating_system import audio
 
 
 def register():
@@ -33,7 +29,7 @@ def prepare_session(build: SessionBuild):
         else:
             chosen = build.limits[key]
         if chosen is None:
-            chosen = SERVICE_CURRENT_SERVER
+            chosen = SERVICE_AUTO
         build.settings[key] = chosen
     if "auto_speak" in build.options:
         auto_speak = build.options["auto_speak"]
@@ -58,89 +54,41 @@ def service(build: ServiceBuild):
     )
 
 
-def stt_service_status():
-    """Default session speech-to-text selection without contacting any service."""
-    try:
-        config = settings.load()
-        model = config["model"]
-        server = (
-            model_servers.model_address(model, model_servers.table())[0]
-            if model
-            else None
-        )
-        available = transcribe.available_stt_services()
-        chosen_setting = config["stt_service"]
-        chosen, reason = transcribe.select_stt_service(
-            available, server, chosen_setting,
-        )
-    except (settings.SettingsError, ModelServerError):
-        return False, "Speech-to-text service could not read its configuration."
-    choices = ", ".join(available) or "none"
-    if chosen_setting == SERVICE_OFF:
-        return True, f"Speech-to-text is off. Available services are {choices}."
-    if chosen is None:
-        return False, f"Speech-to-text. {reason} Available services are {choices}."
-    return True, (
-        f"Speech-to-text uses {chosen.label}. {reason}. "
-        f"Available services are {choices}."
-    )
-
-
 def audio_binary_notes(which=shutil.which):
     """Report optional OS audio capture and playback binaries for TUI/CLI."""
-    lines = []
-    cap_found = next(
-        ((name, path) for name in AUDIO_CAPTURE_BINARIES if (path := which(name))),
-        None,
-    )
-    if cap_found:
-        lines.append((
-            "✓",
-            f"Optional {cap_found[0]} (terminal audio capture): {cap_found[1]}",
-        ))
-    else:
-        lines.append((
-            "!",
-            "Optional pw-record / arecord not found (terminal mic capture "
-            "unavailable; file-path transcription and browser mic still work)",
-        ))
-    play_found = next(
-        ((name, path) for name in AUDIO_PLAYBACK_BINARIES if (path := which(name))),
-        None,
-    )
-    if play_found:
-        lines.append((
-            "✓",
-            f"Optional {play_found[0]} (terminal audio playback): {play_found[1]}",
-        ))
-    else:
-        lines.append((
-            "!",
-            "Optional pw-play / paplay / ffplay / aplay not found (terminal "
-            "audio playback unavailable; browser Listen and --output still work)",
-        ))
-    return lines
+    cap_name, cap_path = audio.capture_binary(which)
+    play_name, play_path = audio.playback_binary(which)
+    return [
+        Diagnostic.optional(
+            "host", cap_path,
+            f"Optional {cap_name} (terminal audio capture): {cap_path}" if cap_path else
+            f"Optional {' / '.join(audio.CAPTURE_BINARIES)} not found "
+            "(terminal mic capture unavailable. File transcription and browser mic still work.)",
+            "optional_binary",
+        ),
+        Diagnostic.optional(
+            "host", play_path,
+            f"Optional {play_name} (terminal audio playback): {play_path}" if play_path else
+            f"Optional {' / '.join(audio.PLAYBACK_BINARIES)} not found "
+            "(terminal audio playback unavailable. Browser Listen and --output still work.)",
+            "optional_binary",
+        ),
+    ]
 
 
 def doctor(workspace=None):
-    """Report optional local STT and OS audio binaries plus STT routing."""
-    lines = []
+    """Report optional local STT and OS audio binaries."""
     kind, found = transcribe.local_stt_binary(shutil.which)
-    if found:
-        lines.append((
-            "✓",
-            f"Optional {kind} (local offline speech-to-text): {found}",
-        ))
-    else:
-        lines.append((
-            "!",
-            "Optional whisper-cli / whisper not found (local offline "
-            "speech-to-text unavailable; configured server STT still works)",
-        ))
-    lines.extend(audio_binary_notes(shutil.which))
-    ready, status = stt_service_status()
-    lines.append(("✓" if ready else "!", status))
-    return lines
+    return [
+        Diagnostic.optional(
+            "host", found,
+            f"Optional {kind} (local offline speech-to-text): {found}" if found else
+            "Optional whisper-cli / whisper not found (local offline speech-to-text unavailable. "
+            "Configured server STT still works.)",
+            "optional_binary",
+        ),
+        *audio_binary_notes(shutil.which),
+    ]
 
 
 MANIFEST = ComponentManifest(

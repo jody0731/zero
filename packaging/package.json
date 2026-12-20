@@ -1,0 +1,1 @@
+{"name":"zero-build","private":true,"devDependencies":{"electron-builder":"26.18.0","electron-updater":"6.8.12","playwright-core":"1.66.0"}}

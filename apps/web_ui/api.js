@@ -1,6 +1,6 @@
 /* HTTP door requests, browser pairing, and model capability lookups. */
 
-import { effortLabel, effortProblem, state } from "./dom.js";
+import { effortLabel, effortProblem, effortSupport, effortValues, el, state } from "./dom.js";
 
 let wakeHandler = () => {};
 
@@ -24,6 +24,10 @@ export async function pairBrowser() {
     history.replaceState(null, "", location.pathname
       + (fragment.size ? `#${fragment}` : ""));
   }
+  return restoreBrowser();
+}
+
+async function restoreBrowser() {
   const key = localStorage.getItem("zero.browser");
   if (!key) return;
   const response = await fetch("/api/browser", {
@@ -37,7 +41,25 @@ export async function pairBrowser() {
   }
 }
 
-export async function post(payload, restored = false) {
+export function recoverDoor() {
+  return globalThis.zeroDesktop?.recover ? globalThis.zeroDesktop.recover() : restoreBrowser();
+}
+
+// A dropped reply is ambiguous. A mutation gets only its normal one retry,
+// with the original request ID, even if Desktop had to restore the door.
+export async function post(payload, retryChange = false) {
+  try {
+    return await request(payload);
+  } catch (error) {
+    const { status } = error;
+    if (status >= 400 && status < 500 && status !== 408 && status !== 429) throw error;
+    if (!status && globalThis.zeroDesktop?.recover) await recoverDoor();
+    else if (!retryChange) throw error;
+    return request(payload);
+  }
+}
+
+async function request(payload, restored = false) {
   const reply = await fetch("/api/request", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -46,16 +68,24 @@ export async function post(payload, restored = false) {
   });
   if (reply.status === 401) {
     if (!restored) {
-      await pairBrowser();
-      return post(payload, true);
+      try { await recoverDoor(); }
+      catch (error) {
+        error.status = reply.status;
+        throw error;
+      }
+      return request(payload, true);
     }
     const error = new Error("This browser is not paired. Run zero web once.");
     error.status = 401;
     throw error;
   }
-  const body = await reply.json();
-  if (!reply.ok) throw new Error(body.error || `HTTP ${reply.status}`);
-  return body;
+  if (!reply.ok) {
+    const body = await reply.json().catch(() => null);
+    const error = new Error(body?.error || `HTTP ${reply.status}`);
+    error.status = reply.status;
+    throw error;
+  }
+  return reply.json();
 }
 
 // A look: its reply, an error thrown for a no
@@ -69,17 +99,17 @@ export async function look(message, fields) {
 // never came back, so the server runs it once
 export async function change(message, fields) {
   const payload = { message, id: newId(), ...(fields || {}) };
-  let reply;
-  try {
-    reply = await post(payload);
-  } catch (error) {
-    if (error.status === 401) throw error;
-    reply = await post(payload);
-  }
+  const reply = await post(payload, true);
   wakeHandler();
+  // The door can report a socket or startup failure in an HTTP 200 response.
+  if (!reply.ok
+      && /^(?:ZERO's (?:old )?server |another zero has been starting ZERO's server )/.test(reply.error || "")) {
+    throw new Error(reply.error);
+  }
   if (!reply.ok) {
     const error = new Error(reply.error);
     error.modelFailure = reply.model_failure;
+    error.refused = true;
     throw error;
   }
   return reply;
@@ -126,7 +156,7 @@ export async function uploadAttachment(file, opts = {}, restored = false) {
   });
   if (reply.status === 401) {
     if (!restored) {
-      await pairBrowser();
+      await recoverDoor();
       return uploadAttachment(file, opts, true);
     }
     const error = new Error("This browser is not paired. Run zero web once.");
@@ -144,6 +174,15 @@ export async function uploadAttachment(file, opts = {}, restored = false) {
   return body.attachment;
 }
 
+// A saved explicit effort needs its first validation. Subsequent sends
+// use the last result while the picker refreshes its evidence.
+export function knownCapabilities(model, tools, explicitEffort) {
+  const entry = state.features.get(JSON.stringify([model, tools]));
+  if (!entry || Date.now() >= entry.until) void modelCapabilities(model, tools);
+  if (!entry?.result && explicitEffort) return modelCapabilities(model, tools);
+  return entry?.result;
+}
+
 export async function modelCapabilities(model, tools, fresh = false) {
   if (!model) return null;
   const key = JSON.stringify([model, tools]);
@@ -151,18 +190,73 @@ export async function modelCapabilities(model, tools, fresh = false) {
   if (!fresh && saved && Date.now() < saved.until) {
     return saved.reply.catch(() => null);
   }
-  const reply = change("model/features", { model, cached_only: true, tools });
-  state.features.set(key, { until: Date.now() + 15000, reply });
+  const reply = change("model/features", { model, tools });
+  const pending = { until: Date.now() + 15000, reply, result: saved?.result };
+  state.features.set(key, pending);
+  const forget = () => {
+    if (state.features.get(key) === pending) state.features.delete(key);
+  };
+  // An account can change from another app between picker reads.
+  reply.then((result) => {
+    if (result.registration_id) forget();
+    else pending.result = result;
+  }, forget);
   return fresh ? reply : reply.catch(() => null);
 }
 
-export function labelEfforts(input, reply, note) {
-  for (const option of input.options) {
-    const supported = reply?.thinking_efforts?.[option.value];
-    option.disabled = supported === false;
+export async function inheritedEffortReset(model, effort) {
+  if (!model || !effort || effort === "default") return "";
+  const reply = await modelCapabilities(model, true);
+  if (effortSupport(reply, effort) === false && !effortProblem(reply, "default")) {
+    return `Thinking effort reset from ${effort} to Default for ${model}.`;
+  }
+  return "";
+}
+
+export async function changeDraftModel(draft, model) {
+  const previous = draft.model;
+  const effort = draft.thinking_effort;
+  const feedback = model !== previous && !draft._explicitEffort
+    ? await inheritedEffortReset(model, effort) : "";
+  if (state.newSession !== draft || draft.model !== previous) return "";
+  draft.model = model;
+  draft._explicitModel = true;
+  if (feedback && !draft._explicitEffort && draft.thinking_effort === effort) {
+    draft.thinking_effort = "default";
+    return feedback;
+  }
+  return "";
+}
+
+export function labelEfforts(input, reply, note, selected = input.value || "default", opts = {}) {
+  const unsetMeans = opts.unsetMeans || null;
+  const effectiveSelected = (selected === null || selected === undefined || selected === "")
+    ? (unsetMeans ? "" : "default")
+    : selected;
+  const choices = [
+    ...(unsetMeans ? [""] : []),
+    ...new Set([...effortValues(reply), ...(effectiveSelected ? [effectiveSelected] : [])]),
+  ];
+  input.replaceChildren(...choices.map((value) => {
+    if (value === "") {
+      const option = el("option", null, unsetMeans);
+      option.value = "";
+      return option;
+    }
+    const supported = effortSupport(reply, value);
     const suffix = supported === false ? " (unavailable)"
       : supported === null ? " (unverified)" : "";
-    option.textContent = effortLabel(option.value) + suffix;
-  }
-  note.textContent = effortProblem(reply, input.value);
+    const option = el("option", null, effortLabel(value, reply) + suffix);
+    option.value = value;
+    option.disabled = supported === false;
+    return option;
+  }));
+  input.value = effectiveSelected;
+  const hidden = !unsetMeans && effectiveSelected === "default"
+    && reply?.thinking_effort?.status === "verified_none"
+    && !reply.thinking_effort.thinking_toggle;
+  const wrapper = input.closest(".setting-row") || input.closest("label");
+  if (wrapper) wrapper.hidden = hidden;
+  note.hidden = hidden;
+  note.textContent = effectiveSelected ? effortProblem(reply, effectiveSelected, true) : "";
 }

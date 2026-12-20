@@ -1,19 +1,19 @@
-"""Find ZERO's HTTP door, or start it: a knock on its port says whether
-something listens there (systemd's socket counts: the knock starts the door).
-Where nothing does, the door starts as a transient systemd user unit (a cgroup
-of its own, so ZERO's server never takes it for one of its own commands),
-else as a detached process; a lock keeps two clients from starting two.
-"""
+"""Find the browser service or start it on demand under the home's launch lock."""
 
-import fcntl
 import http.client
-import socket
+import os
+from pathlib import Path
 import subprocess
 import time
+from urllib.parse import urlencode
 
+from operating_system import activation, home_lock, loopback_listening, services
 from apps.http_door import guard
-from apps.http_door.systemd_units import door_command, systemd_usable
-from client.connection import NotRunning, read_token
+from client.connection import Connection, NotRunning, read_token
+from client.launcher import ensure_server, hello
+from installation import coordinator, install_folder, web_host
+from paths import CUSTODY_DIR_ENV, own_python, release_command, release_folder
+from protocol import version
 
 # How long a start may take before the door answers
 START_SECONDS = 10
@@ -27,11 +27,7 @@ def url(paths):
 
 def knock(port, seconds=KNOCK_SECONDS):
     """Whether something takes connections on 127.0.0.1:`port`."""
-    try:
-        with socket.create_connection(("127.0.0.1", port), timeout=seconds):
-            return True
-    except OSError:
-        return False
+    return loopback_listening(port, seconds)
 
 
 def answers(paths, seconds=2.0):
@@ -51,58 +47,99 @@ def answers(paths, seconds=2.0):
         conn.close()
 
 
-def start_command(paths, unit, command):
-    """systemd-run's argv for the door: a unit of its own."""
-    setenv = [f"--setenv={k}={v}" for k, v in paths.environment().items()]
-    return ["systemd-run", "--user", f"--unit={unit}", "--collect", "--quiet",
-            f"--description=ZERO's HTTP door, for {paths.home}", *setenv,
-            "--", *command]
+def door_command(code=None, *, paths=None):
+    """Installed activation follows the stable command. On demand, match the server."""
+    code = Path(code) if code else Path(__file__).resolve().parents[2]
+    release = release_folder(code)
+    if release is None:
+        return [*own_python(), str(code / "apps/cli/main.py"), "http-door", "serve"]
+    store = install_folder.store_for(release)
+    if store is not None:
+        if paths is None:
+            command = store.path / "launcher" / release_command(release).name
+            return [str(command), "http-door", "serve"]
+        running = hello(paths)
+        try:
+            release = store.newest(
+                paths.home, protocol=version.PROTOCOL, features=version.REQUIRED_FEATURES,
+                version=running["version"] if running and not running["development"] else None,
+            )
+        except (OSError, install_folder.InstallError) as error:
+            raise NotRunning(str(error)) from None
+    return [str(release_command(release)), "http-door", "serve"]
+
+
+DETACHED = "ZERO_DETACHED_HTTP_DOOR"
 
 
 def ensure_door(paths, command=None, popen=subprocess.Popen,
-                run=subprocess.run, systemd=None, seconds=START_SECONDS):
+                run=subprocess.run, managed=None, seconds=START_SECONDS):
     """The door's URL once something answers on its port: started here when
     nothing does. NotRunning when it doesn't start, or the port is another
     program's."""
     port = paths.http_door_port
-    if knock(port):
-        if answers(paths):
-            return url(paths)
-        raise NotRunning(f"127.0.0.1:{port} is another program's; set "
-                         "[http_door] port in config.toml to another")
-    command = command or door_command()
-    paths.make()
-    with open(paths.run / "http-door-start.lock", "a+") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    store = install_folder.installed()
+    host = web_host.WebHost(store, paths.home) if store else None
+
+    def ready():
+        if not answers(paths, seconds=seconds):
+            return False
+        if host:
+            record = host.active()
+            if record is None or (record["version"], record["port"]) != (selected, port):
+                raise NotRunning(f"127.0.0.1:{port} is serving a different ZERO installation.")
+        return True
+
+    try:
+        lease = home_lock.acquire_door_start_lock(paths, wait_seconds=seconds)
+    except home_lock.HomeLockBusy as error:
+        raise NotRunning(str(error)) from None
+    with lease:
+        # A coordinator may have left an unfinished transaction while we waited.
+        try:
+            coordinator.ensure_startable(store)
+        except (install_folder.Busy, install_folder.InstallError) as error:
+            raise NotRunning(str(error)) from None
+        if host:
+            running = hello(paths)
+            selected = (running["version"] if running and not running["development"]
+                        else store.current_version())
+            try:
+                host.retire(keep=(selected, port), seconds=seconds)
+            except TimeoutError as error:
+                raise NotRunning(str(error)) from error
         if knock(port):
-            return url(paths)
-        if systemd is None:
-            systemd = systemd_usable(run)
+            if ready():
+                return url(paths)
+            raise NotRunning(f"127.0.0.1:{port} is another program's; set "
+                             "[http_door] port in config.toml to another")
+        command = command or door_command(paths=paths)
+        if managed is None:
+            managed = services.available(run)
         # A name of its own, beside the installed units' (when the socket
         # is off)
         unit = f"{paths.http_door_unit}-on-demand"
-        log = paths.state / "http-door.log"
-        if systemd:
-            result = run(start_command(paths, unit, command),
+        if managed:
+            result = run(services.browser_command(paths, unit, command),
                          capture_output=True, text=True, timeout=seconds)
-            systemd = result.returncode == 0
-        if not systemd:
-            with open(log, "ab") as output:
-                popen(command, stdin=subprocess.DEVNULL, stdout=output,
-                      stderr=subprocess.STDOUT, start_new_session=True,
-                      env=None)
+            managed = result.returncode == 0
+        if not managed:
+            child_env = dict(os.environ)
+            child_env.pop(CUSTODY_DIR_ENV, None)
+            child_env.update(paths.environment())
+            child_env[DETACHED] = "1"
+            popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                  stderr=subprocess.STDOUT, env=child_env, **services.detached())
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
-            if knock(port, 0.2):
+            if knock(port, 0.2) and ready():
                 return url(paths)
             time.sleep(POLL_SECONDS)
     raise NotRunning(f"ZERO's HTTP door didn't answer on 127.0.0.1:{port}")
 
 
 def web_url(paths):
-    from apps.http_door.systemd_units import clean_address_installed
-
-    if clean_address_installed(paths):
+    if activation.clean_address_installed(paths, door_command()):
         return "http://zero.localhost"
     return f"http://zero.localhost:{paths.http_door_port}"
 
@@ -114,3 +151,14 @@ def sign_in_url(paths):
         raise NotRunning(f"no app token at {paths.app_token}: ZERO's server "
                          "makes it when it starts")
     return f"{web_url(paths)}/?sign_in={guard.sign_in_code(token)}"
+
+def open_page(paths, launch, *, report, progress=None):
+    """Return a fresh, single-use link for either host, even after an idle exit."""
+    if progress:
+        progress("sessions")
+    Connection(paths, ensure=lambda: ensure_server(paths, report=report)).hello()
+    if progress:
+        progress("connection")
+    ensure_door(paths)
+    link = sign_in_url(paths)
+    return link + "&" + urlencode(launch) if launch else link

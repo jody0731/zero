@@ -7,6 +7,7 @@ session list it searches is the server's own. `session/search` only looks,
 so ZERO's own commands may send it too (server/peers.py).
 """
 
+from server import agent_scope
 from server.services import Refused, Service
 from components.session_search.index import Index, Unreadable
 from components.session_search.search import SearchError, find
@@ -24,18 +25,17 @@ class SessionSearch:
         self.sid = sid
         self.limits = limits
 
-    def find(self, recover_discarded=False, **request):
+    def find(self, **request):
         return self.service.find(asking=self.sid, limits=self.limits,
-                                 recover_discarded=recover_discarded, **request)
+                                 recover_discarded=False, **request)
 
 
 class SessionSearchService(Service):
     name = "session_search"
-    looking_messages = ("session/search",)
 
     def attach(self, runtime):
         super().attach(runtime)
-        self.index = Index(runtime.paths.state / INDEX_FILE, runtime.read_log_record)
+        self.index = Index(runtime.paths.state / INDEX_FILE, runtime.read_verified_records)
 
     def find(self, query=None, session=None, around=None, count=None,
              asking=None, limits=None, recover_discarded=True):
@@ -43,10 +43,17 @@ class SessionSearchService(Service):
         as they stand (a client's search)."""
         if limits is None:
             limits = self.runtime.live_settings()
+        handoffs = ()
+        visible = None
+        if asking is not None:
+            row = self.runtime.store.session(asking)
+            if not row or row.get("started_by") == "zero" or "agent" in agent_scope.read_pins(row):
+                visible = agent_scope.visible(self.runtime.store, agent_scope.agent(asking))
+            handoffs = {sid for service in self.runtime.services.values() for sid in service.handoff_sessions()}
         return find(self.index, self.runtime.store.sessions(),
                     self.runtime.paths.sessions, query=query, session=session,
                     around=around, count=count, asking=asking, limits=limits,
-                    recover_discarded=recover_discarded)
+                    recover_discarded=recover_discarded, handoffs=handoffs, visible=visible)
 
     def messages(self):
         return {"session/search": self.search_message}
@@ -56,7 +63,7 @@ class SessionSearchService(Service):
         fields = {name: request.get(name)
                   for name in ("query", "session", "around", "count")}
         try:
-            return {"ok": True, **self.find(**fields)}
+            return {"ok": True, **self.find(asking=None, recover_discarded=True, **fields)}
         except SearchError as error:
             raise Refused(str(error)) from None
         except Unreadable as error:

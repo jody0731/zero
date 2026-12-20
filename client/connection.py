@@ -12,14 +12,23 @@ NoAnswer: the request may still be running there, so it isn't sent again.
 import base64
 import json
 import os
-from types import SimpleNamespace
+import selectors
 import socket
+import threading
+import time
 import uuid
-from pathlib import Path
 
-from protocol.messages import WORKFLOW_SOCKET_ENV, WORKFLOW_TOKEN_ENV
+from client import transport
+from client.transport import (
+    AuthorizationRefused, NoAnswer, NotRunning, ProtocolError, ServerAsleep,
+    WaitDisconnected, exchange, read_token,
+)
 from protocol import version
-from protocol.messages import MESSAGES, SESSION_ID_ENV, request as build
+from protocol.messages import (
+    AUTHORIZATION_REFUSED, MESSAGES, SESSION_ID_ENV, request as build,
+)
+
+OMITTED = object()
 
 
 def command_session():
@@ -28,65 +37,71 @@ def command_session():
     return os.environ.get(SESSION_ID_ENV) or None
 
 
-class NotRunning(Exception):
-    pass
+class RelayPool:
+    """One HTTP door, one endpoint. A socket has one borrower at a time.
 
+    Only complete, explicitly reusable replies return to the pool. Streams,
+    deferred waits and uncertain writes never lend their socket to a new call.
+    """
 
-class NoAnswer(NotRunning):
-    """Connected, but no reply in time: a server that hangs, or one still
-    starting."""
+    def __init__(self, path, limit=8):
+        self.path = path
+        self.limit = limit
+        self.lock = threading.Lock()
+        self.idle = []
+        self.sockets = set()
+        self.closed = False
+        self.authorized = threading.Event()
 
+    def acquire(self, timeout):
+        with self.lock:
+            if self.closed:
+                raise NotRunning("The HTTP door is closing.")
+            while self.idle:
+                stream, returned_at = self.idle.pop()
+                if time.monotonic() - returned_at < 20:
+                    # EOF, or any unsolicited bytes, retire a channel.
+                    with selectors.DefaultSelector() as selector:
+                        selector.register(stream, selectors.EVENT_READ)
+                        if not selector.select(0):
+                            return stream
+                self.sockets.discard(stream)
+                stream.close()
+        stream = transport.connect(self.path, timeout)
+        with self.lock:
+            if self.closed:
+                stream.close()
+                raise NotRunning("The HTTP door is closing.")
+            self.sockets.add(stream)
+        return stream
 
-class ProtocolError(Exception):
-    def __init__(self, *args, model_failure=None, over_limit=False):
-        super().__init__(*args)
-        self.model_failure = model_failure
-        self.over_limit = bool(over_limit)
+    def release(self, stream, reusable):
+        with self.lock:
+            if reusable and not self.closed and len(self.idle) < self.limit and stream.fileno() >= 0:
+                self.idle.append((stream, time.monotonic()))
+                return
+            self.sockets.discard(stream)
+        stream.close()
 
-
-def connect(path, timeout=30):
-    conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    conn.settimeout(timeout)
-    try:
-        conn.connect(str(path))
-    except (FileNotFoundError, ConnectionRefusedError, TimeoutError) as error:
-        conn.close()
-        raise NotRunning(
-            f"ZERO's server isn't running (no server at {path}): {error}"
-        ) from None
-    except BaseException:
-        conn.close()
-        raise
-    return conn
+    def close(self):
+        with self.lock:
+            self.closed = True
+            streams = tuple(self.sockets)
+            self.idle.clear()
+            self.sockets.clear()
+        for stream in streams:
+            try:
+                stream.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            stream.close()
 
 
 def request(path, payload, timeout=30):
-    try:
-        with connect(path, timeout) as conn:
-            conn.sendall((json.dumps(payload) + "\n").encode())
-            with conn.makefile(encoding="utf-8") as stream:
-                line = stream.readline()
-    except TimeoutError:
-        raise NoAnswer(f"ZERO's server did not answer at {path}") from None
-    except (ConnectionResetError, BrokenPipeError):
-        # A server that stopped listening as this connected (its idle exit)
-        raise NotRunning("ZERO's server closed the connection") from None
-    if not line:
-        raise NotRunning("ZERO's server closed the connection without a reply")
-    try:
-        return json.loads(line)
-    except ValueError:
-        raise ProtocolError("ZERO's server sent an invalid JSON reply") from None
+    return exchange(path, payload, timeout)
 
 
-def read_token(path):
-    """The app token's text, or None where there is no file to read."""
-    if path is None:
-        return None
-    try:
-        return Path(path).read_text().strip() or None
-    except OSError:
-        return None
+_DEFAULT_REQUEST = request
 
 
 def whole(payload, token=None, relayed_for_pid=None, relayed=False):
@@ -106,18 +121,25 @@ def whole(payload, token=None, relayed_for_pid=None, relayed=False):
     return payload
 
 
+def _watch_request(session, after, draft_deltas):
+    return build("session/watch", session=session, after=after, draft_deltas=draft_deltas)
+
+
 class Watch:
     """A stream of events: a session's (`session/watch`), or the session
     list's (`session/list` with `watch`, `payload` given)."""
 
     def __init__(self, path, session=None, after=0, payload=None, token=None,
-                 relayed_for_pid=None, relayed=False):
-        self.conn = connect(path)
+                 relayed_for_pid=None, relayed=False, *, draft_deltas=True):
+        self.conn = transport.connect(path)
+        self._close_lock = threading.Lock()
+        self._read_lock = threading.Lock()
         self.stream = None
         # The reason the server gave when it closed this watch, if it did
         self.bye = None
+        self.relayed = relayed
         payload = whole(
-            payload or build("session/watch", session=session, after=after),
+            payload or _watch_request(session, after, draft_deltas),
             token, relayed_for_pid, relayed=relayed,
         )
         try:
@@ -134,9 +156,17 @@ class Watch:
     def __iter__(self):
         """Events until the server closes the watch; a `bye` ends it, and its
         reason is kept in `bye`."""
-        for line in self.stream:
+        while True:
+            with self._read_lock:
+                if self.stream is None:
+                    return
+                line = next(self.stream, None)
+            if line is None:
+                return
             event = json.loads(line)
             if event.get("ok") is False:
+                if self.relayed and event.get("code") == AUTHORIZATION_REFUSED:
+                    raise AuthorizationRefused(event["error"])
                 raise ProtocolError(event["error"])
             if "bye" in event:
                 self.bye = event["bye"]
@@ -144,13 +174,25 @@ class Watch:
             yield event
 
     def close(self):
-        try:
-            self.conn.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-        if self.stream is not None:
-            self.stream.close()
-        self.conn.close()
+        # Both the UI and its reader can finish a watch. Interrupt a blocked
+        # read before waiting for exclusive access to the text stream.
+        with self._close_lock:
+            if self.stream is None:
+                return
+            try:
+                self.conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            with self._read_lock:
+                stream, self.stream = self.stream, None
+            try:
+                stream.close()
+            except (OSError, ValueError):
+                pass
+            try:
+                self.conn.close()
+            except OSError:
+                pass
 
     def __enter__(self):
         return self
@@ -166,23 +208,84 @@ class Connection:
     client that each request is sent for, where the kernel named it."""
 
     def __init__(self, paths, ensure=None, source=None, relayed_for_pid=None,
-                 relayed=False):
-        socket_path = os.environ.get(WORKFLOW_SOCKET_ENV)
-        workflow_token = os.environ.get(WORKFLOW_TOKEN_ENV)
-        self._workflow_scoped = bool(socket_path and workflow_token)
-        if self._workflow_scoped:
-            paths = SimpleNamespace(
-                socket=Path(socket_path),
-            )
-            ensure = None
+                 relayed=False, *, actor=None, ceiling=None, pool=None,
+                 _cancel_event=None, _active_sockets_lock=None,
+                 _active_sockets=None):
         self.paths = paths
         self.ensure = ensure
         self.source = source or f"terminal-{os.getpid()}"
         self.relayed_for_pid = relayed_for_pid
         self.relayed = bool(relayed)
-        self.checked = False
-        self._token = workflow_token if socket_path else None
+        self.pool = pool
+        self.actor = actor
+        self.ceiling = dict(ceiling) if isinstance(ceiling, dict) else None
+        self._ready = threading.Event()
+        self._launch_lock = threading.Lock()
+        self._token = None
         self._features = None
+        self._cancel_event = _cancel_event if _cancel_event is not None else threading.Event()
+        self._active_sockets_lock = (
+            _active_sockets_lock if _active_sockets_lock is not None else threading.Lock()
+        )
+        self._active_sockets = _active_sockets if _active_sockets is not None else set()
+
+    def with_context(self, *, actor=OMITTED, ceiling=OMITTED):
+        """Return a Connection snapshot with overridden actor/ceiling sharing cancel state."""
+        cloned = Connection(
+            self.paths,
+            ensure=self.ensure,
+            source=self.source,
+            relayed_for_pid=self.relayed_for_pid,
+            relayed=self.relayed,
+            pool=self.pool,
+            actor=self.actor if actor is OMITTED else actor,
+            ceiling=self.ceiling if ceiling is OMITTED else ceiling,
+            _cancel_event=self._cancel_event,
+            _active_sockets_lock=self._active_sockets_lock,
+            _active_sockets=self._active_sockets,
+        )
+        cloned._ready = self._ready
+        cloned._launch_lock = self._launch_lock
+        cloned._token = self._token
+        cloned._features = self._features
+        return cloned
+
+    def is_cancelled(self):
+        return self._cancel_event.is_set()
+
+    def cancel(self):
+        """Abort any active blocking socket on this Connection immediately."""
+        self._cancel_event.set()
+        with self._active_sockets_lock:
+            sockets = tuple(self._active_sockets)
+        for sock in sockets:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def _track_socket(self, sock, active):
+        if active:
+            with self._active_sockets_lock:
+                self._active_sockets.add(sock)
+                cancelled = self._cancel_event.is_set()
+            if cancelled:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                raise NotRunning("request cancelled")
+        else:
+            with self._active_sockets_lock:
+                self._active_sockets.discard(sock)
 
     def token(self):
         """The app token, read once there is one to read."""
@@ -190,10 +293,24 @@ class Connection:
             self._token = read_token(getattr(self.paths, "app_token", None))
         return self._token
 
+    @property
+    def checked(self):
+        return self._ready.is_set()
+
+    @checked.setter
+    def checked(self, value):
+        if value:
+            self._ready.set()
+        else:
+            self._ready.clear()
+
     def ready(self):
+        """All actor snapshots share a single initial server discovery."""
         if self.ensure is not None and not self.checked:
-            self.ensure()
-            self.checked = True
+            with self._launch_lock:
+                if not self.checked and not self.is_cancelled():
+                    self.ensure()
+                    self.checked = True
 
     def call(self, payload, timeout=None):
         """The server's reply; ProtocolError for its no."""
@@ -202,51 +319,137 @@ class Connection:
             raise ProtocolError(
                 reply["error"],
                 model_failure=reply.get("model_failure"),
+                draft=reply.get("draft"),
                 over_limit=bool(reply.get("over_limit")),
+                code=reply.get("code"),
             )
         return reply
 
-    def reply_to(self, payload, timeout=None):
+    def reply_to(
+        self, payload, timeout=None, *, retry_on_not_running=True, ensure_ready=True,
+    ):
         """The server's reply as it came, its no too (a relay passes it on
         whole)."""
-        self.ready()
+        if self._cancel_event.is_set():
+            raise NotRunning("request cancelled")
+        if ensure_ready:
+            self.ready()
         spec = MESSAGES.get(payload.get("message")) or {}
         if timeout is None:
             timeout = spec.get("timeout_seconds", 30)
+        if payload.get("message") == "server/update":
+            # Bind before sending, including relayed requests from the browser.
+            from installation import install_folder
+            store = install_folder.installed()
+            payload = {**payload, "installation_id": store.identity if store else ""}
         if spec.get("stamp_source"):
             payload = {**payload, "source": self.source}
+        if self.actor is not None and "actor" not in payload:
+            payload = {**payload, "actor": self.actor}
+        if self.ceiling and "ceiling" not in payload:
+            payload = {**payload, "ceiling": dict(self.ceiling)}
         payload = whole(
             payload, self.token(), self.relayed_for_pid, relayed=self.relayed,
         )
+
+        def _send_once(wire_payload):
+            if request is _DEFAULT_REQUEST:
+                return exchange(
+                    self.paths.socket, wire_payload, timeout,
+                    on_socket=self._track_socket, pool=self.pool,
+                )
+            return request(self.paths.socket, wire_payload, timeout)
+
         try:
-            reply = request(self.paths.socket, payload, timeout)
+            reply = _send_once(payload)
         except NoAnswer:
             raise
         except NotRunning:
             self._features = None
-            if self.ensure is None:
+            if self._cancel_event.is_set() or not retry_on_not_running or self.ensure is None:
                 raise
-            self.ensure()
+            self.checked = False
+            self._token = None
+            self.ready()
             # The same request, its id too: the server runs it once
             payload = whole(
                 payload, self.token(), self.relayed_for_pid,
                 relayed=self.relayed,
             )
-            reply = request(self.paths.socket, payload, timeout)
+            reply = _send_once(payload)
+        if self.relayed and reply.get("code") == AUTHORIZATION_REFUSED:
+            raise AuthorizationRefused(reply["error"])
+        if (payload.get("message") == "server/update" and payload.get("action") == "apply"
+                and reply.get("ok") and reply.pop("handoff", False)):
+            return self._take_over_update(payload, reply)
         return reply
 
+    def _take_over_update(self, payload, reply):
+        # The local client survives server shutdown. Authenticate the selected
+        # generation here before launching it outside the server's process tree.
+        from installation import coordinator, install_folder, transaction
+
+        store = install_folder.installed()
+        if store is None or store.identity != payload["installation_id"]:
+            return {"ok": False, "error": "Use the same installed ZERO client for this update."}
+        try:
+            operation = coordinator.handoff(store, self.paths.home, payload["operation_id"])
+        except (OSError, ValueError, install_folder.Busy, install_folder.InstallError) as error:
+            return {"ok": False, "error": str(error)}
+        return {**reply, "operation": transaction.summary(operation)}
+
+    def start(self, title, mode=None, model=None, workspace=None,
+              thinking_effort=None, network=None, project_id=OMITTED, *,
+              worktree=None, fork_session_id=None, fork_seq=None,
+              effort=OMITTED, ask_policy=None,
+              skills=None, writable_paths=None, budget_weighted_tokens=None,
+              timeout_seconds=None, subagents=OMITTED, subagent_model=OMITTED,
+              subagent_effort=OMITTED, request_id=None):
+        """Create an idle session."""
+        given = {
+            "mode": mode, "network": network, "model": model,
+            "workspace": workspace, "thinking_effort": thinking_effort,
+            "worktree": worktree, "fork_session_id": fork_session_id,
+            "fork_seq": fork_seq,
+            "ask_policy": ask_policy, "skills": skills,
+            "writable_paths": writable_paths,
+            "budget_weighted_tokens": budget_weighted_tokens,
+            "timeout_seconds": timeout_seconds,
+        }
+        fields = {name: value for name, value in given.items() if value is not None}
+        if project_id is not OMITTED:
+            fields["project_id"] = project_id
+        if effort is not OMITTED:
+            fields["effort"] = effort
+        if subagents is not OMITTED:
+            fields["subagents"] = subagents
+        if subagent_model is not OMITTED:
+            fields["subagent_model"] = subagent_model
+        if subagent_effort is not OMITTED:
+            fields["subagent_effort"] = subagent_effort
+        if request_id is not None:
+            fields["id"] = request_id
+        return self.call(build("session/start", title=title, source=self.source,
+                               **fields))
+
     def send(self, text, session=None, mode=None, model=None, reply_to=None,
-             workspace=None, when_busy="steer", choice=None, thinking_effort=None,
-             rounds=False, attachments=None, search_service=None,
+             workspace=None, when_busy="steer", choice=None, thinking_effort=OMITTED,
+             attachments=None, search_service=None,
              stt_service=None, tts_service=None, image_service=None,
-             video_service=None, auto_speak=None):
+             video_service=None, auto_speak=None, network=None, project_id=OMITTED,
+             expected_seq=None, actor=None, *, worktree=None, fork_session_id=None,
+             fork_seq=None, effort=OMITTED, ask_policy=None,
+             skills=None, writable_paths=None, budget_weighted_tokens=None,
+             timeout_seconds=None, subagents=OMITTED, subagent_model=OMITTED,
+             subagent_effort=OMITTED, request_id=None, title=None,
+             require_settings=None, require_registration_id=None):
         """`reply_to`: the open ask's id, for a line typed at its prompt.
         `workspace` and `thinking_effort`: a new session's folder and thinking.
         `when_busy`: "queue" makes a follow-up that waits for the running
         turn's answer. `choice`: one of the open ask's choices, picked at its
-        box. `rounds`: to be worked on in rounds. `attachments`: staged
+        box. `attachments`: staged
         attachment ids (routes through fail-closed `*_with_attachments` ops)."""
-        msg_id = str(uuid.uuid4())
+        msg_id = request_id or str(uuid.uuid4())
         att_list = list(attachments) if attachments else None
         if att_list:
             op = (
@@ -262,9 +465,29 @@ class Connection:
             workspace=workspace, when_busy=when_busy,
             **({"attachments": att_list} if att_list else {}),
         )
-        if thinking_effort is not None:
+        if thinking_effort is not OMITTED:
             request["thinking_effort"] = thinking_effort
+        if effort is not OMITTED:
+            request["effort"] = effort
+        if project_id is not OMITTED:
+            request["project_id"] = project_id
+        if subagents is not OMITTED:
+            request["subagents"] = subagents
+        if subagent_model is not OMITTED:
+            request["subagent_model"] = subagent_model
+        if subagent_effort is not OMITTED:
+            request["subagent_effort"] = subagent_effort
         for name, value in (
+            ("network", network),
+            ("title", title),
+            ("worktree", worktree),
+            ("fork_session_id", fork_session_id),
+            ("fork_seq", fork_seq),
+            ("ask_policy", ask_policy),
+            ("skills", skills),
+            ("writable_paths", writable_paths),
+            ("budget_weighted_tokens", budget_weighted_tokens),
+            ("timeout_seconds", timeout_seconds),
             ("search_service", search_service),
             ("stt_service", stt_service),
             ("tts_service", tts_service),
@@ -276,60 +499,61 @@ class Connection:
                 request[name] = value
         if choice is not None:
             request["choice"] = choice
-        if rounds:
-            request["rounds"] = True
+        if expected_seq is not None:
+            request["expected_seq"] = expected_seq
+        if actor is not None:
+            request["actor"] = actor
+        if require_settings is not None:
+            request["require_settings"] = require_settings
+        if require_registration_id is not None:
+            request["require_registration_id"] = require_registration_id
         return {**self.call(request), "id": msg_id}
 
-    def send_for(self, text, for_session, session=None, title=None,
-                 mode=None, model=None, attachments=None):
-        """`subagent/send`, a workflow's message: a new subagent of
-        `for_session` with `text` as its task, or `text` to `session`, one
-        of its subagents."""
-        msg_id = str(uuid.uuid4())
-        att_list = list(attachments) if attachments else None
-        if att_list:
-            if self._workflow_scoped:
-                # Scoped workflow sockets disallow server/hello; probe
-                # attachment/get so older servers without attachments fail closed.
-                self.get_attachment(att_list[0])
-            elif not self.has_feature("attachments"):
-                raise ProtocolError(
-                    "connected ZERO server does not support attachments on "
-                    "subagent/send"
-                )
-        request = build(
-            "subagent/send", id=msg_id, text=text,
-            for_session=for_session, session=session, title=title,
-            mode=mode, model=model, source=self.source,
-            **({"attachments": att_list} if att_list else {}),
-        )
-        return {**self.call(request), "id": msg_id}
-
-    def continue_session(self, session):
+    def continue_session(self, session, *, expected_seq=None, request_id=None):
         """`session/continue`: a turn that ended without an answer goes on."""
-        msg_id = str(uuid.uuid4())
+        msg_id = request_id or str(uuid.uuid4())
+        fields = {"expected_seq": expected_seq} if expected_seq is not None else {}
         return {**self.call(build(
             "session/continue", id=msg_id, session=session, source=self.source,
+            **fields,
         )), "id": msg_id}
 
-    def set(self, session, mode=None, model=None, workspace=None, thinking_effort=None,
-            judge_model=None, judge_thinking_effort=None, search_service=None,
-            stt_service=None, tts_service=None, image_service=None,
-            video_service=None, auto_speak=None):
-        """Change a session's mode, model, workspace, thinking effort, judge or
-        utility service settings from its next turn; a `judge_model` of "" is
-        the session's own model again."""
+    def set(self, session, mode=None, model=None, workspace=None, thinking_effort=OMITTED,
+            search_service=None, stt_service=None, tts_service=None, image_service=None,
+            video_service=None, auto_speak=None, network=None,
+            subagents=OMITTED, subagent_model=OMITTED, subagent_effort=OMITTED,
+            expected_seq=None, *, effort=OMITTED,
+            ask_policy=OMITTED, skills=OMITTED, writable_paths=OMITTED,
+            budget_weighted_tokens=OMITTED, timeout_seconds=OMITTED,
+            request_id=None):
+        """Change a session's mode, network, model, workspace, thinking effort or
+        utility service settings from its next turn."""
         given = {
-            "mode": mode, "model": model, "workspace": workspace,
-            "thinking_effort": thinking_effort, "judge_model": judge_model,
-            "judge_thinking_effort": judge_thinking_effort,
+            "mode": mode, "network": network, "model": model, "workspace": workspace,
             "search_service": search_service, "stt_service": stt_service,
             "tts_service": tts_service, "image_service": image_service,
             "video_service": video_service, "auto_speak": auto_speak,
         }
-        return self.call(build("session/set", session=session, **{
-            name: value for name, value in given.items() if value is not None
-        }))
+        fields = {name: value for name, value in given.items() if value is not None}
+        for name, value in (
+            ("thinking_effort", thinking_effort),
+            ("effort", effort),
+            ("subagents", subagents),
+            ("subagent_model", subagent_model),
+            ("subagent_effort", subagent_effort),
+            ("ask_policy", ask_policy),
+            ("skills", skills),
+            ("writable_paths", writable_paths),
+            ("budget_weighted_tokens", budget_weighted_tokens),
+            ("timeout_seconds", timeout_seconds),
+        ):
+            if value is not OMITTED:
+                fields[name] = value
+        if expected_seq is not None:
+            fields["expected_seq"] = expected_seq
+        if request_id is not None:
+            fields["id"] = request_id
+        return self.call(build("session/set", session=session, **fields))
 
     def grants(self, session):
         """The grants that hold in a session."""
@@ -338,6 +562,41 @@ class Connection:
     def forget_grant(self, session, grant):
         """Take a grant back."""
         return self.call(build("grant/forget", session=session, grant=grant))
+
+    def status(self, *, session=None, draft=None, verify=False, terminal=False):
+        fields = {"session": session, "draft": draft, "terminal": terminal}
+        return self.call(build("server/status", verify=verify, **{
+            name: value for name, value in fields.items() if value is not None
+        }))
+
+    def health(self, workspace=None):
+        fields = {"workspace": str(workspace)} if workspace else {}
+        return self.call(build("server/health", **fields))
+
+    def about(self):
+        return self.call(build("server/about"))
+
+    def updates(self, *, check=False):
+        action = "check" if check else "status"
+        return self.call(build("server/update", source=self.source, action=action))
+
+    def update_engine(self, engine, *, operation_id=None):
+        """An interactive client can wait through the listener replacement."""
+        from installation import coordinator, install_folder
+
+        operation = operation_id or uuid.uuid4().hex
+        reply = self.call(build("server/update", source=self.source, action="apply",
+                                operation_id=operation, expected_generation=engine["current"],
+                                target_version=engine["latest"], digest=engine["digest"]))
+        result = reply["operation"]
+        if result["phase"] not in ("complete", "failed"):
+            try:
+                result = coordinator.handoff(install_folder.installed(), self.paths.home, operation, wait=True)
+            except (OSError, ValueError, install_folder.Busy, install_folder.InstallError) as error:
+                raise ProtocolError(str(error)) from None
+        if result.get("error"):
+            raise ProtocolError(result["error"])
+        return result
 
     def hello(self):
         reply = self.call(build("server/hello"))
@@ -366,11 +625,13 @@ class Connection:
             fields["cached"] = True
         return self.call(build("model/list", **fields))
 
-    def features(self, model, test=False, *, cached_only=False, tools=False):
+    def features(self, model, test=False, *, cached_only=False, tools=False, effort=None):
         """Read model features. A measurement can make several model calls."""
         flags = {name: True for name, value in
                  (("test", test), ("cached_only", cached_only), ("tools", tools))
                  if value}
+        if effort is not None:
+            flags["thinking_effort"] = effort
         request = build("model/features", model=model, **flags)
         return self.call(request)
 
@@ -379,6 +640,58 @@ class Connection:
         default model and why a session on it couldn't start (None: it
         can): the server's reply as it is."""
         return self.call(build("model/server/list"))
+
+    def credentials_status(self):
+        return self.call(build("credentials/status"))
+
+    def credentials_list(self, *, owner=None, query=None, offset=None, limit=None):
+        fields = {key: value for key, value in (
+            ("owner", owner), ("query", query), ("offset", offset), ("limit", limit),
+        ) if value is not None}
+        return self.call(build("credentials/list", **fields))
+
+    def credentials_answer(self, session, ask, *, values=None, cancel=False):
+        fields = {"cancel": True} if cancel else {"values": values}
+        return self.call(build("credentials/answer", session=session, ask=ask, **fields))
+
+    def login_start(self, name=None, *, registration_id=None, new_account=False, replace=False, device_name=None):
+        fields = {"new_account": new_account}
+        if name is not None:
+            fields["name"] = name
+        if registration_id is not None:
+            fields["registration_id"] = registration_id
+        if replace is not False:
+            fields["replace"] = replace
+        if device_name is not None:
+            fields["device_name"] = device_name
+        return self.call(build("model/server/login_start", **fields))
+
+    def login_status(self, login_id, name=None):
+        fields = {"name": name} if name is not None else {}
+        return self.call(build("model/server/login_status", login_id=login_id, **fields))
+
+    def login_cancel(self, login_id, name=None):
+        fields = {"name": name} if name is not None else {}
+        return self.call(build("model/server/login_cancel", login_id=login_id, **fields))
+
+    def login_complete(self, name, login_id, callback_url):
+        return self.call(build("model/server/login_complete", name=name,
+                               login_id=login_id, callback_url=callback_url))
+
+    def account_list(self, name=None):
+        fields = {"name": name} if name is not None else {}
+        return self.call(build("model/server/account/list", **fields))
+
+    def account_use(self, name, registration_id):
+        return self.call(build("model/server/account/use", name=name, registration_id=registration_id))
+
+    def logout(self, name=None, registration_id=None, force_local=False):
+        fields = {"name": name} if name is not None else {}
+        if registration_id is not None:
+            fields["registration_id"] = registration_id
+        if force_local:
+            fields["force_local"] = True
+        return self.call(build("model/server/logout", **fields))
 
     def probe(self, name=None, url=None, key=None):
         """A server's models, for a pick list: (the url that answered,
@@ -416,6 +729,10 @@ class Connection:
         """The server's key and the user's lines for it taken out."""
         return self.call(build("model/server/disconnect", name=name))
 
+    def set_model_picker(self, server, previous, models):
+        """Change a server's displayed models. None restores automatic choices."""
+        return self.call(build("model/picker/set", server=server, previous=previous, models=models))
+
     def set_model_server_key(self, name, key):
         """Save and list the server's models, or remove its saved key."""
         return self.call(build("model/server/key/set", name=name, key=key))
@@ -446,11 +763,53 @@ class Connection:
         """An MCP server taken off the list and stopped."""
         return self.call(build("mcp/remove", name=name))
 
+    def mcp_login_start(
+        self, name, *, registration_id=None, new_account=False,
+        replace=False, device_name=None,
+    ):
+        fields = {"name": name}
+        if registration_id is not None:
+            fields["registration_id"] = registration_id
+        if new_account:
+            fields["new_account"] = True
+        if replace:
+            fields["replace"] = True
+        if device_name is not None:
+            fields["device_name"] = device_name
+        return self.call(build("mcp/login_start", **fields))
+
+    def mcp_login_status(self, name, login_id):
+        return self.call(build("mcp/login_status", name=name, login_id=login_id))
+
+    def mcp_login_cancel(self, name, login_id):
+        return self.call(build("mcp/login_cancel", name=name, login_id=login_id))
+
+    def mcp_login_complete(self, name, login_id, callback_url):
+        return self.call(build(
+            "mcp/login_complete", name=name, login_id=login_id,
+            callback_url=callback_url,
+        ))
+
+    def mcp_logout(self, name, *, registration_id=None, force_local=False):
+        fields = {"name": name}
+        if registration_id is not None:
+            fields["registration_id"] = registration_id
+        if force_local:
+            fields["force_local"] = True
+        return self.call(build("mcp/logout", **fields))
+
+    def mcp_secret_set(self, name, var, value):
+        return self.call(build("mcp/secret/set", name=name, var=var, value=value))
+
     def settings(self):
         """ZERO's settings, each with its value, and what is wrong with
         config.toml (None if nothing): the server's to read and write."""
-        reply = self.call(build("setting/list"))
+        reply = self.settings_reply()
         return reply["settings"], reply["error"]
+
+    def settings_reply(self):
+        """Settings with config errors and any unresolved default mode."""
+        return self.call(build("setting/list"))
 
     def set_setting(self, name, value):
         """Write one of ZERO's settings, through the server."""
@@ -479,44 +838,144 @@ class Connection:
         text for the input."""
         return self.call(build("session/rewind", session=session, seq=seq))
 
-    def fork(self, session, seq=None):
+    def fork(self, session, seq=None, *, fork_seq=None, request_id=None):
         """`session/fork`'s reply: the new session's row, and the message's
         text for its input ("" when all of the conversation was taken)."""
-        fields = {} if seq is None else {"seq": seq}
+        fields = {}
+        if seq is not None:
+            fields["seq"] = seq
+        if fork_seq is not None:
+            fields["fork_seq"] = fork_seq
+        if request_id is not None:
+            fields["id"] = request_id
         return self.call(build("session/fork", session=session,
                                source=self.source, **fields))
 
-    def archive(self, session, archived=True):
+    def archive(self, session, archived=True, *, branch=False):
         name = "session/archive" if archived else "session/unarchive"
-        return self.call(build(name, session=session))
+        return self.call(build(name, session=session, branch=branch))
 
     def delete(self, session):
         """Where the session's files went: the desktop's trash or ZERO's."""
         return self.call(build("session/delete", session=session))["trash"]
 
-    def stop(self, session):
+    def stop(self, session, expected_seq=None, *, request_id=None):
+        fields = {"expected_seq": expected_seq} if expected_seq is not None else {}
         return self.call(build(
-            "session/stop", id=str(uuid.uuid4()), session=session, source=self.source,
+            "session/stop", id=request_id or str(uuid.uuid4()), session=session,
+            source=self.source, **fields,
         ))
 
-    def sessions(self, archived=None, workspace=None):
-        """Every session; or only the archived ones (True) or the others
-        (False); or only those whose workspace is exactly that folder."""
+    def cleanup_worktree(self, session, *, keep_branch=None, force=False,
+                         expected_seq=None, request_id=None):
+        """Remove a session's managed linked Git worktree once idle."""
+        fields = {"source": self.source}
+        if keep_branch is not None:
+            fields["keep_branch"] = keep_branch
+        if force:
+            fields["force"] = True
+        if expected_seq is not None:
+            fields["expected_seq"] = expected_seq
+        if request_id is not None:
+            fields["id"] = request_id
+        return self.call(build("session/cleanup_worktree", session=session, **fields))
+
+    def wait_sessions(self, sessions, *, wait_for="turn_settled",
+                      timeout_seconds=300, keeps_server_up=True,
+                      allow_missing=False, retry_on_not_running=True):
+        """Wait for one or more sessions via `session/wait_sessions`."""
+        extra = {"allow_missing": True} if allow_missing else {}
+        payload = build(
+            "session/wait_sessions",
+            sessions=list(sessions),
+            wait_for=wait_for,
+            timeout_seconds=timeout_seconds,
+            keeps_server_up=keeps_server_up,
+            **extra,
+        )
+        rem = max(0.0, float(timeout_seconds))
+        sock_timeout = rem + min(1.0, max(0.25, rem * 0.25))
+        reply = self.reply_to(
+            payload,
+            timeout=sock_timeout,
+            retry_on_not_running=retry_on_not_running,
+        )
+        if not reply["ok"]:
+            if "bye" in reply:
+                raise WaitDisconnected(reply["bye"], reply.get("error"))
+            raise ProtocolError(
+                reply["error"],
+                model_failure=reply.get("model_failure"),
+                draft=reply.get("draft"),
+                over_limit=bool(reply.get("over_limit")),
+                code=reply.get("code"),
+            )
+        return reply
+
+    def projects(self):
+        """Registered projects."""
+        return self.call(build("project/list"))["projects"]
+
+    def add_project(self, root, name=None):
+        """Register a project rooted at `root`."""
+        fields = {"root": str(root)}
+        if name is not None:
+            fields["name"] = name
+        return self.call(build("project/add", **fields))["project"]
+
+    def remove_project(self, project_id):
+        """Remove a project and its project-scoped grants."""
+        return self.call(build("project/remove", project_id=project_id))
+
+    def rename_project(self, project_id, name):
+        """Rename a registered project."""
+        return self.call(build("project/rename", project_id=project_id, name=name))["project"]
+
+    def pin_session(self, session, pinned):
+        return self.call(build("session/pin", session=session, pinned=pinned))
+
+    def reorder_session(self, session, anchor, position, *, section="tree"):
+        return self.call(build("session/reorder", session=session, anchor=anchor,
+                               position=position, section=section))
+
+    def reorder_project(self, project_id, anchor, position):
+        return self.call(build("project/reorder", project_id=project_id, anchor=anchor, position=position))
+
+    def set_session_project(self, session, project_id, expected_seq=None):
+        """Assign a session to `project_id`, or pass None to unassign it."""
+        fields = {"expected_seq": expected_seq} if expected_seq is not None else {}
         return self.call(build(
-            "session/list", archived=archived, workspace=workspace,
-        ))["sessions"]
+            "session/project_set", session=session, project_id=project_id, **fields,
+        ))
+
+    def sessions(self, archived=None, workspace=None, project_id=None, *,
+                 state=None, limit=None):
+        """Every session; or only the archived ones (True) or the others
+        (False); or only those whose workspace is exactly that folder; or
+        only those in `project_id` (or 'unassigned'); optionally filtered by
+        `state` and capped by `limit`."""
+        fields = {"archived": archived, "workspace": workspace}
+        if project_id is not None:
+            fields["project_id"] = project_id
+        if state is not None:
+            fields["state"] = state
+        if limit is not None:
+            fields["limit"] = limit
+        return self.call(build("session/list", **fields))["sessions"]
 
     def deliveries(self, session, ids):
         reply = self.call(build("session/deliveries", session=session, ids=ids))
         return reply["deliveries"]
 
-    def read(self, session, after=0, limit=None, before=None):
+    def read(self, session, after=0, limit=None, before=None, *, include_usage=False):
         """`session/read`'s whole reply: the records after the seq (and
         before `before`), or the newest `limit` of them, how many came before
         them, and what the session's next turn runs with (`runs_with`)."""
         # A limit of null asks for them all; left out, the server's window (50)
+        flags = {"include_usage": True} if include_usage else {}
         return self.call(build(
             "session/read", session=session, after=after, limit=limit, before=before,
+            **flags,
         ))
 
     def history(self, session, after=0, limit=None, before=None):
@@ -525,8 +984,7 @@ class Connection:
         return reply["records"], reply["earlier_count"]
 
     def runs_with(self, session):
-        """What the session's next turn runs with: its mode, model, workspace,
-        effort, judge_model (None: the session's own) and judge_thinking_effort."""
+        """The settings the session's next turn runs with."""
         return self.read(session, limit=0)["runs_with"]
 
     def jobs(self, session=None):
@@ -542,31 +1000,38 @@ class Connection:
                   if value is not None}
         return self.call(build("session/search", **fields))
 
-    def watch(self, session, after=0):
-        return self.stream(build("session/watch", session=session, after=after))
+    def watch(self, session, after=0, *, draft_deltas=True):
+        return self.stream(_watch_request(session, after, draft_deltas))
 
-    def watch_list(self, archived=False, workspace=None):
-        """The session list, then the whole list again at each change."""
-        return self.stream(build("session/list", watch=True, archived=archived,
-                                 workspace=workspace))
+    def watch_list(self, archived=False, workspace=None, project_id=None, *,
+                   state=None, limit=None):
+        """The session list, then incremental diffs at each change."""
+        fields = {"watch": True, "archived": archived, "workspace": workspace}
+        if project_id is not None:
+            fields["project_id"] = project_id
+        if state is not None:
+            fields["state"] = state
+        if limit is not None:
+            fields["limit"] = limit
+        return self.stream(build("session/list", **fields))
 
-    def read_job(self, job):
+    def board_feed(self, session, *, board_id=None, before_seq=None, limit=40):
+        """The human view of boards attached to this agent and its descendants."""
+        fields = {"session": session, "limit": limit}
+        if board_id:
+            fields["board_id"] = board_id
+        if before_seq is not None:
+            fields["before_seq"] = before_seq
+        return self.call(build("board/feed", **fields))
+
+    def read_job(self, job, *, tail_bytes=None):
         """A job's retained output without consuming its notice to ZERO."""
-        return self.call(build("job/read", job=job))
+        fields = {} if tail_bytes is None else {"tail_bytes": tail_bytes}
+        return self.call(build("job/read", job=job, **fields))
 
     def stop_job(self, job):
         """Whether the job was running and is stopped now."""
         return self.call(build("job/stop", job=job))
-
-    def rounds(self, session=None):
-        """A session's work in rounds, ended runs too; with none, every open
-        one."""
-        fields = {} if session is None else {"session": session}
-        return self.call(build("rounds/list", **fields))["rounds"]
-
-    def stop_rounds(self, rounds):
-        """Whether the work in rounds was open and is stopped now."""
-        return self.call(build("rounds/stop", rounds=rounds))
 
     def add_attachment(self, path, *, name=None, media_type=None,
                        allow_over_limit=False):
@@ -755,9 +1220,9 @@ class Connection:
             fields["sample_rate"] = int(sample_rate)
         return self.call(build("dictation/chunk", **fields))
 
-    def stop_dictation(self, dictation_id):
-        """Stop an active dictation and return raw verbatim transcript text."""
-        return self.call(build("dictation/stop", dictation_id=dictation_id))
+    def stop_dictation(self, dictation_id, *, allow_draft=False):
+        """Return confirmed text or, when requested, a draft for editing."""
+        return self.call(build("dictation/stop", dictation_id=dictation_id, allow_draft=allow_draft))
 
     def cancel_dictation(self, dictation_id):
         """Abort an active dictation and discard buffered audio."""
@@ -770,6 +1235,9 @@ class Connection:
             dictation_id=dictation_id,
             keeps_server_up=keeps_server_up,
         ))
+
+    def stop_auto_speak(self, session, reply_entry_id):
+        return self.call(build("speech/stop", session=session, reply_entry_id=reply_entry_id))
 
     def synthesize_speech(
         self,
@@ -819,6 +1287,11 @@ class Connection:
 
     def stream(self, payload):
         self.ready()
+        spec = MESSAGES.get(payload.get("message")) or {}
+        if spec.get("stamp_source") and "source" not in payload:
+            payload = {**payload, "source": self.source}
+        if self.actor is not None and "actor" not in payload:
+            payload = {**payload, "actor": self.actor}
         relayed = self.relayed_for_pid
         try:
             return Watch(self.paths.socket, payload=payload, token=self.token(),
@@ -827,6 +1300,8 @@ class Connection:
             self._features = None
             if self.ensure is None:
                 raise
-            self.ensure()
+            self.checked = False
+            self._token = None
+            self.ready()
             return Watch(self.paths.socket, payload=payload, token=self.token(),
                          relayed_for_pid=relayed, relayed=self.relayed)

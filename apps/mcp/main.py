@@ -16,8 +16,11 @@ if __name__ == "__main__":
         sys.path.insert(0, folder)
     else:
         sys.path[0] = folder
+    if (Path(folder).parent / "release.json").is_file():
+        from installation.install_folder import hold_engine
+        hold_engine()
 
-from apps.mcp import server  # noqa: E402
+from apps.mcp import server
 
 if __name__ == "__main__":
     sys.exit(server.serve())

@@ -1,0 +1,53 @@
+.jobs-empty {
+  display: grid; justify-items: center; text-align: center; gap: 10px; padding: 34px 10px;
+  font-size: 14px; max-width: 310px; margin: 0 auto;
+}
+.jobs-empty svg { color: var(--text-3); margin-bottom: 2px; }
+.jobs-empty p { line-height: 1.55; margin: 0; }
+.job-group { border-top: 1px solid var(--line); margin-top: 8px; }
+.job-group > summary {
+  display: flex; align-items: center; gap: 8px; padding: 10px 4px; font-size: 12.5px; font-weight: 600;
+}
+.job { border-radius: 8px; }
+.job:hover, .job[open] { background: var(--panel); }
+.job > summary {
+  display: flex; align-items: center; gap: 7px; cursor: pointer; padding: 0 6px; min-height: 32px;
+}
+.job:not([open]) > summary { height: 32px; }
+.job summary code { min-width: 0; flex: 1; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.job-status { color: var(--text-2); font-size: 11px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.job[data-state="running"] .job-status { color: var(--green); }
+.job > summary button { font-size: 11px; padding: 2px 8px; height: 23px; border-radius: 7px; }
+.job[open] { margin: 3px 0 6px; padding: 0 8px 8px; }
+.job[open] > summary { align-items: baseline; padding: 6px 0; }
+.job[open] summary code { white-space: pre-wrap; overflow-wrap: anywhere; }
+.job-clock { display: flex; justify-content: space-between; margin-top: 8px; }
+.job-group pre { max-height: 300px; overflow: auto; font-size: 12px; line-height: 1.45;
+  padding: 12px; border-radius: 6px; margin: 8px 0 0; color: #efede8; background: #191b20; }
+.read-all { margin-top: 10px; }
+.terminal-path { margin-bottom: 8px; overflow-wrap: anywhere; font: 11px var(--mono); }
+.terminal-path span { display: block; margin-top: 4px; font: 12px/1.5 var(--sans); }
+#terminal-slot:empty { display: none; }
+.native-terminal { height: clamp(230px, calc(38 * var(--vh)), 530px); border-radius: 8px; background: #191b20;
+  position: relative; padding: 10px; overflow: hidden; }
+.terminal-section h2 button { margin-left: auto; }
+.terminal-section:not(:has(.native-terminal)) [data-native="end-terminal"],
+.terminal-section:has(.native-terminal:not([data-exited])) [data-native="terminal"] { display: none; }
+.in-stage .terminal-section { padding: 14px 18px; }
+/* Fit the PTY to the actual panel, including a wrapped path or usage line. */
+.in-stage .task-pane:has(.native-terminal) { height: 100%; }
+.in-stage .terminal-section:has(.native-terminal) {
+  display: grid; height: 100%; min-height: 250px; grid-template-rows: auto auto minmax(0, 1fr);
+  grid-template-columns: minmax(0,1fr); border-bottom: 0;
+}
+.in-stage #terminal-slot, .in-stage .native-terminal { min-height: 0; height: 100%; }
+.in-stage .task-pane:has(.native-terminal) #background-jobs:has(.jobs-empty) { display: none; }
+@container (min-width: 900px) {
+  .in-stage .task-pane:has(.native-terminal):has(.job-group) {
+    display: grid; grid-template-columns: minmax(0, 1fr) minmax(310px, 31%);
+  }
+  .in-stage .task-pane:has(.native-terminal) #background-jobs {
+    border-left: 1px solid var(--line); overflow: auto;
+  }
+}
+.in-stage .job-group pre { max-height: calc(65 * var(--vh)); }

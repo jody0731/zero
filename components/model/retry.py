@@ -2,11 +2,10 @@
 
 import random
 
-from openai import APIConnectionError, APIStatusError
-
 from core.hooks import Hook, Retry
 from core.llm import (
-    CutShort, ModelConnectionError, ModelHTTPError, ModelTimeoutError, NoReply,
+    CutShort, InterruptedStream, ModelConnectionError, ModelHTTPError, ModelTimeoutError, NoReply,
+    is_quota_exhausted,
 )
 
 
@@ -29,6 +28,10 @@ def retry_delay(error, attempt, base):
     Anything else, like a bad request or a full context, would fail the same way
     again (Codex makes the same split).
     """
+    from openai import APIConnectionError, APIStatusError
+
+    if isinstance(error, InterruptedStream) or is_quota_exhausted(error):
+        return None
     if isinstance(error, APIStatusError):
         code = error.status_code
         if code not in (408, 409, 429) and code < 500:

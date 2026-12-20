@@ -1,7 +1,7 @@
 """The adapter between MCP and ZERO (design rule 7: where two sides change at
 different times, a layer translates and states its version). The MCP side is
 the MCP SDK's (a requirement, as for `zero mcp serve`), which speaks the
-protocol versions PROTOCOL_VERSIONS names and settles one with each server;
+protocol versions it lists and settles one with each server;
 this turns what a server lists and answers into what ZERO's model reads and
 ZERO's parts read, and takes what it doesn't know as a line saying so.
 
@@ -27,33 +27,29 @@ import html
 import json
 import re
 
-from mcp.types.version import KNOWN_PROTOCOL_VERSIONS
-
+from components.mcp_servers.prompts import PROMPTS
 from core.asking import TO_APPROVER
 from core.tools import ERROR, Result
 
-# The MCP protocol versions this adapter speaks, oldest to newest
-PROTOCOL_VERSIONS = KNOWN_PROTOCOL_VERSIONS
 PREFIX = "mcp__"
 # What a model's API takes in a tool's name, and how long
 NAME_CHARACTERS = re.compile(r"[^A-Za-z0-9_-]")
 NAME_MOST = 64
 HASH_CHARS = 8
-DESCRIPTION = (
-    'From the MCP server "{server}". {execution} In its server\'s words: '
-    "{description}"
-)
-SANDBOXED = (
-    "Its process runs in a read-only sandbox with nothing writable and no "
-    "network or connections; its calls run without review."
-)
-OUTSIDE = (
-    "Its process runs outside the sandbox; each call goes first to "
-    "{approver}. A remembered permission can cover this whole MCP server."
-)
-NO_DESCRIPTION = "(The server gives no description.)"
 RESULT = '<mcp_result server="{server}" tool="{tool}">\n{text}\n</mcp_result>'
+RESOURCE_LIST = '<mcp_resource_list server="{server}">\n{text}\n</mcp_resource_list>'
+RESOURCE_BODY = '<mcp_resource server="{server}" uri="{uri}">\n{text}\n</mcp_resource>'
+PROMPT_LIST = '<mcp_prompt_list server="{server}">\n{text}\n</mcp_prompt_list>'
+PROMPT_BODY = '<mcp_prompt server="{server}" name="{name}">\n{text}\n</mcp_prompt>'
+CLOSING_TAG = re.compile(
+    r"</(mcp_(?:resource_list|resource|prompt_list|prompt))(\s*)>",
+    re.IGNORECASE,
+)
 NOTHING = "(The tool answered with nothing.)"
+NO_RESOURCES = "(The server lists no resources.)"
+EMPTY_RESOURCE = "(The resource is empty.)"
+NO_PROMPTS = "(The server lists no prompts.)"
+EMPTY_PROMPT = "(The prompt returned no messages.)"
 # What the model reads in place of what it can't
 LEFT_OUT = "[{what} ({mime}, {size:,} bytes), left out: your model reads text]"
 LINK = "[A link to the resource {uri}{name}{description}]"
@@ -76,10 +72,10 @@ def tool_name(server, tool):
 def description(server, text, sandboxed=False):
     """The tool's description as the model reads it, marked as its
     server's."""
-    words = (text or "").strip() or NO_DESCRIPTION
-    execution = SANDBOXED if sandboxed else OUTSIDE.format(approver=TO_APPROVER)
-    return DESCRIPTION.format(server=server, execution=execution,
-                              description=words)
+    words = (text or "").strip() or PROMPTS.text("no_description")
+    execution = (PROMPTS.text("sandboxed") if sandboxed else
+                 PROMPTS.text("outside", approver=TO_APPROVER))
+    return PROMPTS.text("tool_description", server=server, execution=execution, description=words)
 
 
 def parameters(schema):
@@ -148,6 +144,94 @@ def failure(server, tool, error):
     Result."""
     return Result(ERROR + FAILED.format(server=server, tool=tool, error=error),
                   failed=True)
+
+
+def _escape_closing(text):
+    return CLOSING_TAG.sub(r"&lt;/\1\2&gt;", text)
+
+
+def resource_list(server, resources, templates):
+    """Render an MCP server's resources and resource templates with attribution."""
+    lines = []
+    for item in resources or ():
+        line = f"- {item['uri']}"
+        if item.get("name"):
+            line += f" ({item['name']})"
+        if item.get("mime_type"):
+            line += f" [{item['mime_type']}]"
+        if item.get("description"):
+            line += f": {item['description']}"
+        lines.append(line)
+    for item in templates or ():
+        line = f"- template {item['uri_template']}"
+        if item.get("name"):
+            line += f" ({item['name']})"
+        if item.get("mime_type"):
+            line += f" [{item['mime_type']}]"
+        if item.get("description"):
+            line += f": {item['description']}"
+        lines.append(line)
+    text = _escape_closing("\n".join(lines)) if lines else NO_RESOURCES
+    marked = RESOURCE_LIST.format(server=html.escape(server), text=text)
+    return Result(marked, fields={"server": server})
+
+
+def resource_read(server, uri, contents):
+    """Render one read MCP resource with Design Rule 17 attribution."""
+    parts = []
+    items = list(contents or ())
+    for item in items:
+        item_uri = item.get("uri") or uri
+        text = item.get("text")
+        if text is not None:
+            if len(items) > 1 or item_uri != uri:
+                parts.append(RESOURCE.format(uri=item_uri, text=text))
+            else:
+                parts.append(text)
+        else:
+            parts.append(LEFT_OUT.format(
+                what=f"The resource {item_uri}",
+                mime=item.get("mime_type") or "binary",
+                size=size_of(item.get("blob", "")),
+            ))
+    body = _escape_closing("\n".join(part for part in parts if part)) or EMPTY_RESOURCE
+    marked = RESOURCE_BODY.format(
+        server=html.escape(server), uri=html.escape(uri), text=body,
+    )
+    return Result(marked, fields={"server": server, "uri": uri})
+
+
+def prompt_list(server, prompts):
+    """Render an MCP server's prompt templates with attribution."""
+    lines = []
+    for item in prompts or ():
+        args = item.get("arguments") or ()
+        sig = ", ".join(
+            f"{arg['name']}" + ("" if arg.get("required") else "?")
+            for arg in args
+        )
+        line = f"- {item['name']}" + (f"({sig})" if sig else "")
+        if item.get("description"):
+            line += f": {item['description']}"
+        lines.append(line)
+    text = _escape_closing("\n".join(lines)) if lines else NO_PROMPTS
+    marked = PROMPT_LIST.format(server=html.escape(server), text=text)
+    return Result(marked, fields={"server": server})
+
+
+def prompt_get(server, name, result):
+    """Render a retrieved MCP prompt template with Design Rule 17 attribution."""
+    parts = []
+    if result.get("description"):
+        parts.append(str(result["description"]))
+    for message in result.get("messages") or ():
+        role = message.get("role") or "user"
+        parts.append(f"[{role}]\n{message.get('text') or ''}")
+    body = _escape_closing("\n\n".join(part for part in parts if part)) or EMPTY_PROMPT
+    marked = PROMPT_BODY.format(
+        server=html.escape(server), name=html.escape(name), text=body,
+    )
+    return Result(marked, fields={"server": server, "name": name})
 
 
 def reason(error):

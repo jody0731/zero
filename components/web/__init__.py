@@ -1,11 +1,11 @@
 """Search and fetch run through the server's network connection."""
 
-from components.model import SERVICE_CHOICES, SERVICE_CURRENT_SERVER
+from components.model import SERVICE_CHOICES, SERVICE_AUTO
 from settings import Setting
 
 SETTINGS = (
     Setting("search_service", "Default", "Web search service",
-            SERVICE_CURRENT_SERVER, "service", choices=SERVICE_CHOICES,
+            SERVICE_AUTO, "service", choices=SERVICE_CHOICES,
             aliases=("web_search_service",), switchable=True,
             none_means_default=True),
     # The time a fetch's or a search's every request may take

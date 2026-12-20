@@ -57,7 +57,6 @@ ENTRY_SPECS = (
             "duration_seconds": (int, float, type(None)),
             "pages": (int, type(None)),
         },
-        redact=False,
     ),
 )
 

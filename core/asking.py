@@ -2,8 +2,8 @@
 reads of that answer.
 
 The contract between the hooks that want an answer (the rules and the caps
-mark a call's notes), the approvers that put the question (permissions/,
-judge/hooks.py) and the loop, which parks a turn on the ask and resumes it on
+mark a call's notes), the approvers that put the question (permissions/)
+and the loop, which parks a turn on the ask and resumes it on
 the reply (core/loop.py). Kept apart from all three, so no hook imports
 another and the loop holds no approver's words.
 """
@@ -31,15 +31,11 @@ NOT_ASKED = (
 )
 
 
-# The call's own asks, which a tool grant answers. Caps and hand-offs need
-# their own approval even when an ordinary tool grant covers the call.
-CALL_ASKS = ("rule", "permission")
-LIMIT_ASKS = ("limit",)
-HANDOFF_ASKS = ("handoff",)
-# What the user may answer at the box: "session" and "saved" only when
-# the call's ask has a grant to offer (permissions/grants.py)
-YES, SESSION, SAVED, NO = "yes", "session", "saved", "no"
-CHOICES = (YES, SESSION, SAVED, NO)
+# A tool grant answers the call's own ask. Caps require separate approval.
+# What the user may answer at the box: "session", "project", and "saved" only
+# when the call's ask has a grant to offer (permissions/grants.py)
+YES, SESSION, PROJECT, SAVED, NO = "yes", "session", "project", "saved", "no"
+CHOICES = (YES, SESSION, PROJECT, SAVED, NO)
 # An ask with no grant to offer
 PLAIN_CHOICES = (YES, NO)
 # The words each answer shows at the ask's box, for the user; {what} is the
@@ -47,6 +43,7 @@ PLAIN_CHOICES = (YES, NO)
 LABELS = {
     YES: "Yes",
     SESSION: "Yes, and don't ask again this session for {what}",
+    PROJECT: "Yes, and allow {what} in this project",
     SAVED: "Yes, and don't ask again for {what}, in any session",
     NO: "No",
 }
@@ -55,20 +52,15 @@ OFFER_UNNAMED = "this"
 
 
 def ask_of(call):
-    """The ask that wants an answer (permissions/asks.py, auto+'s Permissions
-    in permissions/approval.py, the jobs' cap in jobs/hooks.py), or None;
-    several at once ask once, with every reason. A call the permissions
-    memory grants still asks for caps and hand-off admission."""
+    """The call's permission and cap requests, combined into one ask."""
     return waiting_ask(call.notes)
 
 
 def waiting_ask(notes, granted=True):
     """ask_of() from a call's notes; with granted=False, as if nothing were
     granted."""
-    names = CALL_ASKS + LIMIT_ASKS + HANDOFF_ASKS
-    if granted and notes.get("granted") is not None:
-        names = LIMIT_ASKS + HANDOFF_ASKS
-    hits = [notes.get(name) for name in names]
+    rule = None if granted and notes.get("granted") is not None else notes.get("rule")
+    hits = (rule, notes.get("limit"))
     hits = [hit for hit in hits if hit and hit["action"] == "ask"]
     if len(hits) > 1:
         abouts = [h["about"] for h in hits if h.get("about")]
@@ -89,26 +81,22 @@ PARK = _Park()
 
 
 def choices(notes):
-    """The answers an ask offers: a grant's two only when the call's own ask
-    is all that asks and it has one to offer."""
-    if notes.get("handoff"):
-        return [YES, SESSION, NO]
-    if notes.get("offer") and not any(notes.get(name)
-                                      for name in LIMIT_ASKS + HANDOFF_ASKS):
-        return list(CHOICES)
+    """The answers an ask offers: grant options only when the call's own ask
+    is all that asks and it has one to offer; "project" only when
+    `offer_project_id` is set."""
+    if notes.get("offer") and not notes.get("limit"):
+        if notes.get("offer_project_id"):
+            return list(CHOICES)
+        return [YES, SESSION, SAVED, NO]
     return [YES, NO]
 
 
-def choice_labels(choices, offer_text=None, session_scope=None):
+def choice_labels(choices, offer_text=None):
     """Each of an ask's answers, in its order, with the words its box shows:
     what an app draws, so none keeps its own copy."""
     what = offer_text or OFFER_UNNAMED
-    labels = {choice: LABELS[choice].format(what=what) for choice in choices
-              if choice in LABELS}
-    if session_scope is not None and SESSION in labels:
-        labels[SESSION] = (f"Yes, and don't ask again for {what} "
-                           f"from session {session_scope}")
-    return labels
+    return {choice: LABELS[choice].format(what=what) for choice in choices
+            if choice in LABELS}
 
 
 def as_clause(fact):

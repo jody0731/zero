@@ -1,6 +1,6 @@
 """The CLI's keys: each action's id, its default keys, where it works.
 
-config.toml's [keys] table maps an action's id to keys that replace its
+config.toml's [tui.keys] table maps an action's id to keys that replace its
 defaults, written by the key bindings view (/settings, then Key bindings). The
 bindings take them through Textual's keymap (a Binding's id); the input's own
 keys (send, new line) are looked up here. Keys are Textual's names, several
@@ -26,13 +26,14 @@ ACTIONS = {
     # protocol); Ctrl+J always does
     "follow_up": Action("ctrl+j,alt+enter", "Send it to run after the answer",
                         "app"),
-    "cycle_mode": Action("shift+tab", "Next mode: default, auto, auto+, readOnly",
-                         "session"),
+    "cycle_mode": Action("shift+tab", "Next permission mode", "session"),
     "switch_view": Action("tab", "Sessions view and back (completes a / command)",
                           "app"),
     "sessions": Action("ctrl+o", "Sessions view; in it, the archived ones", "app"),
     "next_needing_you": Action("alt+down", "Next session that needs you", "app"),
     "previous_session": Action("alt+up", "The session before", "app"),
+    "rail": Action("ctrl+b", "Toggle the session rail on wide terminals", "session"),
+    "find": Action("ctrl+f", "Find in this session", "session"),
     "page_up": Action("pageup", "Scroll the transcript up", "session"),
     "page_down": Action("pagedown", "Scroll the transcript down", "session"),
     "to_end": Action("ctrl+end", "Go to the end and follow it", "session"),
@@ -44,14 +45,15 @@ ACTIONS = {
     ),
     "leave": Action("ctrl+d", "Leave", "app"),
     "rename": Action("ctrl+r", "Rename the chosen session", "sessions"),
+    "pin": Action("alt+p", "Pin or unpin the chosen session", "sessions"),
+    "locate": Action("alt+l", "Jump between a pinned shortcut and its session", "sessions"),
+    "move_up": Action("ctrl+up", "Move a session or project up", "sessions"),
+    "move_down": Action("ctrl+down", "Move a session or project down", "sessions"),
     "archive": Action("ctrl+a", "Archive or unarchive it", "sessions"),
     "trash": Action("delete", "Move it to the trash", "sessions"),
     "new_elsewhere": Action("ctrl+n", "New session in another folder",
                             "sessions"),
 }
-# Actions named otherwise before 0.6.2.8, read under their names now
-RENAMED = {"elsewhere": "new_elsewhere", "folds": "toggle_folds",
-           "next_needing": "next_needing_you", "go_back": "previous_session"}
 # The key bindings view's groups, in order
 PLACES = {
     "input": "Writing",

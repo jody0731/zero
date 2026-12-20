@@ -1,15 +1,20 @@
-/* Right-hand details panel: session settings, family tree, context, and jobs. */
+/* Session controls for Overview and General settings. */
 
+import { stopAutoSpeak } from "./auto_speak.js";
+import { bindFold, expanded, setExpanded } from "./layout.js";
 import {
-  change, clearModelFeatures, labelEfforts, look, modelCapabilities,
+  change, changeDraftModel, clearModelFeatures, labelEfforts, look, modelCapabilities,
   modelUtilities,
 } from "./api.js";
-import { registry } from "./components.js";
+import * as entries from "./entries.js";
+import { decorate, icon } from "./icons.js";
+import { actionButton, actionForm, inputField, notify } from "./controls.js";
 import {
-  $, UTILITY_CAPABILITIES, actionDialog, effortLabel, el, folderName,
-  modelFailureView, rowOf, showPanel, state, tokens,
+  $, UTILITY_CAPABILITIES, actionDialog, el, folderName,
+  modelFailureView, rowOf, state, tokens, trackSessionUpdate, updateSessionSettings,
 } from "./dom.js";
-import { sessionBranch } from "./sessions.js";
+import { searchableModels } from "./choices.js";
+import { chooseWorkspace } from "./folders.js";
 
 let hooks = {
   openNew: () => {},
@@ -19,9 +24,21 @@ export function initDetails(callbacks) {
   hooks = { ...hooks, ...callbacks };
 }
 
-export function modelChoices(current) {
-  const models = [...state.modelDirectories.values()].flatMap((row) => row.models);
-  return [...new Set([current, ...models.sort()].filter(Boolean))];
+export function modelChoices(current, all = false) {
+  const active = state.newSession?.model || state.runsWith?.model || rowOf(state.open)?.model;
+  const defaults = state.settings.find(setting => setting.name === "model")?.value;
+  const pinned = [current, active, state.settingsDraft.get("model"), defaults];
+  const models = [];
+  for (const { models: listed, picker } of state.modelDirectories.values()) {
+    const enabled = all ? null : picker?.saved ?? picker?.suggested;
+    if (enabled) {
+      const available = new Set(listed);
+      for (const name of enabled) {
+        if (available.has(name)) models.push(name);
+      }
+    } else models.push(...listed);
+  }
+  return [...new Set([...pinned, ...models].filter(Boolean))];
 }
 
 export function updateModelPickers() {
@@ -53,7 +70,8 @@ export function acceptModelDirectory(name, version, row) {
   return true;
 }
 
-export async function refreshModels() {
+export async function refreshModels(input) {
+  input?.setAttribute("aria-busy", "true");
   if (state.modelLookup) return;
   const versions = new Map(state.modelVersions);
   const pending = look("model/list", { cached: true });
@@ -72,12 +90,27 @@ export async function refreshModels() {
   } catch {
     // Keep the last directory if the local server couldn't be reached.
   } finally {
-    if (state.modelLookup === pending) state.modelLookup = null;
+    if (state.modelLookup === pending) {
+      state.modelLookup = null;
+      for (const control of document.querySelectorAll("[data-model-picker][aria-busy]")) {
+        control.removeAttribute("aria-busy");
+      }
+    }
   }
 }
 
+export function sourceNote() {
+  const note = el("div", "source-note sub");
+  note.append(el("span", null, "Auto prefers your model’s server. Other connected sources may bill separately."),
+    actionButton("Manage sources", () => {
+      state.accountOwner = "model";
+      return hooks.openSettings("Connections");
+    }, "ghost"));
+  return note;
+}
+
 export function populateServiceSelect(select, settingName, currentValue, reply) {
-  const effective = currentValue || "current_server";
+  const effective = currentValue || "auto";
   const cap = reply?.capabilities?.[settingName] || null;
   const seen = new Set();
   select.replaceChildren();
@@ -89,18 +122,18 @@ export function populateServiceSelect(select, settingName, currentValue, reply) 
     option.disabled = disabled;
     select.append(option);
   };
-  let currentLabel = "Current server";
+  let currentLabel = "Auto";
   if (cap) {
-    if (cap.current_server_service) {
+    if (cap.auto_service) {
       const match = (cap.services || []).find(
-        (svc) => svc.name === cap.current_server_service,
+        (svc) => svc.name === cap.auto_service,
       );
-      currentLabel = `Current server (${match?.title || cap.current_server_service})`;
-    } else if (!cap.implemented || !cap.available) {
-      currentLabel = "Current server (unavailable)";
+      currentLabel = `Auto (${match?.title || cap.auto_service})`;
+    } else {
+      currentLabel = "Auto (unavailable)";
     }
   }
-  addOption("current_server", currentLabel);
+  addOption("auto", currentLabel);
   for (const svc of cap?.services || []) {
     const title = svc.title || svc.name;
     const label = svc.available ? title : `${title} (unavailable)`;
@@ -115,25 +148,41 @@ export function populateServiceSelect(select, settingName, currentValue, reply) 
 
 export function fieldInput(setting, value) {
   let input;
-  if (setting.kind === "service") {
+  if (setting.kind === "boolean") {
+    input = el("input");
+    input.type = "checkbox";
+    input.checked = Boolean(value);
+  } else if (setting.kind === "service") {
     input = el("select");
     input.dataset.servicePicker = setting.name;
-    populateServiceSelect(input, setting.name, value || "current_server", null);
+    populateServiceSelect(input, setting.name, value || "auto", null);
+  } else if (setting.kind === "effort") {
+    input = el("select");
+    labelEfforts(input, null, el("span"), value || (setting.unset_means ? "" : "default"), {
+      unsetMeans: setting.unset_means || null,
+    });
   } else if (["choice", "mode", "model"].includes(setting.kind)) {
     input = el("select");
-    const choices = setting.kind === "mode"
-      ? (state.hello.modes || []).map((mode) => mode.name)
+    const rows = setting.kind === "mode" ? state.hello?.modes
+      : setting.name === "network" ? state.hello?.networks : null;
+    const choices = rows?.length
+      ? rows.map((row) => row.name)
       : setting.kind === "model"
         ? modelChoices(value)
         : setting.choices;
-    if (setting.unset_means) {
-      const unset = el("option", null, setting.unset_means);
+    const chooseMode = setting.kind === "mode" && !value;
+    if (chooseMode || setting.unset_means) {
+      const unset = el("option", null, chooseMode ? "Choose mode" : setting.unset_means);
       unset.value = "";
+      unset.disabled = chooseMode;
+      unset.selected = chooseMode;
       input.append(unset);
     }
     for (const choice of choices || []) {
-      const option = el("option", null, effortLabel(choice));
+      const option = el("option", null, choice);
       option.value = choice;
+      const about = rows?.find((row) => row.name === choice)?.about;
+      if (about) option.title = about;
       input.append(option);
     }
   } else {
@@ -148,58 +197,17 @@ export function fieldInput(setting, value) {
       input.placeholder = setting.unset_means;
     }
   }
-  if (setting.kind !== "service") {
+  if (!["boolean", "service", "effort"].includes(setting.kind)) {
     input.value = value === null || value === undefined ? "" : value;
   }
   input.setAttribute("aria-label", setting.label);
   if (setting.kind === "model") {
     input.dataset.modelPicker = "true";
-    input.addEventListener("focus", () => refreshModels());
-    input.addEventListener("pointerdown", () => refreshModels());
+    searchableModels(input, () => modelChoices(input.value, true));
+    input.addEventListener("focus", () => refreshModels(input));
+    input.addEventListener("pointerdown", () => refreshModels(input));
   }
   return input;
-}
-
-export function modelButton(text, pressed) {
-  const button = el("button", null, text);
-  button.type = "button";
-  button.addEventListener("click", pressed);
-  return button;
-}
-
-export function modelInput(label, type = "text", required = true) {
-  const field = el("label", null, label);
-  const input = el("input");
-  input.type = type;
-  input.required = required;
-  if (type === "password") input.autocomplete = "off";
-  field.append(input);
-  return [field, input];
-}
-
-export function modelForm(fields, label, submit, close, notice) {
-  const form = el("form", "model-server-form");
-  const save = el("button", "primary", label);
-  save.type = "submit";
-  const status = el("p", "error model-status");
-  status.setAttribute("role", "alert");
-  const buttons = el("div", "model-actions");
-  buttons.append(save, modelButton("Cancel", close));
-  if (notice) form.append(el("p", "sub", notice));
-  form.append(...fields, buttons, status);
-  form.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    if (save.disabled) return;
-    save.disabled = true;
-    status.replaceChildren();
-    try { await submit(); }
-    catch (error) {
-      if (error.modelFailure) status.append(modelFailureView(error.modelFailure));
-      else status.textContent = error.message;
-    }
-    finally { save.disabled = false; }
-  });
-  return form;
 }
 
 function formatTokenCount(count) {
@@ -225,7 +233,7 @@ export async function editModelWindow(model, opts = {}) {
   return new Promise((resolve, reject) => {
     const dialog = actionDialog("Context window");
     let changed = false;
-    const [field, input] = modelInput("Context window in tokens", "number");
+    const [field, input] = inputField("Context window in tokens", "number");
     input.min = "1";
     input.step = "1";
     if (found.context_window !== null && found.context_window !== undefined) {
@@ -247,7 +255,7 @@ export async function editModelWindow(model, opts = {}) {
         "p", "sub window-dialog-info", "No automatic window reported.",
       ));
     }
-    const form = modelForm([field], "Save", async () => {
+    const form = actionForm([field], "Save", async () => {
       const value = Number(input.value);
       if (!Number.isInteger(value) || value < 1) {
         throw new Error("Enter a positive whole number of tokens.");
@@ -263,7 +271,7 @@ export async function editModelWindow(model, opts = {}) {
         && found.automatic_window !== undefined) {
       const actions = form.querySelector(".model-actions");
       const status = form.querySelector(".model-status");
-      const reset = modelButton("Reset to automatic", async () => {
+      const reset = actionButton("Reset to automatic", async () => {
         if (reset.disabled) return;
         reset.disabled = true;
         status.replaceChildren();
@@ -332,146 +340,78 @@ function workspaceControl(value, chosen) {
   return wrapper;
 }
 
-function chooseWorkspace(initial, chosen) {
-  const dialog = actionDialog("Choose workspace");
-  dialog.classList.add("folder-dialog");
-  const close = dialog.querySelector("button");
-  close.textContent = "Cancel";
-  const navigation = el("nav", "folder-navigation");
-  navigation.setAttribute("aria-label", "Folder navigation");
-  const home = el("button", "ghost", "Home");
-  const up = el("button", "ghost", "↑ Parent folder");
-  navigation.append(home, up);
-  const current = el("nav", "folder-current");
-  current.setAttribute("aria-label", "Current folder");
-  const folders = el("div", "folder-list");
-  const status = el("p", "error");
-  status.setAttribute("role", "alert");
-  const choose = el("button", "primary", "Use this folder");
-  let selected = null;
-  let version = 0;
-  const show = async (path, after) => {
-    const request = ++version;
-    status.textContent = "";
-    choose.disabled = true;
-    if (!after) folders.replaceChildren(el("p", "sub", "Opening…"));
-    try {
-      const reply = await look("workspace/list", {
-        ...(path ? { path } : {}), ...(after ? { after } : {}),
-      });
-      if (request !== version || !dialog.open) return;
-      selected = reply.path;
-      current.replaceChildren();
-      const root = el("button", "ghost", "/");
-      root.setAttribute("aria-label", "Filesystem root");
-      root.addEventListener("click", () => show("/"));
-      current.append(root);
-      const parts = selected.split("/").filter(Boolean);
-      parts.forEach((part, index) => {
-        const sub = "/" + parts.slice(0, index + 1).join("/");
-        const crumb = el("button", "ghost", part);
-        crumb.title = sub;
-        crumb.disabled = index === parts.length - 1;
-        crumb.addEventListener("click", () => show(sub));
-        if (index) current.append(el("span", "sub", "/"));
-        current.append(crumb);
-      });
-      up.disabled = !reply.parent;
-      up.onclick = () => show(reply.parent);
-      if (!after) folders.replaceChildren();
-      for (const folder of reply.folders) {
-        const button = el("button", "folder-choice", folder.name);
-        button.type = "button";
-        button.addEventListener("click", () => show(folder.path));
-        folders.append(button);
-      }
-      if (reply.next_after) {
-        const more = el("button", "ghost", "More folders");
-        more.addEventListener("click", () => {
-          more.remove();
-          show(selected, reply.next_after);
-        });
-        folders.append(more);
-      }
-      if (!folders.children.length) folders.append(el("p", "sub", "No subfolders"));
-      choose.disabled = false;
-    } catch (error) {
-      if (request === version) {
-        selected = null;
-        folders.replaceChildren();
-        status.textContent = error.message;
-      }
-    }
-  };
-  home.addEventListener("click", () => show(null));
-  const recent = el("details", "recent-folders");
-  recent.append(el("summary", null, "Recent workspaces"));
-  for (const path of [...new Set(state.sessions.map((row) => row.workspace))]
-    .filter(Boolean).slice(0, 5)) {
-    const button = el("button", "ghost", folderName(path));
-    button.title = path;
-    button.addEventListener("click", () => show(path));
-    recent.append(button);
+function showPending(line, row) {
+  if (!line) return;
+  const pending = [];
+  for (const name of row.pending || []) {
+    const section = line.parentElement;
+    const label = name === "workspace" && section.classList.contains("agent-settings")
+      ? "Workspace" : section.querySelector('[data-session-setting="' + name + '"]')?.getAttribute("aria-label");
+    if (label) pending.push(label);
   }
-  choose.addEventListener("click", async () => {
-    if (!selected) return;
-    choose.disabled = true;
-    try {
-      await chosen(selected);
-      dialog.close();
-    } catch (error) {
-      status.textContent = error.message;
-      choose.disabled = false;
-    }
-  });
-  const footer = el("div", "folder-footer");
-  footer.append(close, choose);
-  dialog.append(navigation, current, folders, recent, status, footer);
-  show(initial || null);
+  line.hidden = !pending.length;
+  line.textContent = pending.length ? `Next turn: ${pending.join(", ")}` : "";
 }
 
-function runsWithSection(row) {
-  const section = el("section");
-  section.append(el("h2", null, "Session"));
-  const form = el("div", "session-settings");
+export function sessionControls(row, { secondary = false } = {}) {
+  const section = el("section", secondary ? "session-options" : "agent-settings");
+  if (!secondary) {
+    const title = el("h2", null, "Session");
+    const settings = el("button", "ghost session-more");
+    settings.type = "button";
+    settings.title = "Session settings";
+    settings.setAttribute("aria-label", "Open settings");
+    settings.append(icon("settings", 16));
+    settings.addEventListener("click", () => hooks.openSettings());
+    title.append(settings);
+    section.append(title);
+  }
+  const form = el("div", secondary ? "live-settings" : "session-settings");
   const runs = state.runsWith || {};
   const inputs = {};
-  const status = el("div", "sub save-status", state.settingsStatus);
+  const status = el("div", "sub save-status", secondary ? "" : state.settingsStatus);
   const thinkingNote = el("div", "sub");
   thinkingNote.setAttribute("aria-live", "polite");
   status.setAttribute("aria-live", "polite");
   const sayStatus = (message) => {
-    if (row.id === state.open || row === state.newSession) {
+    if (!secondary && (row.id === state.open || row === state.newSession)) {
       state.settingsStatus = message;
     }
     status.textContent = message;
   };
-  const windowControl = el("div", "context-window-control");
-  windowControl.append(el("span", "field-label", "Context window"));
-  const windowLine = el("div", "workspace-line");
-  const windowValue = el("span", "context-window-value", "…");
-  const windowEdit = el("button", "ghost", "Edit");
-  windowEdit.type = "button";
-  windowEdit.setAttribute("aria-label", "Edit context window");
-  windowLine.append(windowValue, windowEdit);
-  windowControl.append(windowLine);
-
+  const selectedModel = () => (inputs.model?.value ?? runs.model ?? row.model ?? "").trim();
   let capabilityVersion = 0;
-  let windowVersion = 0;
+  let subagentCapabilityVersion = 0;
   let utilityVersion = 0;
   const capabilities = async () => {
-    const model = inputs.model?.value.trim() || "";
+    const model = selectedModel();
     const version = ++capabilityVersion;
     const reply = await modelCapabilities(model, true);
-    if (version === capabilityVersion && model === (inputs.model?.value.trim() || "")) {
-      labelEfforts(inputs.thinking_effort, reply, thinkingNote);
+    if (version === capabilityVersion && model === selectedModel()) {
+      labelEfforts(inputs.thinking_effort, reply, thinkingNote,
+        runs.thinking_effort || "default");
+    }
+  };
+  const subagentCapabilities = async () => {
+    if (!inputs.subagent_effort) return;
+    const effectiveModel = () => (
+      inputs.subagent_model?.value.trim() || selectedModel()
+    );
+    const model = effectiveModel();
+    const version = ++subagentCapabilityVersion;
+    const reply = await modelCapabilities(model, true);
+    if (version === subagentCapabilityVersion && model === effectiveModel()) {
+      const currentVal = inputs.subagent_effort.value || "";
+      labelEfforts(inputs.subagent_effort, reply, el("span"), currentVal, {
+        unsetMeans: "inherit session effort",
+      });
     }
   };
   const refreshUtilities = async () => {
-    const model = inputs.model?.value.trim() || "";
+    const model = selectedModel();
     const version = ++utilityVersion;
     const reply = await modelUtilities(model || null);
-    if (version !== utilityVersion || model !== (inputs.model?.value.trim() || "")) {
+    if (version !== utilityVersion || model !== selectedModel()) {
       return;
     }
     for (const [name] of UTILITY_CAPABILITIES) {
@@ -480,248 +420,334 @@ function runsWithSection(row) {
       }
     }
   };
-  const refreshWindow = async () => {
-    const model = inputs.model?.value.trim() || "";
-    const version = ++windowVersion;
-    if (!model) {
-      windowValue.textContent = "—";
-      windowEdit.disabled = true;
-      return;
-    }
-    windowEdit.disabled = false;
-    try {
-      const info = await look("model/window", { model });
-      if (version !== windowVersion || model !== (inputs.model?.value.trim() || "")) {
-        return;
+  function updateDependentFields(name) {
+    if (name === "model" || name === "thinking_effort") {
+      // A route change can reset effort before its capability read returns.
+      if (inputs.thinking_effort) {
+        inputs.thinking_effort.value = runs.thinking_effort || "default";
+        capabilities();
       }
-      windowValue.textContent = formatWindowSummary(info);
-    } catch {
-      if (version === windowVersion && model === (inputs.model?.value.trim() || "")) {
-        windowValue.textContent = "Unknown";
+      if (name === "model" && secondary) {
+        refreshUtilities();
+        subagentCapabilities();
       }
     }
-  };
+    if (name === "subagent_model" || name === "subagent_effort") subagentCapabilities();
+  }
+
+  function currentValue(name, fallback = null) {
+    // An explicit null follows the session route even if the saved default is pinned.
+    if (runs[name] !== undefined) return runs[name];
+    if (row[name] !== undefined) return row[name];
+    return state.effectivePins?.[name] ?? state.settings.find(item => item.name === name)?.value ?? fallback;
+  }
 
   const update = async (name, value, control) => {
-    const previous = Object.prototype.hasOwnProperty.call(runs, name)
-      ? runs[name] : row[name];
+    const draft = row === state.newSession;
+    const previous = currentValue(name, name === "subagents" ? true : null);
+    if (name === "auto_speak" && value === "off") stopAutoSpeak();
     control.disabled = true;
     sayStatus("Updating…");
     try {
       if (name === "model") await ensureModelWindow(value);
-      if (row === state.newSession) {
-        row[name] = value;
-        sayStatus("Updated");
+      if (draft) {
+        if (row !== state.newSession) return;
+        let feedback = "Updated";
         if (name === "model") {
-          capabilities();
-          refreshUtilities();
-          refreshWindow();
+          feedback = await changeDraftModel(row, value) || feedback;
+          if (row !== state.newSession) return;
+        } else {
+          row[name] = value;
+          if (name === "thinking_effort") row._explicitEffort = true;
         }
-        if (name === "model" || name === "stt_service") {
-          window.dispatchEvent(new CustomEvent("zero:session-changed"));
+        sayStatus(feedback);
+      } else {
+        const reply = await change("session/set", { session: row.id, [name]: value });
+        updateSessionSettings(row.id, reply.set);
+        Object.assign(runs, reply.set);
+        if (state.open === row.id) {
+          if (reply.effective_pins) state.effectivePins = reply.effective_pins;
+          if (name === "workspace") hooks.refreshCheckout?.().catch((error) => sayStatus(error.message));
         }
-        return;
+        sayStatus(reply.feedback?.join(" ") || (reply.next_turn ? "Applies next turn" : "Updated"));
       }
-      const reply = await change("session/set", { session: row.id, [name]: value });
-      if (state.open === row.id) {
-        state.runsWith = { ...state.runsWith, ...reply.set };
-        Object.assign(rowOf(row.id) || row, reply.set);
+      if (name === "auto_speak" && (draft ? row === state.newSession : state.open === row.id)) {
+        for (const peer of document.querySelectorAll('[data-session-setting="auto_speak"]')) {
+          if (peer.type === "checkbox") peer.checked = value === "on";
+          else peer.value = value;
+        }
       }
-      Object.assign(runs, reply.set);
-      sayStatus(reply.next_turn ? "Applies next turn" : "Updated");
-      if (name === "model") {
-        capabilities();
-        refreshUtilities();
-        refreshWindow();
-      }
+      updateDependentFields(name);
       if (name === "model" || name === "stt_service") {
         window.dispatchEvent(new CustomEvent("zero:session-changed"));
       }
     } catch (error) {
-      if (control.tagName === "SELECT") control.value = previous || "";
+      if (control.type === "checkbox") control.checked = name === "auto_speak" ? previous === "on" : Boolean(previous);
+      else if (control.tagName === "SELECT" || control.type === "number") control.value = previous ?? "";
       sayStatus(error.message);
-      if (name === "model") {
-        capabilities();
-        refreshUtilities();
-        refreshWindow();
+      if (secondary && (!$("settings-dialog").open || !control.isConnected)) {
+        notify(control.getAttribute("aria-label") + " update failed. " + error.message);
       }
+      updateDependentFields(name);
       throw error;
     } finally {
       control.disabled = false;
     }
   };
   const updates = state.settingUpdates;
-  const apply = (name, value, control) => {
-    const pending = update(name, value, control);
-    updates.add(pending);
-    const done = () => updates.delete(pending);
-    pending.then(done, done);
-    return pending;
-  };
-  const sessionFields = [
-    ["mode", "Mode", row.mode],
+  const apply = (name, value, control) => trackSessionUpdate(updates, update(name, value, control));
+  function group(label, open = false) {
+    const details = bindFold(el("details", "settings-fold"), "session:" + label, open);
+    details.append(el("summary", null, label));
+    if (label === "Services & media") details.append(sourceNote());
+    return details;
+  }
+  const fields = secondary ? [
+    [form, [
+      ["model", "Session model", selectedModel()],
+      ["network", "Session network", runs.network || row.network || state.hello.network],
+    ]],
+    [group("Services & media"), [
+      ...UTILITY_CAPABILITIES.map(([name, label]) => [
+        name, label, runs[name] || row[name] || "auto",
+      ]),
+      ["auto_speak", "Auto-speak", runs.auto_speak || row.auto_speak || "off"],
+    ]],
+    [group("Subagents", true), [
+      ["subagents", "Allow subagents", currentValue("subagents", true)],
+      ["subagent_model", "Subagent model", currentValue("subagent_model")],
+      ["subagent_effort", "Subagent effort", currentValue("subagent_effort")],
+    ]],
+  ] : [[form, [
     ["model", "Model", row.model],
-    ["thinking_effort", "Thinking", runs.thinking_effort],
-    ...UTILITY_CAPABILITIES.map(([name, label]) => [
-      name, label, runs[name] || row[name] || "current_server",
-    ]),
-    ["auto_speak", "Auto-speak", runs.auto_speak || row.auto_speak || "off"],
-  ];
-  for (const [name, label, value] of sessionFields) {
-    const isUtility = UTILITY_CAPABILITIES.some(([cap]) => cap === name);
-    const setting = state.settings.find((each) => each.name === name)
-      || {
-        name,
-        kind: isUtility ? "service"
-          : name === "thinking_effort" || name === "auto_speak" ? "choice" : name,
-        choices: name === "auto_speak" ? ["off", "on"] : value ? [value] : [],
-        label,
-      };
-    const input = fieldInput({ ...setting, label }, value);
-    const wrapper = el("label", null, label);
-    wrapper.append(input);
-    form.append(wrapper);
-    inputs[name] = input;
-    input.addEventListener("change", () => {
-      apply(name, input.value, input).catch(() => {});
-    });
-  }
-  windowEdit.addEventListener("click", async () => {
-    const model = inputs.model.value.trim();
-    if (!model) return;
-    try {
-      const changed = await editModelWindow(model);
-      if (changed) {
-        await refreshWindow();
-        await capabilities();
-        drawDetails();
-      }
-    } catch (error) {
-      sayStatus(error.message);
+    ["thinking_effort", "Thinking effort", runs.thinking_effort],
+    ["mode", "Mode", row.mode],
+  ]]];
+  for (const [container, controls] of fields) {
+    if (container !== form) form.append(container);
+    for (const [name, label, value] of controls) {
+      const isUtility = UTILITY_CAPABILITIES.some(([cap]) => cap === name);
+      const setting = state.settings.find((each) => each.name === name)
+        || {
+          name,
+          kind: isUtility ? "service"
+            : name === "subagents" ? "boolean"
+              : name === "subagent_model" ? "model"
+                : (name === "thinking_effort" || name === "subagent_effort") ? "effort"
+                  : name === "auto_speak" || name === "network" ? "choice" : name,
+          choices: name === "auto_speak" ? ["off", "on"] : value ? [value] : [],
+          unset_means: name === "subagent_model" ? "session model"
+            : name === "subagent_effort" ? "inherit session effort" : null,
+          empty_means_none: name === "subagent_model" || name === "subagent_effort",
+          label,
+        };
+      const input = fieldInput({ ...setting, label }, value);
+      input.dataset.sessionSetting = name;
+      const wrapper = el("label", secondary ? "setting-row" : null, label);
+      wrapper.append(input);
+      container.append(wrapper);
+      inputs[name] = input;
+      input.addEventListener("change", () => {
+        const clearEmpty = setting.empty_means_none
+          || name === "subagent_model"
+          || name === "subagent_effort";
+        const nextValue = input.type === "checkbox"
+          ? input.checked
+          : (clearEmpty && input.value === "" ? null : input.value);
+        if (name === "subagent_model") subagentCapabilities();
+        apply(name, nextValue, input).catch(() => {});
+      });
     }
-  });
-  form.append(windowControl, workspaceControl(row.workspace, async (folder, button) => {
-    await apply("workspace", folder, button);
-  }), thinkingNote, status);
-  inputs.model.addEventListener("change", () => {
-    capabilities();
-    refreshUtilities();
-    refreshWindow();
-  });
-  inputs.thinking_effort.addEventListener("change", capabilities);
-  capabilities();
-  refreshUtilities();
-  refreshWindow();
-  section.append(form);
-  if (row.pending && row.pending.length) {
-    section.append(el("p", "sub", `Next turn: ${row.pending.join(", ")}`));
   }
+  if (secondary) {
+    const limits = group("Limits & context");
+    for (const [name, label] of [
+      ["budget_weighted_tokens", "Weighted token limit"], ["timeout_seconds", "Turn limit (seconds)"],
+    ]) {
+      const input = fieldInput({
+        name, label, kind: name === "timeout_seconds" ? "number" : "int",
+        minimum: name === "timeout_seconds" ? "0" : "1", maximum: null,
+      }, state.effectivePins?.[name] ?? runs[name] ?? row[name]);
+      input.dataset.sessionSetting = name;
+      input.placeholder = "Uncapped";
+      input.addEventListener("change", () => {
+        if (!input.reportValidity()) return;
+        const value = input.value === "" ? null : Number(input.value);
+        apply(name, value, input).catch(() => {});
+      });
+      const wrapper = el("label", "setting-row limit", label);
+      wrapper.append(input);
+      limits.append(wrapper);
+    }
+    limits.append(contextControl(selectedModel(), sayStatus));
+    form.append(limits);
+    subagentCapabilities();
+    refreshUtilities();
+  } else {
+    form.append(thinkingNote, workspaceControl(row.workspace, async (folder, button) => {
+      await apply("workspace", folder, button);
+    }));
+    const speak = el("label", "auto-speak", "Auto-speak");
+    const input = el("input");
+    input.type = "checkbox";
+    input.setAttribute("role", "switch");
+    input.dataset.sessionSetting = "auto_speak";
+    input.checked = currentValue("auto_speak", "off") === "on";
+    input.addEventListener("change", () => {
+      apply("auto_speak", input.checked ? "on" : "off", input).catch(() => {});
+    });
+    speak.append(input);
+    form.append(speak);
+    capabilities();
+  }
+  form.append(status);
+  section.append(form);
+  const pending = el("p", "sub pending-settings");
+  section.append(pending);
+  showPending(pending, row);
   return section;
 }
 
-function familySection(row) {
-  let top = row;
-  const ancestors = new Set([row.id]);
-  while (top.parent && rowOf(top.parent) && !ancestors.has(top.parent)) {
-    top = rowOf(top.parent);
-    ancestors.add(top.id);
-  }
-  const children = new Map();
-  for (const session of state.sessions) {
-    if (!children.has(session.parent)) children.set(session.parent, []);
-    children.get(session.parent).push(session);
-  }
-  if (top === row && !children.has(row.id)) return null;
-  const section = el("section", "session-family");
-  section.append(el("h2", null, "Session tree"));
-  const tree = el("ul", "tree");
-  tree.setAttribute("aria-label", "Related sessions");
-  tree.append(sessionBranch(top, children, new Set(), true));
-  section.append(tree);
-  return section;
+function contextControl(model, report) {
+  const control = el("div", "setting-row context-window-control");
+  const value = el("span", "context-window-value", model ? "…" : "—");
+  const edit = el("button", "ghost", "Edit");
+  edit.type = "button";
+  edit.disabled = !model;
+  edit.setAttribute("aria-label", "Edit context window");
+  const line = el("div", "workspace-line");
+  line.append(value, edit);
+  control.append(el("span", "field-label", "Context window"), line);
+  const refresh = async () => {
+    const info = await look("model/window", { model });
+    value.textContent = formatWindowSummary(info);
+  };
+  edit.addEventListener("click", async () => {
+    try {
+      if (await editModelWindow(model)) {
+        await refresh();
+        drawDetails({ draftChanged: true });
+      }
+    } catch (error) {
+      report(error.message);
+    }
+  });
+  if (model) refresh().catch(() => { value.textContent = "Unknown"; });
+  return control;
 }
 
 export function drawUsage() {
-  $("usage").hidden = Boolean(state.newSession);
+  $("usage").hidden = !state.open;
   const context = state.context || {};
   const cache = context.cached_share;
   $("usage").textContent = `Context ${tokens(context.tokens)}`
     + (context.line ? ` / ${tokens(context.line)}` : "")
     + ` · Cache ${cache === null || cache === undefined
-      ? "—" : `${Math.round(cache * 100)}%`}`;
-  $("usage").title = "Cached input tokens in the last model call";
+      ? "—" : `${Math.round(cache * 100)}%`}`
+    + (state.usage ? ` · ${state.usage.summary}` : "");
+  $("usage").title = "Context, cache share, and session usage";
+  const line = context.line;
+  if (line && context.tokens) {
+    const meter = el("div", "meter");
+    const fill = el("i");
+    fill.style.width = `${Math.min(100, 100 * context.tokens / line)}%`;
+    meter.append(fill);
+    $("usage").append(meter);
+  }
 }
 
-export async function drawDetails() {
-  const panel = $("details");
+export function registerOverview(host) {
+  const root = el("div", "overview");
+  initDetails({ root });
+  host.registerPanel({
+    id: "overview", label: "Overview", supportsStage: true, order: 0,
+    render: () => root,
+  });
+}
+
+function goal(row) {
+  const section = el("section", "goal");
+  const prompt = state.records.findLast((record) =>
+    entries.entryType(record) === "chat/user_message" && !entries.field(record, "steer"));
+  const text = row.frame || entries.messageText(prompt);
+  section.append(el("h2", null, row.frame ? "Agent frame" : "Active goal"),
+    el("p", "goal-text", text || (state.newSession ? "Set a goal in your first message." : row.title)));
+  if (text?.length > 100 || text?.includes("\n")) {
+    section.classList.add("foldable");
+    const key = "goal:" + (row.id || "new");
+    const expand = el("button", "ghost");
+    function show(open) {
+      section.classList.toggle("expanded", open);
+      expand.setAttribute("aria-expanded", String(open));
+      expand.textContent = open ? "Show less" : "Show more";
+    }
+    show(expanded(key, false));
+    expand.addEventListener("click", () => {
+      const open = !section.classList.contains("expanded");
+      show(open);
+      setExpanded(key, open);
+    });
+    section.append(expand);
+  }
+  const line = el("div", "branch");
+  if (state.git) {
+    const current = state.git;
+    const branch = current.branch || current.head_sha?.slice(0, 9) || "Detached";
+    const count = current.changed_files?.length || 0;
+    const files = el("button", "ghost", count ? count + " changed" : "Clean");
+    files.addEventListener("click", () => hooks.panels.open("files")?.showChanges?.());
+    line.append(icon("branch", 15), el("strong", null, branch), files);
+  } else if (state.gitError) {
+    line.append(el("span", "error", state.gitError));
+  } else if (row.workspace) {
+    line.append(icon("files", 15), el("strong", null, folderName(row.workspace)));
+  }
+  if (state.worktree) line.append(el("span", "tag", state.worktree.cleaned ? "Cleaned" : "Worktree"));
+  line.title = row.workspace || "";
+  section.append(line);
+  return section;
+}
+
+function deliverables() {
+  const items = entries.deliverables(state.records);
+  if (!items.length) return null;
+  const section = el("section", "pinned-files");
+  section.append(el("h2", null, "Deliverables"));
+  for (const item of items) {
+    const button = decorate(el("button", "ghost", item.name), "file");
+    button.addEventListener("click", () => hooks.panels.open("files")?.showArtifact?.(item));
+    section.append(button);
+  }
+  return section;
+}
+
+export function drawDetails({ draftChanged = false } = {}) {
+  const panel = hooks.root;
   const draft = state.newSession;
   const row = draft || rowOf(state.open);
   drawUsage();
-  const version = ++state.detailsVersion;
-  if (draft && panel.draftRow === draft) return;
+  hooks.panels?.refresh();
+  if (draft && !draftChanged && panel.draftRow === draft) return;
   panel.draftRow = draft;
-  const editing = state.settingUpdates.size || panel.contains(document.activeElement);
-  if (!draft && row && editing) {
-    const family = familySection(row);
-    const oldFamily = panel.querySelector(".session-family");
-    if (oldFamily) {
-      if (family) oldFamily.replaceWith(family);
-      else oldFamily.remove();
-    } else if (family) panel.append(family);
-    for (const render of registry.detailsSections()) {
-      const section = await render(row);
-      if (section && version === state.detailsVersion && state.open === row.id) {
-        const old = section.id ? panel.querySelector(`#${section.id}`) : null;
-        if (old) old.replaceWith(section);
-      }
-    }
+  if (row && !draft) showPending($("settings-body")?.querySelector(".pending-settings"), row);
+  const editing = state.settingUpdates.size || panel.contains(document.activeElement)
+    || panel.querySelector("select[aria-expanded=true]");
+  if (!draft && row && editing && panel.session === state.open) {
+    showPending(panel.querySelector(".pending-settings"), row);
     return;
   }
+  panel.session = state.open;
   panel.replaceChildren();
-  if (!row) {
+  if (!row || !state.runsWith) {
     if (state.open || !state.hello) return;
     $("timeline").replaceChildren();
-    const welcome = el("div", "empty-session");
-    welcome.append(el("h2", null, "Ready when you are."),
-      el("p", "sub", "Choose a session or start something new."));
-    const button = el("button", "primary", "New session");
-    button.addEventListener("click", () => hooks.openNew());
-    welcome.append(button);
-    $("timeline").append(welcome);
+    panel.append(el("p", "panel-empty", "Open a session to see its goal, settings and deliverables."));
     return;
   }
-  const back = el("button", "details-back", "◨");
-  back.setAttribute("aria-label", "Collapse side panel");
-  back.title = "Collapse side panel";
-  back.addEventListener("click", () => {
-    $("frame").classList.add("no-details");
-    showPanel("session");
-  });
-  panel.append(back, runsWithSection(row));
-  if (draft) return;
-  const family = familySection(row);
-  if (family) panel.append(family);
-  const context = state.context;
-  if (context && context.tokens) {
-    const section = el("section");
-    section.append(el("h2", null, "Context"));
-    const line = context.line || null;
-    section.append(el("div", null, line
-      ? `${tokens(context.tokens)} / ${tokens(line)}`
-      : tokens(context.tokens)));
-    if (line) {
-      const meter = el("div", "meter");
-      const fill = el("i");
-      fill.style.width = `${Math.min(100, 100 * context.tokens / line)}%`;
-      meter.append(fill);
-      section.append(meter);
-    }
-    panel.append(section);
+  if (hooks.panels) {
+    panel.append(goal(row));
+    const files = deliverables();
+    if (files) panel.append(files);
   }
-  for (const render of registry.detailsSections()) {
-    const section = await render(row);
-    if (section && version === state.detailsVersion && state.open === row.id) {
-      panel.append(section);
-    }
-  }
+  panel.append(sessionControls(row));
 }

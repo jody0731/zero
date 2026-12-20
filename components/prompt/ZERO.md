@@ -8,7 +8,7 @@ system message; updates never change this file or your entries. -->
 ZERO.md: you, your machines, how ZERO should work for you, and what ZERO
 remembers. ZERO reads it when a session starts, so an edit reaches the
 sessions made after it. Edit it freely; ZERO changes it only through its
-memory tool, and each change waits for your approval. Who ZERO is lives in
+memory tool under your session's permission mode. Who ZERO is lives in
 SOUL.md beside it. Comments like this one are for you and never reach ZERO.
 -->
 # The user

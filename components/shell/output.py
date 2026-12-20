@@ -1,5 +1,5 @@
 """Command output as the model reads it: whole, under a header with its status
-and time. Only memory bounds it: past the session's bash_output_kept_chars
+and time. Only memory bounds it: past the session's command_output_kept_chars
 (16 million characters by default, millions of tokens, more than any context
 holds) the start and the end are kept and the middle cut, the header saying
 how much there was. What the context takes of it is the context component's
@@ -16,8 +16,7 @@ class OutputBuffer:
     """Keep a bounded head and tail, `limit` characters in all, and count the
     full decoded output."""
 
-    def __init__(self, limit, transform=None):
-        self.transform = transform
+    def __init__(self, limit):
         self.limit = limit
         self.head = ""
         self.tail = ""
@@ -29,8 +28,6 @@ class OutputBuffer:
         )
 
     def add(self, data, final=False):
-        if self.transform is not None:
-            data = self.transform(data, final=final)
         text = self.decoder.decode(data, final=final)
         self.characters += len(text)
         self.newlines += text.count("\n")

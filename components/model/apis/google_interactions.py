@@ -20,11 +20,15 @@ from core.llm import (
     ModelConnectionError,
     ModelHTTPError,
     ModelTimeoutError,
+    QuotaExhausted,
     StreamFailure,
     error_body_fields,
-    tool_timeline,
+    is_quota_exhausted,
+    request_failure,
+    tool_batches,
 )
 from core.replay import tool_output
+from components.model.apis.credentials import utility_api_key
 from components.model.apis.conversation import (
     project_entries,
     provider_items,
@@ -47,18 +51,15 @@ from components.model.apis.search import (
     is_http_url,
     post_json,
 )
-from components.model.limits import TokenLimits, model_id, token_count
-from components.model.usage import normalize_modality_tokens
+from components.model.usage import normalize_modality_tokens, optional_token_count
 
 NAME = "google_interactions"
 TITLE = "the Google Interactions API"
-FEATURES = ("thinking_off", "thinking_on", "strict_json", "json_mode")
+FEATURES = ("strict_json", "json_mode")
 MIN_OUTPUT_TOKENS = 1
 RETRY_V1_PREFIX = False
-EFFORTS = {"off": "minimal", "low": "low", "high": "high", "max": "xhigh"}
 
 NO_KEY = "none"
-MAX_LIST_PAGES = 20
 CALL_STEP_FIELDS = frozenset({"type", "id", "name", "arguments", "signature"})
 # Provider-executed Interactions steps folded as non-executable hosted outputs.
 HOSTED_STEP_KINDS = frozenset({
@@ -193,6 +194,8 @@ def normalize_gemini_schema(schema):
 
 
 def _http_error(response):
+    if 300 <= response.status_code < 400:
+        return ModelHTTPError(response.status_code)
     raw = response.content
     try:
         body = json.loads(raw) if raw else None
@@ -301,23 +304,6 @@ class InteractionsClient:
             return {"x-goog-api-key": self.api_key}
         return {}
 
-    def get_json(self, path, *, params=None):
-        try:
-            response = self._http.get(
-                f"{self.base_url}{path}", headers=self.headers(), params=params,
-            )
-        except httpx2.TimeoutException as error:
-            raise ModelTimeoutError(str(error)) from error
-        except httpx2.HTTPError as error:
-            raise ModelConnectionError(str(error)) from error
-        if response.status_code >= 400:
-            raise _http_error(response)
-        try:
-            return response.json()
-        except ValueError as error:
-            raise ModelConnectionError("invalid JSON response from model server") \
-                from error
-
     def post_json(self, path, body):
         try:
             response = self._http.post(
@@ -327,7 +313,7 @@ class InteractionsClient:
             raise ModelTimeoutError(str(error)) from error
         except httpx2.HTTPError as error:
             raise ModelConnectionError(str(error)) from error
-        if response.status_code >= 400:
+        if not response.is_success:
             raise _http_error(response)
         try:
             return response.json()
@@ -345,7 +331,7 @@ class InteractionsClient:
             raise ModelTimeoutError(str(error)) from error
         except httpx2.HTTPError as error:
             raise ModelConnectionError(str(error)) from error
-        if response.status_code >= 400:
+        if not response.is_success:
             try:
                 response.read()
             except httpx2.HTTPError:
@@ -359,58 +345,6 @@ class InteractionsClient:
 def make_client(url, key, timeout):
     """Create a context-manageable client for this API."""
     return InteractionsClient(url, key, timeout)
-
-
-def list_models(url, key, timeout):
-    """List native models with supported generation methods and token limits."""
-    found = []
-    seen_tokens = set()
-    page_token = None
-    with make_client(url, key, timeout) as client:
-        for _ in range(MAX_LIST_PAGES):
-            params = {"pageToken": page_token} if page_token else None
-            payload = client.get_json("/models", params=params)
-            if not isinstance(payload, dict):
-                break
-            for item in payload.get("models") or ():
-                if not isinstance(item, dict):
-                    continue
-                methods = [
-                    method for method in (item.get("supportedGenerationMethods") or ())
-                    if isinstance(method, str) and method
-                ]
-                raw_name = item.get("name")
-                if not isinstance(raw_name, str):
-                    continue
-                name = raw_name.removeprefix("models/")
-                if not model_id(name):
-                    continue
-                input_limit = token_count(item.get("inputTokenLimit"))
-                output_limit = token_count(item.get("outputTokenLimit"))
-                limits = TokenLimits.read({
-                    "context_window": input_limit,
-                    "max_input_tokens": input_limit,
-                    "max_output_tokens": output_limit,
-                })
-                row = {
-                    "id": name,
-                    "context_window": limits.context_window,
-                    **limits.as_dict(),
-                    "supported_methods": methods,
-                    "reply_capable": "generateContent" in methods,
-                }
-                if isinstance(item.get("thinking"), bool):
-                    row["reasoning"] = item["thinking"]
-                    row["capabilities"] = {"reasoning": item["thinking"]}
-                found.append(row)
-            next_token = payload.get("nextPageToken")
-            if not isinstance(next_token, str) or not next_token:
-                break
-            if next_token in seen_tokens:
-                break
-            seen_tokens.add(next_token)
-            page_token = next_token
-    return found
 
 
 def _parse_call_arguments(raw):
@@ -520,24 +454,26 @@ def _record_hosted_step(draft, index, item):
     stored[slot] = {"item": item}
 
 
+def _function_call_step(call):
+    return {
+        "type": "function_call",
+        "id": entries.call_id(call),
+        "name": call.get("name"),
+        "arguments": _parse_call_arguments(call.get("arguments")),
+    }
+
+
+def _model_output_step(content):
+    return {"type": "model_output", "content": [{"type": "text", "text": content}]}
+
+
 def interaction_steps(entry, route, content, calls):
     """Route-scoped continuation steps still matching the public reply and calls."""
     stored = [
         item for node in provider_items(entry, route, "interaction_step")
         if isinstance(item := node.get("item"), Mapping) and "type" in item
     ]
-    native_calls = {
-        item["id"]: (item["name"], item.get("arguments"))
-        for item in stored if item["type"] == "function_call"
-    }
-    expected = {
-        entries.call_id(call): (
-            call.get("name"), _parse_call_arguments(call.get("arguments")),
-        )
-        for call in calls
-    }
-    if native_calls and native_calls != expected:
-        return []
+    expected = {entries.call_id(call): _function_call_step(call) for call in calls}
     native_outputs = [item for item in stored if item["type"] == "model_output"]
     keep_text = bool(content)
     if native_outputs and keep_text:
@@ -545,38 +481,49 @@ def interaction_steps(entry, route, content, calls):
             part for item in native_outputs for part in item.get("content", ())
         ]
         keep_text = (
-            all(isinstance(p, Mapping) and p.get("type") == "text" for p in parts)
+            all(isinstance(p, Mapping) and p.get("type") == "text"
+                and isinstance(p.get("text"), str) for p in parts)
             and "".join(p["text"] for p in parts) == content
         )
-    return [
-        entries.thaw(item) for item in stored
-        if item["type"] in ("thought", "function_call")
-        or is_completed_hosted_step(item)
-        or (item["type"] == "model_output" and keep_text)
-    ]
+    replayed = []
+    for item in stored:
+        kind = item["type"]
+        if kind == "function_call":
+            call = expected.pop(item.get("id"), None)
+            if call is not None:
+                native = entries.thaw(item)
+                native["arguments"] = _parse_call_arguments(native.get("arguments"))
+                unchanged = all(native.get(key) == value for key, value in call.items())
+                replayed.append(native if unchanged else call)
+        elif kind == "model_output":
+            if keep_text:
+                replayed.append(entries.thaw(item))
+            elif content:
+                replayed.append(_model_output_step(content))
+                content = ""
+        elif kind == "thought" or is_completed_hosted_step(item):
+            replayed.append(entries.thaw(item))
+    return replayed
 
 
 def assistant_steps(entry, route, calls, content):
     replayed = interaction_steps(entry, route, content, calls)
-    yield from replayed
     kinds = {item["type"] for item in replayed}
-    thought = reasoning(entry, route)
-    if "thought" not in kinds and thought:
+    if "thought" not in kinds and (thought := reasoning(entry, route)):
         yield {"type": "thought", "summary": [{"type": "text", "text": thought}]}
     if "model_output" not in kinds and content:
-        yield {"type": "model_output", "content": [{"type": "text", "text": content}]}
+        first_call = next(
+            (index for index, item in enumerate(replayed) if item["type"] == "function_call"),
+            len(replayed),
+        )
+        replayed.insert(first_call, _model_output_step(content))
+    yield from replayed
     replayed_calls = {
         item["id"] for item in replayed if item["type"] == "function_call"
     }
     for call in calls:
-        cid = entries.call_id(call)
-        if cid not in replayed_calls:
-            yield {
-                "type": "function_call",
-                "id": cid,
-                "name": call.get("name"),
-                "arguments": _parse_call_arguments(call.get("arguments")),
-            }
+        if entries.call_id(call) not in replayed_calls:
+            yield _function_call_step(call)
 
 
 _COUNT_TOKENS_LOCK = Lock()
@@ -801,6 +748,10 @@ def count_input_tokens(client, body, *, route=None):
             f"/models/{model_name}:countTokens", count_request,
         )
     except ModelHTTPError as error:
+        if is_quota_exhausted(error):
+            raise QuotaExhausted(request_failure(
+                error, "generate_reply", NAME, title=TITLE,
+            )) from None
         if error.status_code in (404, 405):
             with _COUNT_TOKENS_LOCK:
                 _NO_COUNT_TOKENS_ROUTES.add(route_key)
@@ -837,12 +788,13 @@ def _build_input_steps(conversation, projections, plan, *, route=None):
     system_instruction = None
     found = []
     call_names = {}
-    timeline = tool_timeline(conversation, lambda node: projections[id(node)].tools)
-    for index, (entry, calls, results, _) in enumerate(timeline):
+    timeline = tool_batches(conversation, lambda node: projections[id(node)].tools)
+    for index, (entry, calls, results) in enumerate(timeline):
         projected = projections[id(entry)]
         passages = projected.passages
         if (index == 0 and entry.origin == "system"
-                and entries.has(entry, "system_prompt")):
+                and entries.has(entry, "system_prompt")
+                and passages and passages[0][0] != "user"):
             system_instruction = entries.project(entry)
             if system_instruction:
                 passages = passages[1:]
@@ -876,22 +828,26 @@ def _build_input_steps(conversation, projections, plan, *, route=None):
             passages = tuple(
                 (role, text) for role, text in passages if role != "assistant"
             )
-            # Emit cross-route assistant passages inside the model turn before
-            # function_call steps and function_result replies.
-            call_idx = next(
-                (i for i, step in enumerate(emitted)
-                 if step.get("type") == "function_call"),
-                len(emitted),
-            )
-            found.extend(emitted[:call_idx])
+            # Native continuations can interleave text and calls inside a
+            # single assistant entry. Keep the signed items intact and place
+            # the entire call group next to its results.
+            found.extend(item for item in emitted if item["type"] != "function_call")
             found.extend(assistant_extra)
-            found.extend(emitted[call_idx:])
+            found.extend(item for item in emitted if item["type"] == "function_call")
         for result, cid in results:
             res_decisions = plan.for_tool(result)
+            # Match the tool name the model actually invoked (e.g. `call_tool`
+            # for unwrapped deferred tools), not only the unwrapped target name.
+            wire_name = (
+                result.get("called_through")
+                or call_names.get(cid)
+                or result.get("tool")
+                or ""
+            )
             step = {
                 "type": "function_result",
                 "call_id": cid,
-                "name": result.get("tool") or call_names.get(cid, ""),
+                "name": wire_name,
                 "result": _tool_result_wire(result, res_decisions),
             }
             if result.get("failed") or result.get("denied") or result.get("bad_call"):
@@ -899,6 +855,11 @@ def _build_input_steps(conversation, projections, plan, *, route=None):
             found.append(step)
         attached = False
         for role, text in passages:
+            if role == "system_instruction":
+                system_instruction = (
+                    f"{system_instruction}\n\n{text}" if system_instruction else text
+                )
+                continue
             step_type = "model_output" if role == "assistant" else "user_input"
             if not attached and entry_decisions and step_type == "user_input":
                 found.append({
@@ -966,9 +927,9 @@ def _request_fields(model, system_instruction, steps, *, tools=None,
         generation["max_output_tokens"] = max_output_tokens
     if temperature is not None:
         generation["temperature"] = temperature
-    if effort is not None:
-        generation["thinking_level"] = EFFORTS.get(effort, effort)
-    if reasoning_summary and effort != "off":
+    if effort not in (None, "default"):
+        generation["thinking_level"] = effort
+    if reasoning_summary and effort not in ("none", "minimal", "disabled", "off"):
         generation["thinking_summaries"] = "auto"
     if generation:
         fields["generation_config"] = generation
@@ -1042,7 +1003,7 @@ def request(model, conversation, *, tools=None, tool_choice=None, effort=None,
     ).body
 
 
-def request_options(server, *, encrypted=False, zero_temperature=False):
+def request_options(server, *, encrypted=False, zero_temperature=False, cache_session_id=None):
     """Adapter request kwargs implied by a server's declared capabilities."""
     options = {}
     if server is not None and server.requests_reasoning_summary:
@@ -1148,7 +1109,7 @@ def _fold_step_start(draft, index, step):
             if (isinstance(part, Mapping) and part.get("type") == "text"
                     and isinstance(part.get("text"), str)):
                 if part["text"]:
-                    draft.reasoning += part["text"]
+                    draft.add_reasoning(part["text"])
                     state["summary"].append(part["text"])
                     heard = True
             else:
@@ -1163,7 +1124,7 @@ def _fold_step_start(draft, index, step):
             if (isinstance(part, Mapping) and part.get("type") == "text"
                     and isinstance(part.get("text"), str)):
                 if part["text"]:
-                    draft.content += part["text"]
+                    draft.add_content(part["text"])
                     state["text"].append(part["text"])
                     heard = True
             else:
@@ -1223,7 +1184,7 @@ def _fold_step_delta(draft, index, delta):
         text = delta.get("text")
         if isinstance(text, str):
             if text:
-                draft.content += text
+                draft.add_content(text)
                 state["text"].append(text)
             return bool(text)
     elif dtype == "thought_summary" and state["type"] == "thought":
@@ -1232,7 +1193,7 @@ def _fold_step_delta(draft, index, delta):
                 and isinstance(content.get("text"), str)):
             text = content["text"]
             if text:
-                draft.reasoning += text
+                draft.add_reasoning(text)
                 state["summary"].append(text)
             return bool(text)
     elif dtype == "thought_signature":
@@ -1273,8 +1234,11 @@ def _fold_terminal_steps(draft, interaction):
         terminal = interaction.get("outputs")
     if not isinstance(terminal, list):
         return
-    streamed = draft.stream_state.get("steps") or {}
-    known_calls = {call.get("id") for call in draft.calls.values() if call.get("id")}
+    streamed = draft.stream_state.setdefault("steps", {})
+    stored = draft.continuation_items.setdefault("interaction_step", {})
+    call_slots = {call["id"]: slot for slot, call in draft.calls.items() if call.get("id")}
+    terminal_calls = {}
+    terminal_thoughts = []
     for index, step in enumerate(terminal):
         if not isinstance(step, Mapping):
             slot = max(draft.unrecognized_outputs, default=-1) + 1
@@ -1284,18 +1248,50 @@ def _fold_terminal_steps(draft, interaction):
         if category == "hosted_completed":
             _record_hosted_step(draft, index, dict(step))
         elif category == "core":
-            if index in streamed:
-                continue
-            if step.get("type") == "function_call":
+            kind = step["type"]
+            if kind == "function_call":
                 cid = step.get("id")
-                if cid and cid in known_calls:
-                    continue
-                slot = max((*draft.calls, *streamed, index - 1), default=-1) + 1
-                _fold_step_start(draft, slot, step)
-                _finalize_step(draft, slot)
+                slot = call_slots.get(cid) if isinstance(cid, str) and cid else None
+                if slot is None:
+                    slot = max((*draft.calls, *streamed, index - 1), default=-1) + 1
+                    _fold_step_start(draft, slot, step)
+                    _finalize_step(draft, slot)
+                    if isinstance(cid, str) and cid:
+                        call_slots[cid] = slot
+                terminal_calls[index] = slot
+                extra = {key: value for key, value in step.items() if key not in CALL_STEP_FIELDS}
+                if extra:
+                    draft.calls[slot].setdefault("wire_fields", {}).update(extra)
+            elif kind == "thought":
+                slot = index
+                previous = stored.get(index, {}).get("item", {})
+                if streamed.get(index, {}).get("type") != kind and previous.get("type") != kind:
+                    if index in streamed or index in stored:
+                        slot = max(len(terminal) - 1, *streamed, *stored) + 1
+                    _fold_step_start(draft, slot, step)
+                    _finalize_step(draft, slot)
+                    terminal_thoughts.append((index, slot))
+            else:
+                continue
+            previous = stored.get(slot, {}).get("item", {"type": kind})
+            # A terminal snapshot can omit metadata already sent in a step delta.
+            fields = {key: value for key, value in step.items() if value is not None
+                      and (key != "signature" or value)}
+            if kind == "function_call" and "arguments" in fields:
+                fields["arguments"] = _parse_call_arguments(fields["arguments"])
+            stored[slot] = {"item": {**previous, **fields}}
         else:
             draft.hosted_outputs.pop(index, None)
             draft.unrecognized_outputs[index] = dict(step)
+    if terminal_thoughts:
+        # New thoughts precede their terminal calls even when the stream used earlier slots.
+        positions = {}
+        for index, slot in terminal_thoughts:
+            following_calls = [call_slot for at, call_slot in terminal_calls.items() if at > index]
+            positions[slot] = (min(index, min(following_calls, default=index)), index)
+        if any(slot != position for slot, (position, _) in positions.items()):
+            ordered = sorted(stored, key=lambda slot: positions.get(slot, (slot, len(terminal))))
+            draft.continuation_items["interaction_step"] = dict(enumerate(stored[slot] for slot in ordered))
 
 
 def _fold_usage(draft, interaction):
@@ -1303,12 +1299,12 @@ def _fold_usage(draft, interaction):
     if not isinstance(used, Mapping):
         return
     in_tok = used.get("total_input_tokens")
-    prompt = in_tok if in_tok is not None else (used.get("raw_prompt_token") or 0)
-    cached = used.get("total_cached_tokens") or 0
-    out = (used.get("total_output_tokens") or 0) + (
-        used.get("total_thought_tokens") or 0
-    )
-    draft.tokens = (prompt, cached, out)
+    prompt = in_tok if in_tok is not None else used.get("raw_prompt_token")
+    cached = optional_token_count(used, "total_cached_tokens")
+    out = used.get("total_output_tokens")
+    thought = optional_token_count(used, "total_thought_tokens")
+    valid = type(out) is type(thought) is int and out >= 0 and thought >= 0
+    draft.set_usage(prompt, cached, out + thought if valid else None)
     by_modality = normalize_modality_tokens(
         used.get("input_tokens_by_modality"),
         used.get("total_input_tokens_by_modality"),
@@ -1626,11 +1622,8 @@ class GoogleSearch:
             "generation_config": {"max_output_tokens": 512},
             "store": False,
         }
-        headers = (
-            {"x-goog-api-key": service.key}
-            if service.key and service.key != NO_KEY else {}
-        )
+        headers = {"x-goog-api-key": utility_api_key(service, SearchError)}
         answer = post_json(
-            service.url, body, headers, seconds, transport, check, key=service.key,
+            service.url, body, headers, seconds, transport, check,
         )
         return _parse_google_search_response(answer, count)

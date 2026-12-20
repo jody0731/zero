@@ -1,25 +1,15 @@
-"""The full screen's own settings: the [tui] table of config.toml (paths.py),
-with its theme, the mouse, and the key bindings ([tui.keys], keybindings.py).
+"""Read and edit [tui] and [tui.keys] in the shared UTF-8 config.toml."""
 
-The full screen writes this table and keeps the rest of the file as it is:
-ZERO's settings above it are the server's to write (settings.py). Before
-0.6.2.8 the table was [cli], read while there is no [tui], and written as
-[tui] at the next save; an action's old id reads as its new one
-(keybindings.RENAMED). Before the table, theme, mouse and [keys] sat at the
-file's top level; the first start moves them under it (`move`).
-"""
-
+import re
 import tomllib
 from pathlib import Path
 
+from apps.tui import keybindings
+from operating_system import home_lock
 import paths
 import settings
-from apps.tui import keybindings
 from settings import Setting, SettingsError
 
-TABLE = "tui"
-# The table's name before 0.6.2.8
-OLD_TABLE = "cli"
 # Textual's own themes (8.2), offered after ZERO's auto, dark and light; named
 # here, so a test can check the list against Textual's
 TEXTUAL_THEMES = (
@@ -37,7 +27,7 @@ SETTINGS = (
     # selection, and a click on a detached widget is dropped (Textual #6643).
     # Off: the terminal selects and no click reaches Textual. Read when zero
     # opens
-    Setting("mouse", "TUI", "The mouse in ZERO (off: the terminal selects)",
+    Setting("mouse", "TUI", "Mouse input",
             "on", "choice", choices=("off", "on")),
 )
 BY_NAME = {setting.name: setting for setting in SETTINGS}
@@ -45,151 +35,120 @@ BY_NAME = {setting.name: setting for setting in SETTINGS}
 DEFAULTS = {**{s.name: s.default for s in SETTINGS}, "keys": {}}
 
 
-def load(path=None, notes=None):
-    """The [tui] table (else the [cli] of before) over the defaults; no file
-    or no table, the defaults. SettingsError for a file that can't be read
-    or a wrong value; a setting this ZERO doesn't know (a newer one's) goes
-    to `notes`, a list, when one is given, and is left as it is."""
-    path = Path(path) if path else paths.config_file()
-    try:
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return {**DEFAULTS, "keys": {}}
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
-        raise SettingsError(f"can't read {path}: {e}") from e
-    name = TABLE if TABLE in data or OLD_TABLE not in data else OLD_TABLE
-    table = data.get(name, {})
+def _values(data, path, notes=None):
+    table = data.get("tui", {})
     if not isinstance(table, dict):
-        raise SettingsError(f"{path}: [{name}] is a table")
-    unknown = set(table) - set(DEFAULTS)
-    if unknown:
-        if notes is not None:
-            notes.append(paths.unknown_note(f"{path} [{name}]", unknown))
-        table = {key: value for key, value in table.items()
-                 if key not in unknown}
+        raise SettingsError(f"{path}: [tui] is a table")
+    unknown = table.keys() - DEFAULTS.keys()
+    if unknown and notes is not None:
+        notes.append(paths.unknown_note(f"{path} [tui]", unknown))
     keys = table.get("keys", {})
-    if not isinstance(keys, dict) or not all(
-        isinstance(v, str) for v in keys.values()
-    ):
-        raise SettingsError(
-            f"{path}: [{name}.keys] maps an action to its keys, a string"
-        )
-    for name, value in table.items():
-        problem = None if name == "keys" else settings.check(BY_NAME[name], value)
-        if problem:
-            raise SettingsError(f"{path}: {problem}")
-    return {**DEFAULTS, **table, "keys": renamed(keys)}
+    if not isinstance(keys, dict) or not all(isinstance(v, str) for v in keys.values()):
+        raise SettingsError(f"{path}: [tui.keys] maps each action to a string")
+    for action in keybindings.ACTIONS.keys() & keys.keys():
+        if not keybindings.split(keys[action]):
+            raise SettingsError(f"{path}: [tui.keys] {action} needs a key")
+    values = {**DEFAULTS, "keys": dict(keys)}
+    for name, setting in BY_NAME.items():
+        if name in table:
+            if problem := settings.check(setting, table[name]):
+                raise SettingsError(f"{path}: {problem}")
+            values[name] = table[name]
+    return values
 
 
-def renamed(keys):
-    """The keys under the actions' ids now; an id beats its old one."""
-    found = {keybindings.RENAMED.get(id, id): value
-             for id, value in keys.items() if id not in keybindings.RENAMED}
-    for old, new in keybindings.RENAMED.items():
-        if old in keys and new not in keys:
-            found[new] = keys[old]
-    return found
-
-
-def save(values, path=None):
-    """Write the [tui] table, leaving out what is at its default, and the
-    rest of the file as it is (a [cli] of before goes)."""
-    path = Path(path) if path else paths.config_file()
-    with paths.changing(path):
+def _read(path):
+    try:
         text = settings.read(path)
-        kept = [text for header, text in settings.sections(text)
-                if not in_tui_table(header)]
-        write(path, kept, table(values, unknown_in_table(text)))
+        return text, tomllib.loads(text)
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+        raise SettingsError(f"can't read {path}: {error}") from error
 
 
-def in_tui_table(header):
-    """Whether a section's header line opens this table, or one inside it,
-    under its name now or before."""
-    if header is None:
-        return False
-    name = header.strip("[]").strip()
-    return any(name == table or name.startswith(table + ".")
-               for table in (TABLE, OLD_TABLE))
-
-
-def unknown_in_table(text):
-    """The [tui] table's settings this ZERO doesn't know, as they are."""
-    try:
-        data = tomllib.loads(text)
-    except tomllib.TOMLDecodeError:
-        return {}
-    name = TABLE if TABLE in data or OLD_TABLE not in data else OLD_TABLE
-    found = data.get(name, {})
-    if not isinstance(found, dict):
-        return {}
-    return {key: value for key, value in found.items()
-            if key not in DEFAULTS and not isinstance(value, dict)}
-
-
-def table(values, unknown=None):
-    """The [tui] table's text: its settings, those this ZERO doesn't know,
-    then its keys."""
-    lines = []
-    for setting in SETTINGS:
-        value = values.get(setting.name, setting.default)
-        if value != setting.default:
-            lines.append(f"{setting.name} = {settings.toml(value)}\n")
-    for name, value in (unknown or {}).items():
-        lines.append(f"{name} = {settings.toml(value)}\n")
-    text = f"[{TABLE}]\n" + "".join(lines) if lines else ""
-    keys = values.get("keys") or {}
-    if keys:
-        text += "\n" if text else ""
-        text += f"[{TABLE}.keys]\n" + "".join(
-            f"{name} = {settings.toml(keys[name])}\n" for name in sorted(keys)
-        )
-    return text
-
-
-def write(path, kept, text):
-    """The kept sections, then the table, in one move."""
-    body = "".join(kept).rstrip("\n")
-    if text:
-        body = f"{body}\n\n{text}" if body else text
-    elif body:
-        body += "\n"
-    settings.write(path, body)
-
-
-# Before the table: these sat at the file's top level
-TOP_LEVEL_KEYS = ("theme", "mouse")
-
-
-def move(path=None):
-    """Move theme, mouse and [keys] from the file's top level under [tui],
-    once; whether anything moved. A file that can't be read is left alone."""
+def load(path=None, notes=None):
     path = Path(path) if path else paths.config_file()
-    with paths.changing(path):
-        return moved(path)
+    _, data = _read(path)
+    return _values(data, path, notes)
 
 
-def moved(path):
-    try:
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
-        return False
-    old = {name: data[name] for name in TOP_LEVEL_KEYS if name in data}
-    keys = data.get("keys")
-    if not old and not isinstance(keys, dict):
-        return False
-    name = TABLE if TABLE in data else OLD_TABLE
-    current = data.get(name) if isinstance(data.get(name), dict) else {}
-    values = {**DEFAULTS, **old, **current,
-              "keys": renamed({**(keys or {}), **current.get("keys", {})})}
-    kept = []
-    for header, text in settings.sections(path.read_text()):
-        if header is None:
-            text = "".join(
-                line for line in text.splitlines(keepends=True)
-                if line.split("=", 1)[0].strip() not in TOP_LEVEL_KEYS
-            )
-        elif header == "[keys]" or in_tui_table(header):
+def _lines(values):
+    for key, value in sorted(values.items()):
+        name = key if re.fullmatch(r"[\w-]+", key, re.ASCII) else settings.toml(key)
+        yield f"{name} = {settings.toml(value)}\n"
+
+
+def _rewrite(text, values, changes):
+    """Match parsed TOML statements, including quoted headers with comments.
+    Leave unrelated values, tables and multiline strings in place."""
+    edits = {}
+    fields = changes.keys() & BY_NAME.keys()
+    if fields:
+        edits["tui"] = {key: values[key] for key in fields if values[key] != DEFAULTS[key]}
+    if "keys" in changes:
+        edits["tui.keys"] = values["keys"]
+    section = None
+    parts = []
+    for raw, parsed in settings.toml_statements(text):
+        if raw.lstrip().startswith("["):
+            section = "other"
+            if parsed == {"tui": {}}:
+                section = "tui"
+            elif parsed == {"tui": {"keys": {}}}:
+                section = "tui.keys"
+            parts.append(raw)
+            if additions := edits.pop(section, None):
+                if not raw.endswith("\n"):
+                    parts.append("\n")
+                parts.extend(_lines(additions))
             continue
-        kept.append(text)
-    write(path, kept, table(values))
-    return True
+        if section == "tui" and parsed.keys() & changes.keys():
+            continue
+        if section == "tui.keys" and "keys" in changes and parsed:
+            continue
+        if section is None and "tui" in parsed and parsed["tui"].keys() & changes.keys():
+            if parsed["tui"].keys() - changes.keys():
+                raise SettingsError("Use a [tui] table to edit inline terminal settings.")
+            continue
+        parts.append(raw)
+    for header, additions in edits.items():
+        if additions:
+            if parts:
+                parts.append("\n" if parts[-1].endswith("\n") else "\n\n")
+            parts.append(f"[{header}]\n")
+            parts.extend(_lines(additions))
+    return "".join(parts)
+
+
+def _merge_keys(saved, before, after):
+    """Reapply a shortcut edit to the latest file, including both sides of a move."""
+    edited = {key for key in before.keys() | after.keys() if before.get(key) != after.get(key)}
+    merged = {key: value for key, value in saved.items() if key not in edited}
+    merged.update({key: after[key] for key in edited if key in after})
+    active = keybindings.current_keys(merged)
+    for action in edited & active.keys():
+        for key in active[action]:
+            if keybindings.clashes(action, key, merged):
+                raise SettingsError(f"{keybindings.pretty(key)} is already in use.")
+    return merged
+
+
+def save(changes, path=None, *, previous_keys=None, wait_seconds=home_lock.LOCK_WAIT_SECONDS):
+    """Apply only this edit to the latest file while holding both writer locks."""
+    path = Path(path) if path else paths.config_file()
+    with home_lock.acquire_app_write_lock(path.parent, wait_seconds=wait_seconds), paths.changing(path):
+        text, data = _read(path)
+        current = _values(data, path)
+        if previous_keys is not None and "keys" in changes:
+            merged = _merge_keys(current["keys"], previous_keys, changes["keys"])
+            changes = {**changes, "keys": merged}
+        values = {**current, **changes}
+        body = _rewrite(text, values, changes)
+        try:
+            saved = _values(tomllib.loads(body), path)
+        except tomllib.TOMLDecodeError as error:
+            raise SettingsError(f"Can't safely edit {path}: {error}") from error
+        if saved != values:
+            raise SettingsError(f"Can't safely edit [tui] in {path}")
+        if body != text:
+            settings.write(path, body)
+        return saved

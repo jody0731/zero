@@ -1,12 +1,5 @@
-"""A session's use, from its log: working time and the tokens of its model
-calls, by kind and as weighted tokens, the unit ZERO counts and estimates in
-(0.6.8): a new input token counts 1, one read from the cache and an output
-token what the model's price makes them against it (`token_weights`), every
-token 1 for a model with no price. The price is the log's settings' (`price`,
-and for a call the fallback model made its own `fallback_price`, or the
-session's from before 0.6.7.1, when the fallback was fixed at the session's
-build). Dollars are the user's unit: a round's line on the screens shows
-them (rounds/service.py), and nothing the model reads does.
+"""Sessions use one model-independent token budget. USD totals require
+verified prices for every model call.
 
 A whole log counts, every branch: a part a rewind left behind cost what it
 cost. A fork's copied records are its parent's, so its use starts after
@@ -14,25 +7,23 @@ them. The working time is each ended turn's own (`agent_seconds`), and the
 open turn's so far, its waits on the user left out.
 """
 
-import json
 import math
 import os
 import threading
 from dataclasses import dataclass, fields
 from datetime import datetime
+from hashlib import blake2b
+from pathlib import Path
 
-from core import entries, replay, timeline
+from core import attribution, entries, replay, timeline
+from core.llm import usage_counts
 
 
-def token_weights(price):
-    """What a token read from the cache and an output token count, against a
-    new input token's 1: (cache, output), from `price` (USD per 1M tokens:
-    cache hit, miss, output). None with no price, or none for new input:
-    every token then counts 1."""
-    if not price or not price[1]:
-        return None
-    hit, miss, out = price
-    return hit / miss, out / miss
+TOKEN_WEIGHTS = (0.10, 4.0)
+
+
+def billed_price(settings):
+    return None if settings.get("billing") == "subscription" else settings.get("price")
 
 
 def own_price(entry, price, fallback_price=None):
@@ -40,29 +31,30 @@ def own_price(entry, price, fallback_price=None):
     ran on the fallback model (core/loop.py names it), the price the record
     carries, else `fallback_price` (an older log's); otherwise `price`."""
     if entry.get("fallback"):
-        return entry.get("fallback_price", fallback_price)
-    return price
+        if entry.get("billing") == "subscription":
+            return None
+        return entry.get("price", entry.get("fallback_price", fallback_price))
+    return entry.get("price", price)
 
 
-def call_weighted_tokens(prompt, cached, completion, price):
-    """One model call's tokens, weighted by `price`."""
-    cache, output = token_weights(price) or (1.0, 1.0)
+def call_weighted_tokens(prompt, cached, completion):
+    """Only verified cache hits reduce the budget charged for a prompt."""
+    prompt, cached, completion = usage_counts(prompt, cached, completion)
+    cache, output = TOKEN_WEIGHTS
     prompt, cached, completion = prompt or 0, cached or 0, completion or 0
-    return cached * cache + (prompt - cached) + completion * output
+    return (prompt - cached) + cached * cache + completion * output
 
 
-def record_weighted_tokens(record, price, fallback_price=None):
-    """An assistant record's weighted tokens, at its own model's weights (the
-    fallback's for a call it made, as record_dollars prices it)."""
+def record_weighted_tokens(record):
     entry = record.entry
     return call_weighted_tokens(
         entry.get("prompt_tokens"), entry.get("cached_tokens"),
-        entry.get("completion_tokens"), own_price(entry, price, fallback_price))
+        entry.get("completion_tokens"),
+    )
 
 
-def turn_weighted_tokens(records, price, fallback_price=None):
-    """A turn's model calls in weighted tokens, each at its own model's."""
-    return sum(record_weighted_tokens(r, price, fallback_price) for r in records
+def turn_weighted_tokens(records):
+    return sum(record_weighted_tokens(r) for r in records
                if entries.has(r.entry, "assistant_reply"))
 
 
@@ -86,37 +78,31 @@ def context_tokens(records):
     return None
 
 
-def reread_weighted_tokens(tokens, price):
-    """What reading `tokens` again from the cache counts at `price`: a
-    step's cost for a context of that size, before anything new."""
-    cache, _ = token_weights(price) or (1.0, 1.0)
-    return tokens * cache
+def reread_weighted_tokens(tokens):
+    return tokens * TOKEN_WEIGHTS[0]
 
 
-def turn_reread_weighted_tokens(records, price, fallback_price=None):
-    """The part of a turn's weighted tokens that read the conversation
-    again: each call's tokens from the cache, at its own model's weight."""
-    return sum(
-        reread_weighted_tokens(
-            r.entry.get("cached_tokens") or 0, own_price(r.entry, price, fallback_price)
-        )
-        for r in records if entries.has(r.entry, "assistant_reply"))
+def turn_reread_weighted_tokens(records):
+    return reread_weighted_tokens(sum(
+        timeline.recorded_usage(r.entry)[1] or 0 for r in records
+        if entries.has(r.entry, "assistant_reply")))
 
 
-def dollars_of(weighted_tokens, price):
-    """Weighted tokens as dollars at `price`, for the user's screens; nothing
-    with no price."""
-    if token_weights(price) is None:
-        return 0.0
-    return weighted_tokens * price[1] / 1e6
+def total_dollars(amounts):
+    total = 0.0
+    for amount in amounts:
+        if amount is None:
+            return None
+        total += amount
+    return total
 
 
 def call_dollars(prompt, cached, completion, price):
     """One model call's cost at `price`; nothing without one."""
-    if not price:
-        return 0.0
+    prompt, cached, completion = usage_counts(prompt, cached, completion)
+    if not price or None in (prompt, cached, completion):
+        return None
     hit, miss, out = price
-    prompt, cached, completion = prompt or 0, cached or 0, completion or 0
     return (cached * hit + (prompt - cached) * miss + completion * out) / 1e6
 
 
@@ -124,6 +110,8 @@ def record_dollars(record, price, fallback_price=None):
     """An assistant record's cost at its own model's price (USD per 1M
     tokens: cache hit, miss, output)."""
     entry = record.entry
+    if (amount := entry.get("billed_dollars")) is not None:
+        return amount
     return call_dollars(entry.get("prompt_tokens"), entry.get("cached_tokens"),
                         entry.get("completion_tokens"),
                         own_price(entry, price, fallback_price))
@@ -131,7 +119,7 @@ def record_dollars(record, price, fallback_price=None):
 
 def turn_dollars(records, price, fallback_price=None):
     """What a turn's model calls cost, each at its own model's price."""
-    return sum(record_dollars(r, price, fallback_price) for r in records
+    return total_dollars(record_dollars(r, price, fallback_price) for r in records
                if entries.has(r.entry, "assistant_reply"))
 
 
@@ -145,73 +133,109 @@ class Use:
     prompt_tokens: int = 0
     cached_tokens: int = 0
     completion_tokens: int = 0
+    dollars: float | None = 0.0
 
     def __add__(self, other):
-        return Use(*(getattr(self, f.name) + getattr(other, f.name)
-                     for f in fields(self)))
+        return Use(**{
+            f.name: (total_dollars((self.dollars, other.dollars)) if f.name == "dollars"
+                     else getattr(self, f.name) + getattr(other, f.name))
+            for f in fields(self)
+        })
 
-    def add_call(self, record, price, fallback_price=None):
-        self.weighted_tokens += record_weighted_tokens(
-            record, price, fallback_price)
-        self.prompt_tokens += record.entry.get("prompt_tokens") or 0
-        self.cached_tokens += record.entry.get("cached_tokens") or 0
-        self.completion_tokens += record.entry.get("completion_tokens") or 0
+    def add_call(self, record, settings):
+        self.weighted_tokens += record_weighted_tokens(record)
+        self.dollars = total_dollars((self.dollars, record_dollars(
+            record, billed_price(settings), settings.get("fallback_price"),
+        )))
+        prompt, cached, completion = timeline.recorded_usage(record.entry)
+        self.prompt_tokens += prompt or 0
+        self.cached_tokens += cached or 0
+        self.completion_tokens += completion or 0
 
     def minutes(self):
         return self.seconds / 60
 
 
-def seconds_between(start, end):
-    return (datetime.fromisoformat(end) - datetime.fromisoformat(start)).total_seconds()
-
-
 def open_seconds(records, now=None):
-    """The open turn's working time so far, from its records: from its first
-    record to now, each wait on the user's answer left out."""
-    if not records:
-        return 0.0
+    """The open turn's working time so far, leaving out waits and restarts."""
     now = now or datetime.now().astimezone().isoformat()
-    waited = sum(r.entry.get("waited", 0) for r in records
-                 if entries.has(r.entry, "answer"))
-    return max(seconds_between(records[0].time, now) - waited, 0.0)
+    seconds, waited = timeline.turn_times(records, end_at=now)
+    return max(seconds - waited, 0.0)
 
 
-def turn_use(records, price, fallback_price=None, now=None):
+def turn_use(records, settings, now=None):
     """The open turn's use from its records."""
     use = Use(seconds=open_seconds(records, now))
     for record in records:
         if entries.has(record.entry, "assistant_reply"):
-            use.add_call(record, price, fallback_price)
+            use.add_call(record, settings)
     return use
 
 
+def turn_usage_receipt(records, settings, *, elapsed_seconds=None):
+    """Build the canonical 5-field `usage` receipt dict for a settled turn."""
+    weighted = turn_weighted_tokens(records)
+    input_tokens = 0
+    cached_tokens = 0
+    output_tokens = 0
+    for record in records:
+        if entries.has(record.entry, "assistant_reply"):
+            prompt, cached, completion = timeline.recorded_usage(record.entry)
+            input_tokens += prompt or 0
+            cached_tokens += cached or 0
+            output_tokens += completion or 0
+    if elapsed_seconds is None:
+        secs, _ = timeline.turn_times(records)
+        elapsed_seconds = secs
+    return {
+        "weighted_tokens": round(float(weighted), 4),
+        "input_tokens": input_tokens,
+        "cached_tokens": cached_tokens,
+        "output_tokens": output_tokens,
+        "elapsed_seconds": round(max(float(elapsed_seconds or 0.0), 0.0), 3),
+    }
+
+
+def branch_turn_usage_receipt(records, *, elapsed_seconds=None, settings=None):
+    """Build the 5-field `usage` receipt from the open turn at the end of `records`."""
+    branch = timeline.branch(records) if records else ()
+    pending = timeline.unfinished_turn(branch) if branch else ()
+    branch_settings = timeline.settings_now(branch) if branch else {}
+    resolved_settings = {**(settings or {}), **branch_settings}
+    return turn_usage_receipt(pending, resolved_settings, elapsed_seconds=elapsed_seconds)
+
+
 class LogUse:
-    """A log's use in all, read as it grows: each read takes only the whole
-    lines added since the last. A fork's copied records (up to its header's
-    `forked_from` seq) are its parent's and don't count."""
+    """A log's use in all. Reuse the subtotal for a verified byte prefix and
+    parse the new whole lines. A fork's copied records count for its parent."""
 
     def __init__(self, path):
-        self.path = path
+        self.path = Path(path)
         self.lock = threading.Lock()
         self.reset()
 
     def reset(self):
         self.file_id = None
+        self.stamp = None
         self.offset = 0
+        self.prefix_hasher = blake2b()
+        self.previous = None
         self.ended = Use()
-        self.price = self.fallback_price = None
+        self.settings = {}
         # The open turn's records: its time and calls count until it ends
         self.open = []
         self.copied_to = 0
+        self.missing = False
+        self.damaged = False
 
     def take(self, record):
+        self.previous = record
         entry = record.entry
         if entries.has(entry, "header"):
-            self.copied_to = (entry.get("forked_from") or {}).get("seq", 0)
+            self.copied_to = attribution.copied_through(record)
         settings = entry.get("settings") or {}
         if "price" in settings:
-            self.price = settings["price"]
-            self.fallback_price = settings.get("fallback_price")
+            self.settings = settings
         if record.seq <= self.copied_to:
             return
         if timeline.is_turn_input(entry) and not entry.get("steer"):
@@ -219,7 +243,7 @@ class LogUse:
         elif entries.has(entry, "turn_end"):
             for r in self.open:
                 if entries.has(r.entry, "assistant_reply"):
-                    self.ended.add_call(r, self.price, self.fallback_price)
+                    self.ended.add_call(r, self.settings)
             self.ended.seconds += entry.get("agent_seconds") or 0.0
             self.open = []
         elif self.open:
@@ -227,55 +251,131 @@ class LogUse:
 
     def read(self, now=None):
         """The use so far: the ended turns', and the open one's up to now."""
+        return self.read_report(now)[0]
+
+    def read_report(self, now=None) -> tuple[Use, bool, bool]:
         with self.lock:
-            try:
-                with open(self.path, "rb") as f:
-                    stat = os.fstat(f.fileno())
-                    file_id = (stat.st_dev, stat.st_ino)
-                    if self.file_id != file_id or self.offset > stat.st_size:
-                        self.reset()
-                        self.file_id = file_id
-                    f.seek(self.offset)
-                    data = f.read()
-            except FileNotFoundError:
-                self.reset()
-                data = b""
-            end = data.rfind(b"\n") + 1
-            for line in data[:end].split(b"\n")[:-1]:
-                if line.strip():
-                    self.take(timeline.read_record(
-                        json.loads(line), first=self.offset == 0,
-                    ))
-                self.offset += len(line) + 1
+            use = self._read_locked(now)
+            return use, self.missing or self.previous is None, self.damaged
+
+    def _read_locked(self, now):
+        try:
+            with self.path.open("rb") as stream:
+                stat = os.fstat(stream.fileno())
+                file_id = (stat.st_dev, stat.st_ino)
+                stamp = stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+                if self.file_id == file_id and self.stamp == stamp and not self.damaged:
+                    return self.total(now)
+                data = stream.read(stat.st_size)
+        except FileNotFoundError:
+            self.reset()
+            self.missing = True
             return self.total(now)
 
+        captured = memoryview(data)
+        if (self.file_id != file_id or self.damaged or self.offset > len(data)
+                or blake2b(captured[:self.offset]).digest() != self.prefix_hasher.digest()):
+            self.reset()
+        start = self.offset
+        parts = data[start:].split(b"\n")
+        try:
+            for line in parts[:-1]:
+                if line.strip():
+                    self.take(timeline.read_line(line, self.previous))
+        except (timeline.OldLog, timeline.NewerLog):
+            self.reset()
+            raise
+        except (ValueError, TypeError, KeyError, RecursionError):
+            return self.read_prefix(data, file_id, stamp, now)
+        self.file_id = file_id
+        self.stamp = stamp
+        self.offset = len(data) - len(parts[-1])
+        self.prefix_hasher.update(captured[start:self.offset])
+        self.damaged = bool(parts[-1])
+        return self.total(now)
+
+    def read_prefix(self, data, file_id, stamp, now):
+        self.reset()
+        prefix = timeline.read_prefix(data, self.path.stem)
+        for record in prefix.records:
+            self.take(record)
+        self.file_id = file_id
+        self.stamp = stamp
+        self.damaged = prefix.invalid_offset is not None
+        self.offset = prefix.invalid_offset if self.damaged else len(data)
+        self.prefix_hasher.update(memoryview(data)[:self.offset])
+        return self.total(damage_cutoff(prefix, now))
+
     def total(self, now):
-        return self.ended + turn_use(self.open, self.price, self.fallback_price, now)
+        return self.ended + turn_use(self.open, self.settings, now)
 
 
-# Each log's reader, by path, kept while ZERO runs: a later read takes only
-# what was added. The most read last stay, up to READERS_KEPT.
+def _timestamp(iso):
+    return datetime.fromisoformat(iso).timestamp() if iso else None
+
+
+def records_use(records, now=None, *, until=None, closing_agent_seconds=None):
+    """Usage from an in-memory record sequence, optionally cut off at `until`."""
+    view = LogUse(Path())
+    cutoff = _timestamp(until) if until is not None else None
+    for record in records:
+        if cutoff is not None and record.time is not None and _timestamp(record.time) > cutoff:
+            if (
+                entries.has(record.entry, "header")
+                or (entries.has(record.entry, "note") and record.entry.get("kind") == "upgraded")
+                or record.entry.get("upgraded")
+            ):
+                view.take(record)
+                continue
+            break
+        view.take(record)
+    if closing_agent_seconds is not None:
+        for record in view.open:
+            if entries.has(record.entry, "assistant_reply"):
+                view.ended.add_call(record, view.settings)
+        view.ended.seconds += closing_agent_seconds
+        view.open = []
+        return view.ended
+    return view.total(until if until is not None else now)
+
+
+# Each log's reader, by path, kept while ZERO runs. An unchanged log's use is
+# already cached. The most read last stay, up to READERS_KEPT.
 READERS = {}
 READERS_KEPT = 64
 READERS_LOCK = threading.Lock()
 
 
-def log_use(path, now=None, *, read_legacy=None):
-    """The use in all of the log at `path`."""
-    with READERS_LOCK:
-        reader = READERS.pop(str(path), None) or LogUse(path)
-        READERS[str(path)] = reader
-        while len(READERS) > READERS_KEPT:
-            READERS.pop(next(iter(READERS)))
+def damage_cutoff(prefix, requested):
+    if prefix.invalid_offset is not None and not prefix.is_torn_tail:
+        cutoff = prefix.cutoff_at
+        if cutoff is not None and (requested is None or _timestamp(cutoff) < _timestamp(requested)):
+            return cutoff
+    return requested
+
+
+def log_use_report(path, now=None, *, until=None):
+    """Return usage, missing history, and damage from one captured read."""
+    if until is None:
+        with READERS_LOCK:
+            reader = READERS.pop(str(path), None) or LogUse(path)
+            READERS[str(path)] = reader
+            while len(READERS) > READERS_KEPT:
+                READERS.pop(next(iter(READERS)))
+        return reader.read_report(now)
+    path = Path(path)
     try:
-        return reader.read(now)
-    except timeline.OldLog:
-        if read_legacy is None:
-            raise
-        view = LogUse(path)
-        for record in read_legacy():
-            view.take(record)
-        return view.total(now)
+        data = path.read_bytes()
+    except FileNotFoundError:
+        return Use(), True, False
+    prefix = timeline.read_prefix(data, path.stem)
+    use = records_use(prefix.records, until=damage_cutoff(prefix, until))
+    return use, not prefix.records, prefix.invalid_offset is not None
+
+
+def log_use(path, now=None):
+    """The use in all of the log at `path`."""
+    return log_use_report(path, now)[0]
 
 
 def forget_log(path):
@@ -288,6 +388,8 @@ def dollars_text(amount):
     """Dollars as the user's screens show them: to the cent, and an amount
     under a cent to its first two figures ($0.0017), so a small use isn't
     $0.00."""
+    if amount is None:
+        return "Cost unavailable"
     if amount <= 0 or amount >= 0.01:
         return f"${amount:,.2f}"
     places = 1 - math.floor(math.log10(amount))
@@ -297,46 +399,6 @@ def dollars_text(amount):
 def tokens_text(weighted_tokens):
     """Weighted tokens as the model reads them: "33,064 weighted tokens"."""
     return f"{round(weighted_tokens):,} weighted tokens"
-
-
-def estimate_text(minutes, weighted_tokens):
-    """An estimate a means was started with: "20 min and 150,000 weighted
-    tokens"; minutes alone for one from before 0.6.8, made in dollars."""
-    if weighted_tokens is None:
-        return f"{minutes:g} min"
-    return f"{minutes:g} min and {tokens_text(weighted_tokens)}"
-
-
-def passed_text(use, minutes, weighted_tokens):
-    """What of its estimate a use passed, as the model reads it: "12 min",
-    "150,000 weighted tokens", or both; None when it passed neither. Only
-    the half passed is named: a subagent 32 s in, told it was "past your
-    estimate of 12 min and 150,000 weighted tokens", read the minutes as
-    passed."""
-    parts = []
-    if use.minutes() > minutes:
-        parts.append(f"{minutes:g} min")
-    if weighted_tokens is not None and use.weighted_tokens > weighted_tokens:
-        parts.append(tokens_text(weighted_tokens))
-    return " and ".join(parts) or None
-
-
-def against_estimate(use, minutes, weighted_tokens, whose="your"):
-    """A use against its estimate: "past the 12 min of your estimate" (only
-    what it passed), else "of your estimate of 20 min and 150,000 weighted
-    tokens"; `whose` estimate it is."""
-    passed = passed_text(use, minutes, weighted_tokens)
-    if passed is not None:
-        return f"past the {passed} of {whose} estimate"
-    return f"of {whose} estimate of {estimate_text(minutes, weighted_tokens)}"
-
-
-def past_estimate(use, minutes, weighted_tokens):
-    """Whether a use passes its estimate, in minutes or weighted tokens (an
-    estimate from before 0.6.8 has minutes alone)."""
-    if use.minutes() > minutes:
-        return True
-    return weighted_tokens is not None and use.weighted_tokens > weighted_tokens
 
 
 def describe(use):
@@ -372,15 +434,25 @@ class SessionUse:
         # The session, a callable: a switch builds it again
         self.session_of = session_of
         self.subagents = None
+        self.ancestor_budget_exceeded = None
 
     def turn(self):
         session = self.session_of()
         records = session.log.unfinished_turn()
-        return turn_use(records, session.settings.get("price"),
-                        session.settings.get("fallback_price"))
+        return turn_use(records, session.settings)
 
     def own(self):
         return log_use(self.session_of().log.path)
+
+    def subtree_weighted_tokens(self):
+        """Total weighted tokens spent by this session plus any wired subagents."""
+        total = self.own().weighted_tokens
+        if self.subagents is not None:
+            for item in self.subagents():
+                use = item.get("use")
+                if use is not None:
+                    total += use.weighted_tokens
+        return total
 
     def context(self):
         """The context's size now and what a step counts for reading it
@@ -390,5 +462,4 @@ class SessionUse:
         tokens = context_tokens(session.log.branch())
         if tokens is None:
             return None
-        return tokens, reread_weighted_tokens(
-            tokens, session.settings.get("price"))
+        return tokens, reread_weighted_tokens(tokens)

@@ -1,48 +1,19 @@
 {
-  "messages": {
-    "subagent/send": {
-      "about": "A workflow's message: a new subagent of for_session, text its task, or text to one of its subagents (session). A subagent runs in its session's workspace, mode and model; its asks go where that session's other subagents' go, and its answer to whoever follows it. The one message besides those that only look that one of ZERO's own commands may send, and only for the session whose command it is.",
+  "message_extensions": {
+    "session/start": {
       "fields": {
-        "text": {
-          "type": "string"
-        },
-        "mode": {
+        "subagents": {
           "anyOf": [
             {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "model": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "for_session": {
-          "type": "string",
-          "description": "the session the workflow works for: its commands find its id in $ZERO_SESSION_ID"
-        },
-        "session": {
-          "anyOf": [
-            {
-              "type": "string",
-              "description": "a session's id"
+              "type": "boolean"
             },
             {
               "type": "null"
             }
           ],
-          "description": "one of for_session's subagents, at any level; none: a new subagent"
+          "description": "whether this session can start subagents"
         },
-        "title": {
+        "subagent_model": {
           "anyOf": [
             {
               "type": "string"
@@ -51,40 +22,267 @@
               "type": "null"
             }
           ],
-          "description": "a new subagent's title; none: its task's first words"
+          "description": "default model route for child subagents"
         },
-        "source": {
-          "type": "string",
-          "description": "who sends it: a client's own name"
+        "subagent_effort": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "default reasoning effort for child subagents"
         },
-        "attachments": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "minItems": 1,
-          "description": "optional attachment ids to claim and attach to the subagent message"
+        "writable_paths": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "absolute directories writable inside the session sandbox"
+        },
+        "budget_weighted_tokens": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "weighted-token ceiling for the session subtree"
+        },
+        "timeout_seconds": {
+          "anyOf": [
+            {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "wall-clock active turn timeout in seconds"
         }
-      },
-      "required": [
-        "text",
-        "for_session",
-        "source"
-      ],
+      }
+    },
+    "session/send": {
+      "fields": {
+        "subagents": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "whether a new session can start subagents"
+        },
+        "subagent_model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "default model route for child subagents"
+        },
+        "subagent_effort": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "default reasoning effort for child subagents"
+        },
+        "writable_paths": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "absolute directories writable inside a new session's sandbox"
+        },
+        "budget_weighted_tokens": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "weighted-token ceiling for a new session's subtree"
+        },
+        "timeout_seconds": {
+          "anyOf": [
+            {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "wall-clock active turn timeout in seconds for a new session"
+        }
+      }
+    },
+    "session/submit": {
+      "fields": {
+        "subagents": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "whether a new session can start subagents"
+        },
+        "subagent_model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "default model route for child subagents"
+        },
+        "subagent_effort": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "default reasoning effort for child subagents"
+        },
+        "writable_paths": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "absolute directories writable inside a new session's sandbox"
+        },
+        "budget_weighted_tokens": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "weighted-token ceiling for a new session's subtree"
+        },
+        "timeout_seconds": {
+          "anyOf": [
+            {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "wall-clock active turn timeout in seconds for a new session"
+        }
+      }
+    },
+    "session/set": {
+      "fields": {
+        "subagents": {
+          "type": "boolean"
+        },
+        "subagent_model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "subagent_effort": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "session/read": {
       "reply": {
-        "session": {
-          "type": "string",
-          "description": "a session's id"
-        },
-        "inbox": {
-          "type": "string"
-        },
-        "started": {
-          "type": "boolean",
-          "description": "a new subagent was started"
+        "runs_with": {
+          "type": "object",
+          "properties": {
+            "subagents": {
+              "type": "boolean"
+            },
+            "subagent_model": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "subagent_effort": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
         }
-      },
-      "changes": true
+      }
     }
   }
 }

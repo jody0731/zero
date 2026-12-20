@@ -4,6 +4,22 @@ from dataclasses import dataclass, field
 
 
 @dataclass(frozen=True, slots=True)
+class Diagnostic:
+    """A local human explanation alongside stable, portable findings."""
+
+    capability_id: str
+    status: str
+    detail: str
+    remedy_id: str | None = None
+    measurements: dict = field(default_factory=dict)
+
+    @classmethod
+    def optional(cls, capability_id, present, detail, remedy_id):
+        return cls(capability_id, "ok" if present else "note", detail,
+                   None if present else remedy_id)
+
+
+@dataclass(frozen=True, slots=True)
 class ComponentManifest:
     """Everything a component declares to the assembly once."""
 
@@ -11,7 +27,6 @@ class ComponentManifest:
     order: int = 0
     entries: tuple = ()
     settings: tuple = ()
-    system_sources: tuple[str, ...] = ()
     prepare_session: object = None
     session_hooks: object = None
     after_session: object = None
@@ -25,6 +40,7 @@ class SessionBuild:
 
     model: str
     mode: str
+    network: str
     runs_as: str
     server: object
     resolved: object

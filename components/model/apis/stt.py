@@ -18,7 +18,11 @@ import time
 
 import httpx2
 
-import paths as home_paths
+import paths
+from operating_system import files, offline
+from operating_system.contracts import SandboxError
+from components.model.apis.transport import client as http_client
+from components.model.apis.credentials import utility_api_key
 from components.model.apis.http_errors import error_detail, response_error_text
 
 
@@ -37,9 +41,9 @@ class TranscriptionResponse:
     billed: bool | None = None
 
 
-def _http_error(reply, key):
+def _http_error(reply):
     return STTError(response_error_text(
-        reply, "The service redirected the request.", key=key,
+        reply, "The service redirected the request.",
     ))
 
 
@@ -162,11 +166,9 @@ class OpenAIAudio:
             data["language"] = language
         if prompt:
             data["prompt"] = prompt
-        headers = {"Authorization": f"Bearer {service.key}"}
+        headers = {"Authorization": f"Bearer {utility_api_key(service, STTError)}"}
         try:
-            with httpx2.Client(
-                timeout=seconds, transport=transport, follow_redirects=False,
-            ) as client:
+            with http_client(service.url, timeout=seconds, transport=transport) as client:
                 if check is not None:
                     check()
                 reply = client.post(
@@ -176,7 +178,7 @@ class OpenAIAudio:
                     headers=headers,
                 )
                 if not reply.is_success:
-                    raise _http_error(reply, service.key)
+                    raise _http_error(reply)
                 ctype = reply.headers.get("content-type", "").lower()
                 if "json" in ctype or reply.text.lstrip().startswith("{"):
                     payload = reply.json()
@@ -224,7 +226,7 @@ class OpenAIAudio:
 
 
 class GoogleAudio:
-    """Google batch transcription (`gemini-3.5-transcribe` via Interactions API)."""
+    """Google batch transcription via Interactions."""
 
     NAME = "google_audio"
     REQUIRES_MODEL = True
@@ -272,16 +274,14 @@ class GoogleAudio:
                 ],
             }],
         }
-        headers = {"x-goog-api-key": service.key}
+        headers = {"x-goog-api-key": utility_api_key(service, STTError)}
         try:
-            with httpx2.Client(
-                timeout=seconds, transport=transport, follow_redirects=False,
-            ) as client:
+            with http_client(service.url, timeout=seconds, transport=transport) as client:
                 if check is not None:
                     check()
                 reply = client.post(service.url, json=body, headers=headers)
                 if not reply.is_success:
-                    raise _http_error(reply, service.key)
+                    raise _http_error(reply)
                 payload = reply.json()
         except STTError:
             raise
@@ -301,7 +301,7 @@ class GoogleAudio:
             "failed", "cancelled",
         ):
             status = payload.get("status")
-            detail = error_detail({"error": payload.get("error")}, key=service.key)
+            detail = error_detail({"error": payload.get("error")})
             raise STTError(
                 f"The transcription interaction did not complete ({status})."
                 + (f" {detail}" if detail else "")
@@ -367,11 +367,9 @@ class DeepSeekAudio:
             audio_path, max_bytes=cls.MAX_BYTES, label="DeepSeek ASR",
         )
         filename = Path(audio_path).name or "audio.wav"
-        headers = {"Authorization": f"Bearer {service.key}"}
+        headers = {"Authorization": f"Bearer {utility_api_key(service, STTError)}"}
         try:
-            with httpx2.Client(
-                timeout=seconds, transport=transport, follow_redirects=False,
-            ) as client:
+            with http_client(service.url, timeout=seconds, transport=transport) as client:
                 if check is not None:
                     check()
                 reply = client.post(
@@ -380,7 +378,7 @@ class DeepSeekAudio:
                     headers=headers,
                 )
                 if not reply.is_success:
-                    raise _http_error(reply, service.key)
+                    raise _http_error(reply)
                 payload = reply.json()
         except STTError:
             raise
@@ -478,17 +476,17 @@ class LocalWhisper:
             or filename in (".", "..")
         ):
             raise STTError(f"Local Whisper output {filename!r} is invalid.")
-        dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+        dir_flags = os.O_RDONLY | files.O_DIRECTORY | files.O_NOFOLLOW
         try:
-            dir_fd = os.open(str(out_dir), dir_flags)
+            dir_fd = files.open(str(out_dir), dir_flags)
         except OSError as exc:
             raise STTError(
                 f"Local Whisper output directory unavailable: {exc}."
             ) from None
         try:
-            file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            file_flags = os.O_RDONLY | files.O_NOFOLLOW | files.O_NONBLOCK
             try:
-                fd = os.open(filename, file_flags, dir_fd=dir_fd)
+                fd = files.open(filename, file_flags, dir_fd=dir_fd)
             except FileNotFoundError:
                 return None
             except OSError as exc:
@@ -522,133 +520,41 @@ class LocalWhisper:
                         chunks.append(chunk)
             finally:
                 if fd >= 0:
-                    os.close(fd)
+                    files.close(fd)
         finally:
-            os.close(dir_fd)
+            files.close(dir_fd)
         return b"".join(chunks).decode("utf-8", errors="replace").strip()
 
     @classmethod
-    def _build_bwrap_command(
-        cls,
-        *,
-        bwrap_exe,
-        kind,
-        exe,
-        audio_path,
-        out_dir,
-        model_path=None,
-        language=None,
-    ):
-        """Wrap local Whisper inside a bounded, networkless bwrap sandbox."""
-        resolved_audio = Path(audio_path).resolve()
-        if not resolved_audio.is_file():
+    def _command(cls, *, kind, exe, audio_path, out_dir, model_path=None, language=None,
+                 env=None, control_paths=None):
+        audio = Path(audio_path).resolve()
+        if not audio.is_file():
             raise STTError(f"Audio file does not exist: {audio_path}.")
-        resolved_exe = Path(exe).resolve()
-        in_name = cls._safe_name(resolved_audio, "audio.wav")
-        guest_audio = f"/tmp/in/{in_name}"
-        guest_out = "/tmp/out"
-
-        bwrap_cmd = [
-            bwrap_exe,
-            "--ro-bind", "/", "/",
-            "--dev", "/dev",
-            "--proc", "/proc",
-        ]
-        home_dir = Path.home().resolve()
-        zero_home = home_paths.home().resolve()
-        excluded_roots = {
-            Path("/"),
-            Path("/usr"),
-            home_dir,
-            (home_dir / ".local").resolve(),
-            zero_home,
-        }
-
-        def _is_excluded(cand):
-            if cand in excluded_roots:
-                return True
-            if home_dir.is_relative_to(cand) or zero_home.is_relative_to(cand):
-                return True
-            if cand.is_relative_to(zero_home):
-                return True
-            return False
-
-        covered_dirs = []
-        for folder in (home_dir, Path("/tmp"), Path("/var/tmp"), Path("/run")):
-            if folder.exists():
-                bwrap_cmd += ["--tmpfs", str(folder)]
-                covered_dirs.append(str(folder))
-        # Re-expose the Whisper executable (and isolated venv prefix) RO without
-        # ever re-exposing $HOME, ~/.local, ZERO_HOME, or any ancestor of them.
-        for candidate in dict.fromkeys((str(resolved_exe), str(exe))):
-            cand_path = Path(candidate)
-            if cand_path.exists() and not _is_excluded(cand_path.resolve()):
-                bwrap_cmd += ["--ro-bind-try", str(cand_path), str(cand_path)]
-        exe_prefix = resolved_exe.parent.parent
-        if (
-            exe_prefix.exists()
-            and exe_prefix.is_relative_to(home_dir)
-            and not _is_excluded(exe_prefix)
-        ):
-            bwrap_cmd += ["--ro-bind-try", str(exe_prefix), str(exe_prefix)]
-        if zero_home.exists() and str(zero_home) not in covered_dirs:
-            bwrap_cmd += ["--tmpfs", str(zero_home)]
-            covered_dirs.append(str(zero_home))
-        for mount in reversed(covered_dirs):
-            bwrap_cmd += ["--remount-ro", mount]
-
-        # Mount only the private output dir writable and audio/model RO.
-        bwrap_cmd += [
-            "--bind", str(out_dir), guest_out,
-            "--ro-bind", str(resolved_audio), guest_audio,
-        ]
-        guest_model = None
-        if model_path:
-            resolved_model = Path(model_path).expanduser().resolve()
-            if not resolved_model.is_file():
-                raise STTError(
-                    f"Local Whisper model file does not exist: {model_path}."
-                )
-            model_name = cls._safe_name(resolved_model, "model.bin")
-            guest_model = f"/tmp/model/{model_name}"
-            bwrap_cmd += ["--ro-bind", str(resolved_model), guest_model]
-
+        out_dir = out_dir.resolve()
+        guest_audio = out_dir / ("input-" + cls._safe_name(audio, "audio.wav"))
+        inputs = [(audio, guest_audio)]
         if kind == "whisper-cli":
-            inner_cmd = [
-                exe, "-f", guest_audio, "-nt", "-otxt",
-                "-of", f"{guest_out}/transcript",
-            ]
-            if guest_model:
-                inner_cmd += ["-m", guest_model]
+            argv = [exe, "-f", guest_audio, "-nt", "-otxt", "-of", out_dir / "transcript"]
+            if model_path:
+                model = Path(model_path).expanduser().resolve()
+                if not model.is_file():
+                    raise STTError(f"Local Whisper model file does not exist: {model_path}.")
+                guest_model = out_dir / ("model-" + cls._safe_name(model, "model.bin"))
+                inputs.append((model, guest_model))
+                argv += ["-m", guest_model]
             if language:
-                inner_cmd += ["-l", language]
-            expected_txt = out_dir / "transcript.txt"
+                argv += ["-l", language]
+            expected = out_dir / "transcript.txt"
         else:
-            inner_cmd = [
-                exe, guest_audio, "--output_format", "txt",
-                "--output_dir", guest_out,
-            ]
+            argv = [exe, guest_audio, "--output_format", "txt", "--output_dir", out_dir]
             if language:
-                inner_cmd += ["--language", language]
-            expected_txt = out_dir / f"{Path(in_name).stem}.txt"
-
-        bwrap_cmd += [
-            "--unshare-user",
-            "--unshare-pid",
-            "--unshare-ipc",
-            "--unshare-uts",
-            "--unshare-net",
-            "--cap-drop",
-            "ALL",
-            "--new-session",
-            "--die-with-parent",
-            "--disable-userns",
-            "--chdir",
-            guest_out,
-            "--",
-            *inner_cmd,
-        ]
-        return bwrap_cmd, expected_txt
+                argv += ["--language", language]
+            expected = guest_audio.with_suffix(".txt")
+        spec = offline.prepare(
+            argv, out_dir, inputs=inputs, control=control_paths or paths.Paths().control, env=env,
+        )
+        return spec, expected
 
     @classmethod
     def transcribe(
@@ -663,20 +569,14 @@ class LocalWhisper:
         seconds=120,
         transport=None,
         check=None,
-        run=None,
         which=None,
         env=None,
+        control_paths=None,
     ):
-        run = run or subprocess.run
         kind, exe = cls.binary(which)
         if not exe:
             raise STTError(
                 "Neither `whisper-cli` nor `whisper` is installed on PATH."
-            )
-        bwrap_exe = which("bwrap") if which is not None else shutil.which("bwrap")
-        if not bwrap_exe:
-            raise STTError(
-                "bwrap is not installed; refusing to run local Whisper unsandboxed."
             )
         if check is not None:
             check()
@@ -687,8 +587,9 @@ class LocalWhisper:
         with tempfile.TemporaryDirectory(prefix="zero-whisper-") as tmp_dir:
             out_dir = Path(tmp_dir) / "out"
             out_dir.mkdir(parents=True, exist_ok=True)
-            cmd, expected_txt = cls._build_bwrap_command(
-                bwrap_exe=bwrap_exe,
+            spec, expected_txt = cls._command(
+                env=env,
+                control_paths=control_paths,
                 kind=kind,
                 exe=exe,
                 audio_path=audio_path,
@@ -696,24 +597,13 @@ class LocalWhisper:
                 model_path=model_path if kind == "whisper-cli" else None,
                 language=language,
             )
-            run_env = dict(env) if env is not None else {}
-            run_env["HOME"] = "/tmp/out"
-            run_env["TMPDIR"] = "/tmp/out"
-            run_env["XDG_CACHE_HOME"] = "/tmp/out"
-            run_env.setdefault("PATH", os.environ.get("PATH", "/usr/bin:/bin"))
             try:
-                done = run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    timeout=seconds,
-                    env=run_env,
-                )
+                done = offline.run(spec, seconds)
             except subprocess.TimeoutExpired:
                 raise STTError(
                     f"Local {kind} did not finish within {seconds:g} s."
                 ) from None
-            except OSError as exc:
+            except (OSError, SandboxError) as exc:
                 raise STTError(f"Local {kind} could not run: {exc}.") from None
             if done.returncode != 0:
                 err = (

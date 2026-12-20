@@ -19,6 +19,7 @@ from pathlib import Path
 
 from components.attachments import metadata as probe_metadata
 from components.attachments.entries import ATTACHMENT_TYPE, METADATA_KEYS
+from operating_system import files
 import paths as home_paths
 
 STAGING_LEASE_SECONDS = 24 * 3600
@@ -94,7 +95,8 @@ CREATE INDEX IF NOT EXISTS trashed_attachments_sha256
 
 
 def valid_session_id(sid):
-    return isinstance(sid, str) and bool(sid) and SAFE_ID_RE.fullmatch(sid) is not None
+    return (isinstance(sid, str) and not sid.endswith(".")
+            and SAFE_ID_RE.fullmatch(sid) is not None)
 
 
 def soft_cap_bytes(limits):
@@ -191,19 +193,6 @@ def new_attachment_id():
     return f"att_{secrets.token_hex(8)}"
 
 
-def _sync_dir(folder):
-    try:
-        fd = os.open(folder, os.O_RDONLY)
-    except OSError:
-        return
-    try:
-        os.fsync(fd)
-    except OSError:
-        pass
-    finally:
-        os.close(fd)
-
-
 class _PendingUpload:
     """In-flight chunked upload holding its staging temp file and byte reservation."""
 
@@ -267,9 +256,10 @@ class AttachmentStore:
     def remove_session_dir(self, sid):
         if not valid_session_id(sid):
             return
-        folder = self.sessions_dir / sid
-        if folder.exists():
-            shutil.rmtree(folder, ignore_errors=True)
+        try:
+            home_paths.remove_inside(self.sessions_dir, sid)
+        except FileNotFoundError:
+            pass
 
     def publish_blob(self, source_path, sha256):
         """Publish `source_path` immutably at `blobs/<sha[:2]>/<sha>` with 0400.
@@ -293,21 +283,21 @@ class AttachmentStore:
                     with os.fdopen(fd, "wb") as dst, open(source_path, "rb") as src:
                         shutil.copyfileobj(src, dst, HASH_CHUNK_BYTES)
                         dst.flush()
-                        os.fsync(dst.fileno())
+                        files.sync(dst.fileno())
                 except BaseException:
                     tmp_path.unlink(missing_ok=True)
                     raise
             os.chmod(tmp_path, 0o400)
             try:
                 os.link(tmp_path, target)
-                _sync_dir(shard)
+                home_paths.sync_folder(shard)
                 created = True
             except FileExistsError:
                 created = False
             return target, created
         finally:
             if tmp_path is not None and tmp_path != target:
-                tmp_path.unlink(missing_ok=True)
+                files.remove_link(tmp_path)
             if Path(source_path) != target and Path(source_path) != tmp_path:
                 Path(source_path).unlink(missing_ok=True)
 
@@ -460,7 +450,7 @@ class AttachmentStore:
                     hasher.update(chunk)
                     dst.write(chunk)
                 dst.flush()
-                os.fsync(dst.fileno())
+                files.sync(dst.fileno())
             sha256 = hasher.hexdigest()
             return self._finalize_temp_file(
                 store_db,
@@ -641,7 +631,7 @@ class AttachmentStore:
             try:
                 with open(upload.temp_path, "ab") as stream:
                     stream.flush()
-                    os.fsync(stream.fileno())
+                    files.sync(stream.fileno())
                 attachment = self._finalize_temp_file(
                     store_db,
                     tmp_path=upload.temp_path,
@@ -813,7 +803,7 @@ class AttachmentStore:
             for sha256, size_bytes in removed_blobs:
                 try:
                     path = self.blob_path(sha256)
-                    path.unlink(missing_ok=True)
+                    files.remove_link(path)
                     freed_bytes += size_bytes
                     # Clean empty shard directory opportunistically.
                     try:

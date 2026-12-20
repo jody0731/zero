@@ -1,13 +1,11 @@
 """Where skills are found, and what a SKILL.md holds.
 
-Three kinds of folder, nearest first: the project's `.agents/skills`, from
-the workspace up to the project's root (the walk prompt/ takes for ZERO.md);
-ZERO's own, in its home; the user's `~/.agents/skills`, which the agents on
-the machine share. A name found twice is taken from the nearer folder (the
-standard's guide: a project's over the user's), the other noted. Another
-agent's own folder (`~/.claude/skills`) is not read: that agent's folder
-holds its logins, which the sandbox hides, and a skill for every agent goes
-in the shared one.
+ZERO looks for installed skills in three locations, nearest first. It checks
+`.agents/skills` from the workspace up to the project root, then ZERO's own
+skills folder, then the user's shared `~/.agents/skills`. Built-in skills
+come last and load on demand. The first match for a name wins. Confined
+commands have read-only access to ZERO's own skills. Discovery uses the
+same order regardless of the command's filesystem access.
 
 A skill is a folder one level down in a skills folder (or a link to one)
 holding a SKILL.md: YAML frontmatter between `---` lines, its instructions
@@ -15,10 +13,9 @@ after. Read leniently, as the standard's guide asks: a skill with no
 description, or frontmatter that isn't YAML even with `key: a: b` values
 quoted, is left out; a name unlike the standard's form or its folder's, or a
 description past the standard's 1,024 characters (cut there), is used. Both
-come with a note for the user (`zero doctor`); the model sees only skills it
+come with a note in the skill catalog. The model sees only skills it
 can use. A skill its author kept for the user to start
-(`disable-model-invocation`) is left out with a note: ZERO starts none for
-the user.
+(`disable-model-invocation`) is available by slash command.
 """
 
 import os
@@ -36,7 +33,8 @@ from components.prompt.instructions import project_root, walk
 SKILL_FILE = "SKILL.md"
 STANDARD_FOLDER = Path(".agents") / "skills"
 # Each kind of skills folder, nearest first
-FOUND_IN = ("project", "zero", "user")
+FOUND_IN = ("project", "zero", "user", "builtin")
+BUILTIN_SKILLS = Path(__file__).with_name("builtin")
 # The standard's limits on a description and on its compatibility line
 DESCRIPTION_CHARS = 1024
 COMPATIBILITY_CHARS = 500
@@ -73,6 +71,8 @@ class Skill:
     folder: Path
     found_in: str
     skills_folder: Path
+    user_only: bool = False
+    declares_orchestration: bool = False
 
     @property
     def path(self):
@@ -81,15 +81,20 @@ class Skill:
 
 @dataclass
 class Found:
-    """What a look found: the skills a session can use, nearest folder first
-    and by name within one, and the notes for the user, a line each."""
+    """The resolved skills, the launcher and model subsets, and discovery notes."""
 
-    skills: list = field(default_factory=list)
-    notes: list = field(default_factory=list)
+    all_skills: list[Skill] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+    orchestration_skills: list[Skill] = field(default_factory=list)
+    skills: list[Skill] = field(init=False)
 
-    def named(self, name):
+    def __post_init__(self):
+        self.skills = [skill for skill in self.all_skills if not skill.user_only]
+
+    def named(self, name, *, include_user_only=False):
         """The skill by this name, or None."""
-        return next((s for s in self.skills if s.name == name), None)
+        catalog = self.all_skills if include_user_only else self.skills
+        return next((skill for skill in catalog if skill.name == name), None)
 
 
 class SkillProblem(Exception):
@@ -151,16 +156,18 @@ def read_file(path):
     try:
         if path.stat().st_size > MOST_FILE_BYTES:
             raise SkillProblem(f"past {MOST_FILE_BYTES // 1024} KB")
-        return path.read_text(encoding="utf-8")
+        return path.read_text(encoding="utf-8", newline="")
     except (OSError, UnicodeDecodeError) as error:
         raise SkillProblem(f"unreadable ({one_line(error)})") from error
 
 
-def instructions_of(skill):
+def instructions_of(skill, *, include_user_only=False):
     """(instructions, compatibility) of a skill, read now: what its SKILL.md
     holds after its frontmatter, and what its author says it needs (the
     standard's `compatibility`), or None. Raises SkillProblem."""
     fields, instructions = parsed(read_file(skill.path))
+    if fields.get("disable-model-invocation") is True and not include_user_only:
+        raise SkillProblem("its author keeps it for the user to start")
     needs = fields.get("compatibility")
     needs = cut(one_line(needs), COMPATIBILITY_CHARS) if needs else None
     return instructions, needs
@@ -182,12 +189,6 @@ def skill_in(folder, found_in, skills_folder, notes):
     if not isinstance(description, str) or not description.strip():
         notes.append(f"skill left out, {path}: no description")
         return None
-    if fields.get("disable-model-invocation") is True:
-        notes.append(
-            f"skill {name} ({path}) not listed: its author keeps it for the "
-            "user to start (disable-model-invocation), and ZERO starts none "
-            "for the user")
-        return None
     if not NAME_FORM.match(name) or len(name) > NAME_CHARS:
         notes.append(f"skill {name} ({path}): its name isn't in the standard's "
                      "form (lowercase letters, digits, single hyphens; 64 at "
@@ -201,7 +202,10 @@ def skill_in(folder, found_in, skills_folder, notes):
             f"standard's {DESCRIPTION_CHARS:,} characters, from "
             f"{len(description):,}")
         description = cut(description, DESCRIPTION_CHARS)
-    return Skill(name, description, folder, found_in, skills_folder)
+    metadata = fields.get("metadata")
+    return Skill(name, description, folder, found_in, skills_folder,
+                 user_only=fields.get("disable-model-invocation") is True,
+                 declares_orchestration=isinstance(metadata, dict) and metadata.get("zero") == "orchestration")
 
 
 def skills_in(skills_folder, found_in, notes):
@@ -218,7 +222,7 @@ def skills_in(skills_folder, found_in, notes):
         skill = skill_in(Path(entry.path), found_in, skills_folder, notes)
         if skill is not None:
             found.append(skill)
-    return found
+    return sorted(found, key=lambda skill: skill.name)
 
 
 def files_of(folder):
@@ -277,17 +281,32 @@ class SkillFolders:
                 kept.append((found_in, folder))
         return list(reversed(kept))
 
-    def found(self):
+    def found(self, reserved_commands=(), *, include_builtin=True):
         """The skills in reach now, and the notes for the user (Found)."""
-        found = Found()
-        nearer = {}
-        for found_in, folder in self.folders():
-            for skill in skills_in(folder, found_in, found.notes):
+        reserved = {command.removeprefix("/") for command in reserved_commands}
+        nearer, notes = {}, []
+        builtin_overrides = set()
+        folders = self.folders()
+        if include_builtin:
+            folders.append(("builtin", BUILTIN_SKILLS))
+        for found_in, folder in folders:
+            for skill in skills_in(folder, found_in, notes):
                 if skill.name in nearer:
-                    found.notes.append(
+                    if found_in == "builtin":
+                        # The launcher follows the override without changing its metadata.
+                        if skill.declares_orchestration:
+                            builtin_overrides.add(skill.name)
+                        continue
+                    notes.append(
                         f"skill {skill.name} ({skill.path}) not used: the one "
-                        f"in {nearer[skill.name]} is nearer")
+                        f"in {nearer[skill.name].skills_folder} is nearer")
                     continue
-                nearer[skill.name] = folder
-                found.skills.append(skill)
-        return found
+                nearer[skill.name] = skill
+                if skill.name in reserved:
+                    notes.append(
+                        f"skill {skill.name} ({skill.path}): /{skill.name} is a built-in "
+                        f"command; use /skill {skill.name} to start it.")
+        resolved = list(nearer.values())
+        launcher = [skill for skill in resolved
+                    if skill.declares_orchestration or skill.name in builtin_overrides]
+        return Found(resolved, notes, orchestration_skills=launcher)

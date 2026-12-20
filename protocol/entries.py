@@ -1,4 +1,4 @@
-"""Pure-dict helpers for reading Protocol 8 native `Entry` wire records.
+"""Pure-dict helpers for reading native `Entry` wire records.
 
 Zero imports so `protocol` stays at the bottom of the dependency graph
 (design rule 1, `test_layers.py`). Every app and client helper reads timeline
@@ -212,7 +212,7 @@ def interaction(record):
 
 
 def model_failure(record):
-    """The redacted `model_failure` dict from the entry's fields, or None."""
+    """The structured `model_failure` dict from the entry's fields, or None."""
     value = field(record, "model_failure")
     return value if isinstance(value, dict) else None
 

@@ -1,94 +1,36 @@
-"""The bwrap sandbox every command runs in.
+"""Cooperative command confinement and validated mount snapshots.
 
-Read-only system (the machine's /tmp included), one writable workspace, a
-scratch folder per session ($TMPDIR, `Scratch`) at the same path in the box
-and out, kept while the server runs, no network, the desktop's and the
-machine's sockets covered, the user's secrets hidden: Codex's Linux shape.
-What a later session trusts stays read-only in the workspace, missing or not:
-its ZERO.md and git's folders (placeholders.py keeps a missing one's place).
-readOnly's sandbox keeps the workspace read-only too, and so does every
-sandbox whose workspace is /: binding / writable would open the whole
-machine and cover the /dev and /proc mounts. The file tools' sandboxed_io runs
-through the same command (files/). A call whose ask to leave the
-sandbox was approved runs in Outside: bare, as the user (no root guard).
-ZERO's home (its settings and keys, its history, its socket) and keys are
-hidden from every box by construction, the evals' boxes included.
+Confined commands hide this instance's control files after binding the
+workspace. Full access keeps the host filesystem view. A write ceiling
+still limits writes, independently of that view.
 """
 
 import copy
 import hashlib
-import json
 import os
-import re
 import shutil
-import stat
-import sys
+import subprocess
 import tempfile
 import threading
 import weakref
+from dataclasses import dataclass
 from pathlib import Path
 
 import paths
 from components.model.servers import ModelServerError, key_envs
-from components.sandbox import no_changes, placeholders
-
-# Hidden behind an empty folder or file, in the user's home: keys and
-# keyrings, cloud and package registries' logins, browsers' profiles (their
-# cookies and saved passwords), other agents' logins. A command's output goes
-# to the model's server, so what it can read can leave the machine
-SECRETS = [
-    ".ssh", ".gnupg", ".claude", ".codex", ".aws", ".azure", ".docker", ".kube",
-    ".password-store", ".mozilla", ".thunderbird", ".config/gh", ".config/hub",
-    ".config/gcloud", ".config/op", ".config/Claude", ".config/google-chrome",
-    ".config/chromium", ".config/BraveSoftware", ".config/microsoft-edge",
-    ".config/vivaldi", ".config/git/credentials", ".local/share/keyrings",
-    ".local/share/kwalletd", ".netrc", ".git-credentials", ".npmrc", ".pypirc",
-    ".vault-token", ".cargo/credentials.toml", ".gem/credentials",
-    ".terraform.d/credentials.tfrc.json",
-]
-# The machine's sockets a command could reach through the read-only system:
-# the docker daemon's (root on the machine), the system bus, X11's and the
-# terminal multiplexers' (a shell outside any sandbox), container runtimes'
-SOCKETS = [
-    "/run/docker.sock", "/var/run/docker.sock", "/run/dbus", "/run/containerd",
-    "/run/podman", "/run/snapd.socket", "/run/snapd-snap.socket",
-    "/run/libvirt", "/run/screen", "/run/cups", "/run/avahi-daemon",
-]
-# The machine's /tmp, where sockets come and go (X11's, tmux's, an agent's, a
-# browser's): each entry at its top that is a socket, or holds one this many
-# folders down, is covered whole; the look stops after this many entries
-TMP = Path("/tmp")
-SOCKET_DEPTH = 3
-SOCKET_LOOK_ENTRIES = 5000
-# A path covered goes on bwrap's line when looked at, and may be gone when
-# bwrap starts (a socket's folder in /tmp, removed meanwhile): bwrap can't
-# make its mount point on the read-only system, or mount on it, and stops
-# before the command runs. Its messages then (a path in the box under
-# /newroot), and how many times such a command starts, a fresh look each time
-VANISHED = re.compile(r"bwrap: Can't (?:mkdir|create file at|mount tmpfs on"
-                      r"|bind mount \S+ on) (?:/newroot)?(/.+?): ")
-START_TRIES = 3
-# The environment's pointers to sockets and displays the box hides
-POINTERS = (
-    "DBUS_SESSION_BUS_ADDRESS", "SSH_AUTH_SOCK", "GPG_AGENT_INFO", "DISPLAY",
-    "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "TMUX", "TMUX_PANE",
-    "STY",
+from operating_system.contracts import (
+    MountPlan, SandboxError, ShellCommand, SpawnSpec, Worktree, WORKTREE_ADMIN_PROTECTED,
 )
-# Git's own folder: kept read-only at the workspace's top and in the
-# repositories this many folders below it; the look stops after this many
-# folders
-GIT = ".git"
-GIT_DEPTH = 2
-GIT_LOOK_FOLDERS = 1000
-# The stand-ins' runner (placeholders.py), run by path before ZERO loads
-STAND_INS = Path(placeholders.__file__).resolve()
-NO_CHANGES_RUNNER = Path(no_changes.__file__).resolve()
+import operating_system
+from operating_system.display import POINTERS
+
 # The network as the line says it: none, each command in a network of its
 # own, so a server a job runs is out of another command's reach
 NO_NETWORK = (
     "there is no network, and each command has a loopback of its own, so a "
     "server one command starts can't be reached from another"
 )
+HOST_NETWORK = "commands share the host network, including localhost and LAN"
 # How long the scratch folder lasts, as the line says it: the server keeps it
 # while it runs (Scratch)
 LASTS = (
@@ -102,9 +44,8 @@ OWN_PROCESSES = (
     "job nor another command (the job tool shows the jobs)"
 )
 HIDDEN_HOME = (
-    "ZERO's own folder ({home}), where SOUL.md and the user's ZERO.md are, "
-    "is hidden, so its files read as missing there; this system message "
-    "holds what they held"
+    f"ZERO's own folder ({{home}}), including SOUL.md, the user's ZERO.md and {paths.SYSTEM_PROMPTS_FOLDER}, "
+    "is hidden. Its files read as missing there. The opening includes the active instructions."
 )
 # Beside HIDDEN_HOME, where ZERO's own skills folder is shown again
 SKILLS_SHOWN = (
@@ -117,8 +58,8 @@ ATTACHMENTS_SHOWN = (
     "read-only"
 )
 # What the sandbox's walls look like in a command's output
-WALL_MARKS = (
-    "Read-only file system",
+FILESYSTEM_WALL_MARKS = ("Read-only file system",)
+NETWORK_WALL_MARKS = (
     "Network is unreachable",
     "Could not resolve host",
     "Temporary failure in name resolution",
@@ -129,49 +70,108 @@ OUTSIDE_ARGUMENT = "outside_sandbox"
 # What a call's result gets when it met a wall, and when it asked to leave
 # where nothing can (the shell's and the file tools')
 WALL = "(This ran in the sandbox: {walls}.)"
+NETWORK_WALL = "(This command ran with no network.)"
 NOT_OUTSIDE = (
     f"({OUTSIDE_ARGUMENT} isn't available in this session, so it ran in the "
     "sandbox.)"
 )
-# What a call that asks to leave crosses, in the one sentence the user, the
-# consent check and the judge all read
+# The fact shown to the user and the consent check when a call asks to leave.
 OUTSIDE = "It runs outside the sandbox, with the user's permissions and the network."
 
 
-def outside_crossing(args):
+def offline_access():
+    caps = operating_system.probe().sandbox
+    if problem := caps.unavailable("full", "off"):
+        return problem
+    limits = " and no sudo or setuid privileges" if caps.engine == "bwrap" else ""
+    return f"Commands run in {caps.engine} with no network{limits}."
+
+
+def outside_crossing(args, context=None):
     """What a call that asks to run outside the sandbox crosses (the
     `outside_sandbox` the shell and the file tools offer), or None: the
     tools' `crossing` (core/tools.py)."""
     if args.get(OUTSIDE_ARGUMENT) is not True:
         return None
-    return {"rule": OUTSIDE_ARGUMENT, "fact": OUTSIDE, "why": args.get("reason")}
+    outside = (context or {}).get("outside")
+    if outside is None and context is not None:
+        fact = "This session does not allow commands to leave its sandbox."
+    else:
+        fact = OUTSIDE
+        if outside is not None and not outside.allow_network:
+            fact = "It runs with the user's filesystem permissions. " + offline_access()
+    return {"rule": OUTSIDE_ARGUMENT, "fact": fact, "why": args.get("reason")}
 
 
-def private_folders():
-    """What every sandbox hides of ZERO's own, read when a session is made:
-    its whole home (the keys, the servers, other sessions' logs, the
-    database, the socket), the socket's folder where a home too deep for a
-    socket keeps it elsewhere, and the usual home when ZERO runs on another,
-    whose files a second home may link to."""
-    top = paths.home()
-    run = paths.run_folder(top)
-    hidden = [top] if top in run.parents else [top, run]
-    usual = paths.usual_home()
-    if usual.absolute() != top.absolute():
-        hidden.append(usual)
-    return hidden
+def private_folders(control=None):
+    """Preserve both the configured names and their bound targets."""
+    return list(dict.fromkeys(
+        folder for path in control or paths.Paths().control
+        for folder in (path, Path(os.path.realpath(path)))
+    ))
 
 
-# Its own user, process, IPC and host-name namespaces, no network, no
-# capabilities; it ends with the harness
-ISOLATION = [
-    "--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts",
-    "--unshare-net", "--cap-drop", "ALL", "--new-session", "--die-with-parent",
-]
+@dataclass(frozen=True, slots=True)
+class AdmittedWorkspace:
+    path: Path
+    identity: tuple[int, int] | None = None
+    root: Path | None = None
+    root_identity: tuple[int, int] | None = None
 
 
-class SandboxError(Exception):
-    """The sandbox can't be set up, so the command must not run."""
+def _is_git_worktree_fd(fd):
+    try:
+        paths.read_bounded_inside(fd, ".git/HEAD", 0)
+        return True
+    except (OSError, ValueError):
+        pointer = b"gitdir: "
+        try:
+            prefix, _ = paths.read_bounded_inside(fd, ".git", len(pointer))
+            return prefix == pointer
+        except (OSError, ValueError):
+            return False
+
+
+def _pin_project_root(workspace, identity):
+    if workspace == workspace.parent:
+        return None, None
+    for folder in (workspace, *workspace.parents):
+        if folder == folder.parent:
+            break
+        try:
+            with paths.open_directory_inside(folder.anchor, folder.relative_to(folder.anchor)) as fd:
+                if _is_git_worktree_fd(fd):
+                    info = operating_system.files.fstat(fd)
+                    return folder, (info.st_dev, info.st_ino)
+        except (OSError, ValueError):
+            continue
+    return workspace, identity
+
+
+def admit_workspace(workspace, *, confinement=None):
+    """Verify and pin workspace and project-root identities from opened descriptors."""
+    path = Path(workspace)
+    if confinement is not None:
+        if confinement == "workspace-only" and path == path.parent:
+            raise ValueError("The confined workspace is unavailable.")
+        try:
+            if not path.is_absolute():
+                raise ValueError("The confined workspace is unavailable.")
+            identity = operating_system.directory_identity(path)
+        except (OSError, ValueError):
+            raise ValueError("The confined workspace is unavailable.") from None
+        root, root_identity = _pin_project_root(path, identity)
+        return AdmittedWorkspace(path, identity, root, root_identity)
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return AdmittedWorkspace(path)
+    try:
+        identity = operating_system.directory_identity(resolved)
+    except (OSError, ValueError):
+        identity = None
+    root, root_identity = _pin_project_root(resolved, identity)
+    return AdmittedWorkspace(resolved, identity, root, root_identity)
 
 
 # The start of a scratch folder's name
@@ -204,24 +204,123 @@ class Scratch:
     def __init__(self, prefix=SCRATCH_PREFIX):
         self.prefix = prefix
         self.made = None
+        self.lock = threading.Lock()
 
     def path(self):
-        if self.made is None:
-            self.made = tempfile.mkdtemp(prefix=self.prefix)
-            weakref.finalize(self, shutil.rmtree, self.made, True)
-        return self.made
+        with self.lock:
+            if self.made is None:
+                self.made = operating_system.make_scratch(self.prefix)
+                weakref.finalize(self, shutil.rmtree, self.made, True)
+            return self.made
+
+
+def _validate_managed_worktree(managed_worktree, *, control, private):
+    """Verify and pin a managed linked Git worktree via the shared `paths` verifier."""
+    if managed_worktree is None:
+        return None
+    wt_path, wt_identity, admin_dir, admin_identity, common_dir, common_identity = (
+        paths.verify_managed_worktree(managed_worktree, worktrees_root=paths.worktrees_folder(control.home))
+    )
+    custody = control.custody.resolve()
+    for target in (wt_path, admin_dir, common_dir):
+        if (
+            custody == target
+            or custody.is_relative_to(target)
+            or target.is_relative_to(custody)
+        ):
+            raise ValueError("Managed worktree cannot overlap ZERO's custody directory.")
+    for folder in private:
+        real_folder = Path(os.path.realpath(folder))
+        for hidden in (folder, real_folder):
+            if common_dir == hidden or common_dir.is_relative_to(hidden) or hidden.is_relative_to(common_dir):
+                raise ValueError("Managed worktree common Git directory cannot overlap ZERO's private folders.")
+    return Worktree(
+        path=wt_path,
+        identity=wt_identity,
+        admin_dir=admin_dir,
+        admin_identity=admin_identity,
+        common_dir=common_dir,
+        common_identity=common_identity,
+    )
+
+
+def _validate_writable_paths(
+    writable_paths, *, private, allowed_worktree=None,
+):
+    """Validate and pin explicit writable directories before sandbox setup."""
+    if writable_paths is None:
+        return None, {}
+    if isinstance(writable_paths, (str, bytes)) or not isinstance(writable_paths, (list, tuple)):
+        raise ValueError("writable_paths must be a sequence of absolute directory paths.")
+    forbidden_roots = list(private)
+    allowed_wt = (
+        Path(os.path.normpath(str(allowed_worktree)))
+        if allowed_worktree is not None
+        else None
+    )
+    pinned = {}
+    ordered = []
+    for raw in writable_paths:
+        if not isinstance(raw, (str, Path)) or not str(raw).strip():
+            raise ValueError("Each writable path must be a non-empty path.")
+        candidate = Path(raw)
+        if not candidate.is_absolute():
+            raise ValueError(f"Writable path must be absolute: {raw!r}.")
+        if ".." in candidate.parts:
+            raise ValueError(f"Writable path must not contain '..': {raw!r}.")
+        clean = Path(os.path.normpath(str(candidate)))
+        if clean == clean.parent:
+            raise ValueError("Writable path cannot be filesystem root '/'.")
+        for forbidden in forbidden_roots:
+            if clean == forbidden or clean.is_relative_to(forbidden):
+                if (
+                    allowed_wt is not None
+                    and (clean == allowed_wt or clean.is_relative_to(allowed_wt))
+                    and allowed_wt != forbidden
+                    and allowed_wt.is_relative_to(forbidden)
+                ):
+                    continue
+                raise ValueError(f"Writable path is inside a protected folder: {raw!r}.")
+        try:
+            identity = operating_system.directory_identity(clean)
+        except (OSError, ValueError):
+            raise ValueError(
+                f"Writable path must be an existing real directory without symlinks: {raw!r}."
+            ) from None
+        if clean not in pinned:
+            pinned[clean] = identity
+            ordered.append(clean)
+    return tuple(ordered), pinned
 
 
 class Sandbox:
     sandboxed = True
 
-    def __init__(self, workspace, home=None, read_only=False, private=(),
-                 protected=(), scratch=None, shown=(), own_skills=None,
-                 no_changes=False, own_attachments=None):
-        self.workspace = Path(workspace).resolve()
-        # The harness owner's own folders (ZERO's home with its keys and
-        # history; private_folders): hidden from every command
-        self.private = [Path(p) for p in private]
+    def __init__(self, workspace, read_only=False, private=(),
+                 scratch=None, shown=(), own_skills=None,
+                 no_changes=False, own_attachments=None, workspace_only=False,
+                 file_tools_can_write=False, requires_existing_workspace=False,
+                 workspace_identity=None, writable_paths=None,
+                 managed_worktree=None, *,
+                 allow_network=False, control_paths=None, host_access=False):
+        self.requires_existing_workspace = requires_existing_workspace or workspace_only
+        self.workspace_identity = workspace_identity
+        root = Path(workspace)
+        self.workspace = (
+            root
+            if (self.requires_existing_workspace or workspace_identity is not None)
+            else root.resolve()
+        )
+        self.control_paths = control_paths or paths.Paths().control
+        self.host_access = host_access or not self.sandboxed
+        self.private = list(dict.fromkeys((*private_folders(self.control_paths), *map(Path, private))))
+        self.agent_workspace = None
+        self.readable_checkouts = ()
+        self.custody = self.control_paths.custody.resolve()
+        self.primary_worktree = _validate_managed_worktree(
+            managed_worktree, control=self.control_paths, private=self.private,
+        )
+        self.managed_worktrees = (self.primary_worktree,) if self.primary_worktree else ()
         # Folders inside a hidden one shown again, read-only, at their own
         # path: the session's results folder (a callable each, as a new
         # session's log is named late)
@@ -231,93 +330,242 @@ class Sandbox:
         self.own_skills = own_skills
         # This session's read-only attachments folder, among those shown
         self.own_attachments = own_attachments
-        # readOnly, or a workspace of /: mounted read-only like the rest
+        # Explicit writable directory list (None: workspace default; (): read-only).
+        self.writable_paths, self.writable_path_identities = _validate_writable_paths(
+            writable_paths,
+            private=() if self.host_access else self.private,
+            allowed_worktree=(
+                self.primary_worktree.path if self.primary_worktree is not None else None
+            ),
+        )
+        if self.primary_worktree is not None and self.writable_paths is not None:
+            wt_root = self.primary_worktree.path
+            for candidate in self.writable_paths:
+                if candidate != wt_root and not candidate.is_relative_to(wt_root):
+                    raise ValueError(
+                        f"Writable path must stay inside managed worktree ({wt_root}): {candidate}."
+                    )
+        # readOnly, or a workspace of / (when not overridden by explicit writable_paths)
         self.no_changes = no_changes
-        self.read_only = no_changes or read_only or self.workspace == Path("/")
-        self.home = Path(home or Path.home())
-        # Files in the workspace kept read-only, as its .git is: the ones a
-        # later session reads as instructions (ZERO.md)
-        self.protected = tuple(protected)
+        self.workspace_only = workspace_only
+        self.allow_network = allow_network and not (no_changes or workspace_only)
+        self.file_tools_can_write = file_tools_can_write
+        self.read_only = (
+            no_changes
+            or read_only
+            or (self.writable_paths is None and self.workspace == self.workspace.parent)
+            or (self.writable_paths is not None and len(self.writable_paths) == 0)
+        )
         # The session's scratch folder, or one of this box's own
         self.scratch = scratch or Scratch()
         self.tmp = None
 
-    def command(self, argv):
-        """Wrap argv in bwrap. Raises SandboxError rather than run it bare."""
-        bwrap = shutil.which("bwrap")
-        if not bwrap:
-            raise SandboxError("bwrap is not installed, so nothing can run")
-        self.workspace.mkdir(parents=True, exist_ok=True)
-        tmp = self.private_tmp()
-        ws = str(self.workspace)
-        args = [bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
-        # Covered before the workspace, the scratch folder and the folders
-        # shown again are bound, so each comes back on top of a hidden one
-        for path in self.covered_folders():
-            if path.exists():
-                args += ["--tmpfs", str(path)]
-        hidden = self.hiding()
-        if not self.no_changes:
-            args += hidden
-        # At its own path, so a path means one place in the box and out
-        args += ["--ro-bind" if self.no_changes else "--bind", tmp, tmp]
-        stand_ins = []
-        if self.read_only:
-            # Already read-only under / ; bound again only to come back from
-            # under a folder kept out of view. Never / itself, which would cover
-            # the /dev, /proc and scratch mounts above
-            if self.workspace != Path("/"):
-                args += ["--ro-bind", ws, ws]
+    def verified_checkout(self, item):
+        return _validate_managed_worktree(item, control=self.control_paths, private=self.private)
+
+    def own_checkouts(self, metadata):
+        """Mount only independently verified checkouts. The session's workspace stays fixed."""
+        base = (self.primary_worktree,) if self.primary_worktree else ()
+        self.managed_worktrees = base + tuple(self.verified_checkout(item) for item in metadata)
+
+    def check_publication(self, folder, *, project=False):
+        """Check a server-side file write against the same pinned roots as command execution."""
+        try:
+            self.check_identities()
+        except SandboxError as error:
+            raise ValueError(str(error)) from None
+        if self.writable_paths is not None and not any(folder.is_relative_to(p) for p in self.writable_paths):
+            raise ValueError("The destination is outside the writable directories.")
+        if project:
+            if not folder.is_relative_to(self.workspace) or self.workspace == self.workspace.parent:
+                raise ValueError("A project save needs a workspace.")
+            home, run, custody = (path.resolve() for path in self.control_paths)
+            checkout = self.primary_worktree and folder.is_relative_to(self.primary_worktree.path)
+            dedicated = self.agent_workspace and Path(self.agent_workspace) == self.workspace
+            if (folder.is_relative_to(run) or folder.is_relative_to(custody)
+                    or (folder.is_relative_to(home) and not (checkout or dedicated))):
+                raise ValueError("The project destination overlaps this instance’s control files.")
+
+    def check_identities(self):
+        if self.workspace_identity is not None:
+            try:
+                current_identity = operating_system.directory_identity(self.workspace)
+            except (OSError, ValueError):
+                raise SandboxError("The workspace directory changed after admission.") from None
+            if current_identity != self.workspace_identity:
+                raise SandboxError("The workspace directory changed after admission.")
+        for path, expected_identity in self.writable_path_identities.items():
+            try:
+                current_identity = operating_system.directory_identity(path)
+            except (OSError, ValueError):
+                raise SandboxError("A writable directory changed after admission.") from None
+            if current_identity != expected_identity:
+                raise SandboxError("A writable directory changed after admission.")
+        for wt in self.managed_worktrees:
+            try:
+                paths.verify_managed_worktree({
+                    "path": str(wt.path),
+                    "admin_dir": str(wt.admin_dir),
+                    "common_dir": str(wt.common_dir),
+                    "path_identity": list(wt.identity),
+                    "admin_identity": list(wt.admin_identity),
+                    "common_identity": list(wt.common_identity),
+                }, worktrees_root=paths.worktrees_folder(self.control_paths.home))
+            except (OSError, ValueError):
+                raise SandboxError(
+                    "The managed worktree directory changed after admission."
+                ) from None
+
+    def mount_plan(self, *, mode=None, network=None, work_dir=None, runtime_paths=(), inputs=(),
+                   reader_file=None):
+        """Freeze all visibility and path decisions before crossing the OS boundary."""
+        isolate = not self.host_access or self.no_changes or mode == "readOnly" or work_dir is not None
+        if mode is None:
+            mode = "readOnly" if self.read_only else "workspace"
+            if not self.sandboxed:
+                mode = "full"
+        network = network or ("on" if self.allow_network else "off")
+        if mode not in {"workspace", "readOnly", "full"} or network not in {"on", "off"}:
+            raise SandboxError("Unknown command confinement.")
+        full = mode == "full"
+        read_only = mode == "readOnly"
+        self.check_identities()
+        if self.requires_existing_workspace:
+            if not self.workspace.is_dir() or self.workspace.resolve() != self.workspace:
+                raise SandboxError("The confined workspace is unavailable.")
         else:
-            args += ["--bind", ws, ws]
-            for path, kind in self.kept():
-                if not os.path.lexists(path) or placeholders.is_marked(path):
-                    stand_ins.append((str(path), kind))
-                args += ["--ro-bind", str(path), str(path)]
-        if self.no_changes:
-            # Restoring the workspace must not expose a private child such
-            # as ZERO's home. Connections are blocked by the filter, so the
-            # strict box needs no temporary-socket covers above its workspace.
-            args += hidden
-        args += self.shown_again()
-        if self.no_changes:
-            # Empty covers and the private /dev are mounts too; a read-only
-            # root alone does not make them read-only.
-            mounts = [args[i + 1] for i, value in enumerate(args)
-                      if value == "--tmpfs"]
-            for path in [*mounts, "/dev/shm", "/dev/pts", "/dev", "/proc"]:
-                args += ["--remount-ro", path]
-            args += ["--disable-userns"]
-        args += ISOLATION + ["--chdir", ws, "--"]
-        if stand_ins:
-            args = [sys.executable, "-I", str(STAND_INS), json.dumps(stand_ins),
-                    "--", *args]
-        if self.no_changes:
-            args = [sys.executable, "-I", str(NO_CHANGES_RUNNER), *args]
-        return args + list(argv)
+            self.workspace.mkdir(parents=True, exist_ok=True)
+        if full:
+            return MountPlan(
+                self.workspace, None, None, (), (), (), network,
+                workspace_identity=self.workspace_identity, host_reads=True,
+            )
+        covered_before = tuple(path for path in self.covered_folders() if path.exists())
+        roots = self.private_paths() if isolate else ()
+        custody_paths = (self.custody,) if isolate else ()
+        always_hidden = (self.control_paths.run.resolve(), self.custody) if isolate else ()
+        shown = tuple(self._resolved_shown(roots, always_hidden)) if isolate else ()
+        if any(
+            path.is_relative_to(hidden)
+            for wt in self.managed_worktrees
+            for path in (wt.path, wt.common_dir, wt.admin_dir)
+            for hidden in always_hidden
+        ):
+            raise SandboxError("A managed worktree overlaps an instance control folder.")
+
+        agent = self.agent_workspace is not None and Path(self.agent_workspace) == self.workspace
+        if agent:
+            base = self.control_paths.home.resolve() / "workspaces"
+            if self.workspace.parent != base or base.is_symlink() or self.workspace_identity is None:
+                raise SandboxError("The reserved agent directory changed.")
+        checkouts = tuple(_validate_managed_worktree(
+            metadata, control=self.control_paths, private=self.private,
+        ).path for metadata in self.readable_checkouts)
+        if read_only:
+            writable = ()
+        elif self.writable_paths is not None:
+            writable = tuple(self.writable_paths)
+        else:
+            writable = (self.workspace,) if self.workspace != self.workspace.parent else ()
+        primary = self.primary_worktree
+        if primary and any(not path.is_relative_to(primary.path) for path in writable):
+            raise SandboxError("Workspace must stay inside this session's managed worktree.")
+        if writable and self.writable_paths is None:
+            writable += tuple(wt.path for wt in self.managed_worktrees if wt != primary)
+        protected = tuple(
+            path for wt in self.managed_worktrees
+            if any(root.is_relative_to(wt.path) for root in writable)
+            for path in (wt.path / ".git", *(wt.admin_dir / name for name in WORKTREE_ADMIN_PROTECTED))
+        )
+        if any(path.is_symlink() for path in protected):
+            raise SandboxError("A managed worktree pointer cannot be a symbolic link.")
+        readable = tuple(target for _, target in shown) + checkouts
+        if agent:
+            readable += (self.workspace,)
+        readable += tuple(dict.fromkeys(
+            path for wt in self.managed_worktrees for path in (wt.path, wt.common_dir, wt.admin_dir)
+        ))
+        return MountPlan(
+            workspace=self.workspace, scratch=Path(self.private_tmp()),
+            writable=writable, hidden=roots, readable=readable, protected=protected,
+            network=network, workspace_identity=self.workspace_identity,
+            worktrees=self.managed_worktrees,
+            early_covers=covered_before, custody=custody_paths, shown=shown, checkouts=checkouts,
+            runtime=tuple(map(Path, runtime_paths)), inputs=tuple((Path(a), Path(b)) for a, b in inputs),
+            reader=Path(work_dir).resolve() if work_dir is not None else None,
+            reader_file=reader_file,
+            host_reads=not isolate, explicit=self.writable_paths is not None, agent_workspace=agent,
+            workspace_only=self.workspace_only, no_changes=self.no_changes,
+        )
+
+    def prepare(self, argv, *, env=None, cwd=None, stdin=None, stdout=None, stderr=None,
+                plan=None, extra_readable=(), session=True, display_folders=(),
+                cpu_seconds=None, memory_bytes=None, file_bytes=None):
+        if env is None:
+            env = self.env()
+        script = None
+        if isinstance(argv, ShellCommand):
+            argv, script = argv.argv, argv.script
+        return SpawnSpec(
+            tuple(map(str, argv)), plan or self.mount_plan(), tuple(env.items()),
+            stdin, stdout, stderr, Path(cwd or self.workspace).absolute(), tuple(extra_readable), session,
+            tuple(display_folders), cpu_seconds, memory_bytes, file_bytes, script,
+        )
+
+    def spawn(self, spec):
+        return operating_system.Sandbox().spawn(spec)
+
+    def run(self, argv, *, input=None, text=False, timeout=None, **options):
+        spec = self.prepare(
+            argv, stdin=subprocess.DEVNULL if input is None else subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options,
+        )
+        return self.run_prepared(spec, input=input, text=text, timeout=timeout)
+
+    def run_prepared(self, spec, *, input=None, text=False, timeout=None):
+        from operating_system.capture import collect
+        proc = self.spawn(spec)
+        return collect(proc, spec, input=input, text=text, timeout=timeout)
+
+    def for_command(self, mode=None, network=None):
+        """Narrow a single invocation without changing any grant on this session."""
+        if mode not in (None, "workspace", "readOnly") or network not in (None, "off"):
+            raise SandboxError("A command can narrow filesystem access or turn networking off.")
+        if mode == "workspace" and self.read_only:
+            raise SandboxError("The session is read-only.")
+        box = copy.copy(self)
+        if mode:
+            box.sandboxed = True
+            box.host_access = False
+            box.read_only = box.read_only or mode == "readOnly"
+            if self.host_access and box.writable_paths is not None:
+                box.writable_paths = tuple(
+                    path if path.is_relative_to(self.workspace) else self.workspace
+                    for path in box.writable_paths
+                    if path.is_relative_to(self.workspace) or self.workspace.is_relative_to(path)
+                )
+                box.read_only |= not box.writable_paths
+        if network == "off":
+            box.allow_network = False
+        effective = "readOnly" if box.read_only else "workspace"
+        problem = operating_system.probe().sandbox.unavailable(
+            effective if box.sandboxed else "full", "on" if box.allow_network else "off",
+        )
+        if problem:
+            raise SandboxError(problem)
+        return box
 
     def without_changes(self):
         """This box's visibility, with no writable mounts or connections."""
-        if type(self).command is not Sandbox.command:
+        if type(self).spawn is not Sandbox.spawn or not self.sandboxed:
             return None
         box = copy.copy(self)
         box.no_changes = box.read_only = True
+        box.allow_network = False
+        box.workspace_only = False
+        box.writable_paths = ()
+        box.writable_path_identities = {}
         return box
-
-    def start_again(self, tries, exit_code, output_head):
-        """Whether a command started `tries` times goes again: bwrap stopped
-        before it ran, a path to cover gone since the look."""
-        return tries < START_TRIES and cover_vanished(exit_code, output_head)
-
-    def kept(self):
-        """What stays read-only in a writable workspace, as (path, "file" or
-        "folder"): the files a later session reads as instructions (ZERO.md)
-        and git's own folder, at the top whether or not they exist (a
-        stand-in keeps a missing one's place), and the repositories' found
-        below it."""
-        kept = [(self.workspace / name, "file") for name in self.protected]
-        kept.append((self.workspace / GIT, "folder"))
-        return kept + [(git, "folder") for git in inner_gits(self.workspace)]
 
     def covered_folders(self):
         """Folders covered with empty ones before the workspace is mounted,
@@ -325,46 +573,27 @@ class Sandbox:
         room names its own (dev/evalkit/exam.py)."""
         return []
 
-    def covers(self):
-        """What the box hides, as (path, "file" or "folder"): the login
-        session's runtime folder (the D-Bus session bus, ssh-agent, gpg-agent
-        and Wayland sockets), the user's secrets, the machine's sockets, and
-        the harness owner's own folders; only what exists."""
-        runtime = Path(f"/run/user/{os.getuid()}")
-        hidden = [runtime] + [self.home / name for name in SECRETS]
-        hidden += [Path(path) for path in SOCKETS]
-        if not self.no_changes:
-            hidden += tmp_socket_holders()
-        hidden += self.private
-        covers = []
-        for path in hidden:
-            if path.is_symlink() and Path(os.path.realpath(path)) in hidden:
-                continue
-            if path.is_dir():
-                covers.append((path, "folder"))
-            elif os.path.lexists(path):
-                covers.append((path, "file"))
-        return covers
+    def private_paths(self):
+        return tuple(dict.fromkeys(Path(os.path.realpath(path)) for path in self.private))
 
-    def hiding(self):
-        """bwrap's arguments that cover each hidden path with an empty folder,
-        or a file with an empty one."""
-        args = []
-        for path, kind in self.covers():
-            if kind == "folder":
-                args += ["--tmpfs", str(path)]
-            else:
-                args += ["--ro-bind", "/dev/null", str(path)]
-        return args
-
-    def shown_again(self):
-        """The folders inside a hidden one shown again, read-only, once they
-        exist."""
-        args = []
+    def _resolved_shown(self, roots, always_hidden):
+        home = self.control_paths.home
+        resolved_home = home.resolve()
+        entries = []
         for folder in self.shown:
             path = str(folder() if callable(folder) else folder)
-            args += ["--ro-bind-try", path, path]
-        return args
+            target = Path(os.path.realpath(path))
+            if target in roots or any(target.is_relative_to(root) for root in always_hidden):
+                continue
+            # The home itself may have a canonical prefix such as /private/var.
+            # A link below it must not redirect a share into private state.
+            if target.is_relative_to(resolved_home):
+                relative = target.relative_to(resolved_home)
+                if Path(path) not in (target, home / relative):
+                    continue
+                path = str(target)
+            entries.append((path, target))
+        return entries
 
     def private_tmp(self):
         """This session's scratch folder, its $TMPDIR, at the same path in
@@ -379,243 +608,157 @@ class Sandbox:
         env = harness_free_env()
         for name in POINTERS:
             env.pop(name, None)
-        env["TMPDIR"] = self.private_tmp()
+        env.update(dict.fromkeys(("TMPDIR", "TEMP", "TMP"), self.private_tmp()))
         return env
 
     def walls(self):
         """What this sandbox stops, in the words the model reads."""
         if self.no_changes:
             return "nothing is writable, and there is no network or connections"
+        if self.workspace_only:
+            if self.writable_paths is not None:
+                if not self.writable_paths:
+                    return "nothing is writable, and there is no network or connections"
+                joined = ", ".join(str(p) for p in self.writable_paths)
+                verb = "is" if len(self.writable_paths) == 1 else "are"
+                return f"only {joined} {verb} writable, and there is no network or connections"
+            return "only the workspace is writable, and there is no network or connections"
         if self.read_only:
-            return "nothing is writable but $TMPDIR, and there is no network"
-        return (
-            "nothing outside the workspace and $TMPDIR is writable, and there is "
-            "no network"
-        )
+            writes = "nothing is writable but $TMPDIR"
+        elif self.writable_paths is not None:
+            joined = ", ".join(str(p) for p in self.writable_paths)
+            writes = f"nothing outside {joined} and $TMPDIR is writable"
+        else:
+            writes = "nothing outside the workspace and $TMPDIR is writable"
+        return writes if self.allow_network else f"{writes}, and there is no network"
 
     def environment_line(self):
         """What the session's environment says of this box (the prompt)."""
         tmp = self.private_tmp()
+        caps = operating_system.probe().sandbox
+        namespaced = caps.engine == "bwrap"
+        system = "The system is read-only" + (", /tmp included" if namespaced else "")
         hidden = []
-        if self.private:
+        if not self.host_access:
             shown = (SKILLS_SHOWN.format(skills=self.own_skills)
                      if self.own_skills is not None else "")
             if self.own_attachments is not None:
                 shown += ATTACHMENTS_SHOWN.format(
                     attachments=self.own_attachments,
                 )
-            hidden = [HIDDEN_HOME.format(home=self.private[0]) + shown]
-        seen = "; ".join([OWN_PROCESSES, *hidden])
+            folder = (HIDDEN_HOME.format(home=self.private[0]) if namespaced else
+                      f"instance files in {self.private[0]} are inaccessible to commands")
+            hidden = [folder + shown]
+        boundary = OWN_PROCESSES if namespaced else f"commands run under {caps.engine}"
+        seen = "; ".join([boundary, *hidden])
+        offline = NO_NETWORK if namespaced else "network access is off"
+        network = HOST_NETWORK if self.allow_network else offline
+        if self.no_changes:
+            writes = "File tools can write inside the workspace." if self.file_tools_can_write else ""
+            if self.file_tools_can_write and self.writable_paths is not None:
+                if self.writable_paths:
+                    joined = ", ".join(str(p) for p in self.writable_paths)
+                    writes = f"File tools can write inside {joined}."
+                else:
+                    writes = ""
+            return " ".join(part for part in (
+                f"sandbox: on. {system}. Shell commands have read-only access to $TMPDIR ({tmp}).",
+                writes,
+                f"Local tools have no network or socket access. {seen}",
+            ) if part)
+        if self.workspace_only:
+            if self.writable_paths is not None:
+                if self.writable_paths:
+                    joined = ", ".join(str(p) for p in self.writable_paths)
+                    target = f"Writable paths: {joined}."
+                else:
+                    target = "No path is writable."
+                return (
+                    f"sandbox: on. {target} The system and $TMPDIR "
+                    f"are read-only. Local tools have no network or socket access. {seen}"
+                )
+            return (
+                "sandbox: on. The workspace is writable. The system and $TMPDIR "
+                f"are read-only. Local tools have no network or socket access. {seen}"
+            )
         if self.read_only:
             return (
-                "sandbox: on, read-only. The system is read-only, /tmp included; "
+                f"sandbox: on, read-only. {system}; "
                 f"only this session's scratch folder, $TMPDIR ({tmp}), is "
-                f"writable; {LASTS}; {seen}; {NO_NETWORK}"
+                f"writable; {LASTS}; {seen}; {network}"
             )
-        # .git stays read-only (its hooks and config run outside, later), so
-        # the line says how a repository changes, not a list of what's locked
+        if self.primary_worktree is not None:
+            wt = self.primary_worktree.path
+            admin = self.primary_worktree.admin_dir
+            if (self.writable_paths is None and self.workspace == wt) or self.writable_paths == (wt,):
+                return (
+                    f"sandbox: on. {system}; only this "
+                    f"session's managed Git worktree ({wt}), its Git worktree admin "
+                    f"folder ({admin}), and this session's scratch folder, $TMPDIR "
+                    f"({tmp}), are writable; {LASTS}; the worktree index is writable "
+                    "while the main checkout, sibling worktrees, and shared Git "
+                    "objects, refs, hooks, and config (.git/objects, .git/refs, "
+                    f".git/hooks, .git/config) are read-only; {seen}; {network}"
+                )
+            targets = (
+                self.writable_paths
+                if self.writable_paths is not None
+                else (self.workspace,)
+            )
+            joined = ", ".join(str(p) for p in targets)
+            return (
+                f"sandbox: on. {system}; only {joined}, "
+                f"its Git worktree admin folder ({admin}), and this session's scratch "
+                f"folder, $TMPDIR ({tmp}), are writable; {LASTS}; the worktree index "
+                "is writable while the main checkout, sibling worktrees, and shared "
+                "Git objects, refs, hooks, and config (.git/objects, .git/refs, "
+                f".git/hooks, .git/config) are read-only; {seen}; {network}"
+            )
+        target = ", ".join(map(str, self.writable_paths)) if self.writable_paths else "the workspace"
         return (
-            "sandbox: on. The system is read-only, /tmp included; only the "
-            f"workspace and this session's scratch folder, $TMPDIR ({tmp}), are "
-            f"writable; {LASTS}; git's own folder (.git) is read-only, and one "
-            "can't be made, so a git command that changes or makes a repository, "
-            f"such as a commit or git init, runs outside the sandbox; {seen}; "
-            f"{NO_NETWORK}"
+            f"sandbox: on. {system}; only {target} and this session's scratch folder, "
+            f"$TMPDIR ({tmp}), are writable; {LASTS}; {seen}; {network}"
         )
 
 
-class Unsandboxed:
-    """auto+ and bypassPermissions: the command runs as the user, bare, in the
-    workspace."""
+class Unsandboxed(Sandbox):
+    """Use the host filesystem with independent network isolation."""
 
     sandboxed = False
 
-    def __init__(self, workspace):
-        self.workspace = Path(workspace).resolve()
-
-    def command(self, argv):
-        self.workspace.mkdir(parents=True, exist_ok=True)
-        return list(argv)
-
-    def start_again(self, tries, exit_code, output_head):
-        """A bare command starts once."""
-        return False
+    def __init__(self, workspace, *, allow_network=True, **options):
+        super().__init__(workspace, allow_network=allow_network, **options)
 
     def env(self):
-        return harness_free_env()
+        if self.sandboxed:
+            return super().env()
+        env = harness_free_env()
+        env.update(dict.fromkeys(("TMPDIR", "TEMP", "TMP"), self.private_tmp()))
+        return env
 
     def environment_line(self):
-        """What the session's environment says of this box (the prompt)."""
-        return "sandbox: off. Commands run as the user, with the network"
+        network = HOST_NETWORK.capitalize() + "." if self.allow_network else offline_access()
+        return (
+            "filesystem sandbox: off. Commands have the user's filesystem permissions. "
+            f"{network}"
+        )
 
 
 class Outside(Unsandboxed):
-    """One call let out of the sandbox: bare, as the user, with what the user's
-    account can do (no root guard). Its $TMPDIR is the session's scratch
-    folder, at the path the sandbox's commands see it."""
+    """One call with the user's filesystem permissions and session scratch."""
 
-    def __init__(self, workspace, sandbox=None):
-        super().__init__(workspace)
+    def __init__(self, workspace, sandbox=None, *, allow_network=True):
+        super().__init__(
+            workspace, allow_network=allow_network,
+            control_paths=sandbox.control_paths if sandbox is not None else None,
+        )
         self.sandbox = sandbox
-
-    def env(self):
-        env = super().env()
-        if self.sandbox is not None:
-            env["TMPDIR"] = self.sandbox.private_tmp()
-        return env
-
-
-def mark_placeholder(path):
-    """Mark a path as a stand-in a command left (the tests' killed command)."""
-    placeholders.mark(path)
-
-
-def cover_vanished(exit_code, output_head):
-    """Whether bwrap stopped before the command ran because a path it was to
-    cover went away after the look: nothing ran, so it may start again."""
-    if exit_code != 1:
-        return False
-    match = VANISHED.match(output_head)
-    return match is not None and not os.path.lexists(match.group(1))
-
-
-class OneLookForAll:
-    """A look many threads want at once, made once for all who asked
-    before it began (7.5.2: one look through /tmp a moment, however many
-    sessions start a command). An ask waits for a look begun after it, so
-    no answer is older than its ask: one arriving while a look runs waits
-    for the next, which starts as soon as that one ends and answers every
-    ask made meanwhile."""
-
-    def __init__(self, look):
-        self.look = look
-        self.changed = threading.Condition()
-        # Asks numbered as they come; the newest ask a finished look answers
-        self.asked = 0
-        self.answered = 0
-        self.running = False
-        self.answer = None
-        self.error = None
-
-    def __call__(self):
-        with self.changed:
-            self.asked += 1
-            mine = self.asked
-            while self.answered < mine:
-                if not self.running:
-                    break
-                self.changed.wait()
-            else:
-                return self.result()
-            self.running = True
-            covers = self.asked
-        try:
-            answer, error = self.look(), None
-        except Exception as failure:
-            answer, error = None, failure
-        with self.changed:
-            self.answer, self.error = answer, error
-            self.answered = covers
-            self.running = False
-            self.changed.notify_all()
-            return self.result()
-
-    def result(self):
-        if self.error is not None:
-            raise self.error
-        return self.answer
-
-
-def look_through_tmp():
-    """The entries at /tmp's top that are sockets or hold one within
-    SOCKET_DEPTH folders, looked for a level at a time across all of them,
-    so a socket near the top (X11's, tmux's, an ssh agent's) is found however
-    full the deep folders are: the top's own folders are each looked at up
-    to SOCKET_LOOK_ENTRIES entries, the levels below up to that many in
-    all."""
-    try:
-        entries = list(os.scandir(TMP))
-    except OSError:
-        return []
-    tops, found, level = [], set(), []
-    for entry in entries:
-        try:
-            mode = entry.stat(follow_symlinks=False).st_mode
-        except OSError:
-            continue
-        path = Path(entry.path)
-        if stat.S_ISSOCK(mode):
-            tops.append(path)
-            found.add(path)
-        elif stat.S_ISDIR(mode):
-            tops.append(path)
-            level.append((path, entry.path))
-    looked = 0
-    for depth in range(1, SOCKET_DEPTH + 1):
-        deeper = []
-        for top, folder in level:
-            if top in found:
-                continue
-            seen = 0
-            try:
-                listed = os.scandir(folder)
-            except OSError:
-                continue
-            with listed:
-                for entry in listed:
-                    seen += 1
-                    if seen > SOCKET_LOOK_ENTRIES:
-                        break
-                    try:
-                        mode = entry.stat(follow_symlinks=False).st_mode
-                    except OSError:
-                        continue
-                    if stat.S_ISSOCK(mode):
-                        found.add(top)
-                        break
-                    if stat.S_ISDIR(mode) and depth < SOCKET_DEPTH:
-                        deeper.append((top, entry.path))
-            if depth > 1:
-                looked += seen
-                if looked >= SOCKET_LOOK_ENTRIES:
-                    break
-        if looked >= SOCKET_LOOK_ENTRIES:
-            break
-        level = deeper
-    return [top for top in tops if top in found]
-
-
-TMP_LOOK = OneLookForAll(look_through_tmp)
-
-
-def tmp_socket_holders():
-    """What the look through /tmp found (look_through_tmp), from a look
-    begun after this ask, shared with every ask made meanwhile."""
-    return list(TMP_LOOK())
-
-
-def inner_gits(workspace):
-    """The git folders (or a worktree's .git file) of repositories a few
-    folders below the workspace's top."""
-    found, looked = [], 0
-    folders = [(workspace, 0)]
-    while folders and looked < GIT_LOOK_FOLDERS:
-        folder, depth = folders.pop()
-        looked += 1
-        try:
-            entries = list(os.scandir(folder))
-        except OSError:
-            continue
-        for entry in entries:
-            if not entry.is_dir(follow_symlinks=False) or entry.name == GIT:
-                continue
-            inner = Path(entry.path)
-            if os.path.lexists(inner / GIT) and not placeholders.is_marked(
-                    inner / GIT):
-                found.append(inner / GIT)
-            if depth + 1 < GIT_DEPTH:
-                folders.append((inner, depth + 1))
-    return found
+        if sandbox is not None:
+            self.primary_worktree = sandbox.primary_worktree
+            self.managed_worktrees = sandbox.managed_worktrees
+            self.shown = sandbox.shown
+            self.scratch = sandbox.scratch
+            self.private = sandbox.private
 
 
 def harness_free_env():

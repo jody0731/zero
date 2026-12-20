@@ -1,49 +1,85 @@
 /* Shared DOM utilities, formatting helpers, theme state, and shared page state. */
 
+import { bindFold, choice, remember } from "./layout.js";
+import { entryType, field } from "./entries.js";
+import { dotRing } from "./icons.js";
+
 export const $ = (id) => document.getElementById(id);
 
+export async function copyText(text) {
+  if (window.zeroDesktop) return window.zeroDesktop.copyText(text);
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    // A paired browser may lack the asynchronous clipboard permission.
+    const active = document.activeElement;
+    const selection = window.getSelection();
+    const ranges = Array.from({ length: selection.rangeCount }, (_, i) => selection.getRangeAt(i));
+    const field = el("textarea", "copy-buffer");
+    field.value = text;
+    (document.querySelector("dialog[open]") || document.body).append(field);
+    try {
+      field.select();
+      if (!document.execCommand?.("copy")) throw new Error("Allow clipboard access and try again.");
+    } finally {
+      field.remove();
+      active?.focus({ preventScroll: true });
+      selection.removeAllRanges();
+      for (const range of ranges) selection.addRange(range);
+    }
+  }
+}
+
 export const GAP_SECONDS = 10 * 60;
-export const HIDDEN_SECONDS = 60;
 export const PAGE_RECORDS = 150;
 export const RESULT_CHARS = 20000;
-export const WIDTHS = { left: [245, 200, 460], right: [285, 260, 640] };
+export const WIDTHS = { left: [264, 200, 460], right: [374, 310, 920] };
 
 export const state = {
   hello: null,
+  steerNext: false,
+  projects: [],
+  projectMap: new Map(),
   sessions: [],
   sessionMap: new Map(),
+  listWatchGen: 0,
+  mcpPendingLogins: new Map(),
+  mcpAuthOps: new Map(),
   open: null,
   newSession: null,
   records: [],
   earlier: 0,
   runsWith: null,
   context: null,
+  git: null,
+  gitThrough: null,
+  worktree: null,
+  gitError: "",
+  effectivePins: null,
   events: null,
   asleep: false,
   calls: new Map(),
   lastSeq: 0,
   lastTime: null,
   draft: null,
-  hiddenTimer: null,
   seenSent: 0,
   turn: null,
   archived: false,
   stoppingJobs: new Set(),
-  detailsVersion: 0,
   settings: [],
   commandIndex: 0,
   launch: {},
-  expandedJobs: new Map(),
-  expandedFamilies: new Map(),
   settingsDraft: new Map(),
   settingsErrors: new Map(),
   settingsSaving: false,
   settingsView: "General",
   modelLookup: null,
-  modelServer: null,
+  generalScope: choice("general", ["session", "defaults"]),
+  accountOwner: choice("connections", ["model", "mcp", "clients", "all"]),
   modelDirectories: new Map(),
   modelVersions: new Map(),
-  modelPanelVersion: 0,
+  accountsPanelVersion: 0,
+  accountsSelected: null,
   rewindPoints: new Set(),
   composerDrafts: new Map(),
   submissions: new Map(),
@@ -67,8 +103,32 @@ export const UTILITY_CAPABILITIES = [
   ["video_service", "Video"],
 ];
 
-export function draftKey(session = state.open) {
-  return session || "__new__";
+export function newDraftKey() {
+  const unique = globalThis.crypto?.randomUUID?.()
+    || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  return `draft-${unique}`;
+}
+
+export function draftKey(session = state.open, draft = null) {
+  if (session) return session;
+  const target = draft || state.newSession;
+  return target?._draftKey || "__new__";
+}
+
+export function segments(label, choices, selected, choose) {
+  const bar = el("div", "segments");
+  bar.setAttribute("role", "group");
+  bar.setAttribute("aria-label", label);
+  for (const [key, text] of choices) {
+    const button = el("button", null, text);
+    button.type = "button";
+    button.setAttribute("aria-pressed", String(key === selected));
+    button.addEventListener("click", () => {
+      if (selected !== key) choose(key);
+    });
+    bar.append(button);
+  }
+  return bar;
 }
 
 export function formatBytes(bytes) {
@@ -94,6 +154,26 @@ export function rowOf(id) {
   return state.sessionMap.get(id) || null;
 }
 
+export function queueDuringTurn(row) {
+  if (row?.ask || row?.state === "waiting") return true;
+  return !state.steerNext && Boolean(state.settings.find(item => item.name === "queue_messages")?.value);
+}
+
+export function trackSessionUpdate(updates, pending) {
+  updates.add(pending);
+  const done = () => updates.delete(pending);
+  pending.then(done, done);
+  return pending;
+}
+
+export function updateSessionSettings(session, settings) {
+  const row = rowOf(session);
+  if (row) Object.assign(row, settings);
+  if (state.open === session) {
+    state.runsWith = { ...state.runsWith, ...settings };
+  }
+}
+
 export function el(tag, cls, text) {
   const node = document.createElement(tag);
   if (cls) node.className = cls;
@@ -101,9 +181,33 @@ export function el(tag, cls, text) {
   return node;
 }
 
+export function diffBlock(text) {
+  const block = el("pre", "diff-block");
+  // Group adjacent lines, preserving exact text even for a missing final LF.
+  const lines = text.split(/(?<=\n)/, 6001);
+  if (lines.length > 6000) {
+    block.textContent = text;
+    return block;
+  }
+  let kind;
+  let group = [];
+  for (const line of lines) {
+    const next = line.startsWith("@@") ? "location"
+      : line.startsWith("+") ? "addition" : line.startsWith("-") ? "deletion" : "";
+    if (next !== kind && group.length) {
+      block.append(el("span", kind, group.join("")));
+      group = [];
+    }
+    kind = next;
+    group.push(line);
+  }
+  if (group.length) block.append(el("span", kind, group.join("")));
+  return block;
+}
+
 export function folderName(path) {
   if (!path || path === "/") return "/";
-  const parts = path.replace(/\/+$/, "").split("/");
+  const parts = path.replace(/[\\/]+$/, "").split(/[\\/]/);
   return parts[parts.length - 1] || path;
 }
 
@@ -126,31 +230,50 @@ export function tokens(count) {
   return n >= 1000 ? `${Math.round(n / 1000)}k` : String(n);
 }
 
+export function launchOrder(a, b) {
+  return a.created_at - b.created_at || a.id.localeCompare(b.id);
+}
+
+export function sessionTitle(row) {
+  return row.title || "(untitled)";
+}
+
 export function stateWord(row) {
+  if (row.state === "stopping") return "stopping";
   if (row.ask || row.state === "waiting") return "waiting";
-  if (row.state === "running") return "running";
-  if (row.state === "failed") return "failed";
+  if (["failed", "running", "queued"].includes(row.state)) return row.state;
   return row.unseen ? "news" : "idle";
 }
 
-export function sourceWho(source) {
-  if (!source || source === "web" || String(source).startsWith("terminal")) {
-    return "You";
-  }
-  if (source === "mcp") return "Agent";
-  if (source === "zero" || source === "subagent") return "ZERO";
-  return String(source);
+export function effortLabel(value, reply) {
+  if (value === "default") return "Default";
+  if (value === "off" && reply?.thinking_effort?.thinking_toggle) return "Off";
+  return value;
 }
 
-export function effortLabel(value) {
-  return value === "model_default" ? "Model default" : value;
+export function effortValues(reply) {
+  const capability = reply?.thinking_effort;
+  return [...new Set(["default", ...(capability?.thinking_toggle ? ["off"] : []),
+    ...(capability?.values || [])])];
 }
 
-export function effortProblem(reply, value) {
+export function effortSupport(reply, value) {
+  const capability = reply?.thinking_effort;
+  if (value === "default") return capability?.default_supported !== false;
+  if (effortValues(reply).includes(value)) return true;
+  if (capability?.exhaustive || capability?.evidence?.[value] === false) return false;
+  return null;
+}
+
+export function effortProblem(reply, value, showUnknown = false) {
   if (reply?.tools_error) return reply.tools_error;
-  if (reply?.thinking_efforts?.[value] === false) {
-    return `${effortLabel(value)} is unavailable on this route. `
-      + "Choose a supported thinking effort in Session settings.";
+  const available = effortSupport(reply, value);
+  if (available === false) {
+    return `${effortLabel(value, reply)} is unavailable on this route. `
+      + "Choose a supported thinking effort.";
+  }
+  if (available === null && showUnknown) {
+    return `${value} is unverified on this route.`;
   }
   return "";
 }
@@ -159,15 +282,16 @@ export function showPanel(name) {
   const frame = $("frame");
   frame.classList.remove("show-sessions", "show-session", "show-details");
   frame.classList.add(`show-${name}`);
-  if (name === "details") frame.classList.remove("no-details");
 }
 
 export function actionDialog(title) {
   const dialog = el("dialog", "dialog");
-  dialog.append(el("h2", null, title));
-  const close = el("button", null, "Back");
+  const header = el("header", "dialog-head");
+  dialog.setAttribute("aria-label", title);
+  const close = el("button", "ghost", "Back");
   close.addEventListener("click", () => dialog.close());
-  dialog.append(close);
+  header.append(el("h2", null, title), close);
+  dialog.append(header);
   dialog.addEventListener("close", () => dialog.remove());
   document.body.append(dialog);
   dialog.showModal();
@@ -181,41 +305,66 @@ export function failureDetails(lines) {
   return details;
 }
 
-export function modelFailureView(failure) {
-  const node = el("div", "model-failure");
-  const title = failure.server_title || failure.server;
-  node.append(el("strong", null, `Model request failed · ${title}`));
-  if (failure.next_action === "retry") {
-    node.append(el("div", "sub", "Retrying model request…"));
-  } else if (failure.next_action === "fallback") {
-    node.append(el("div", "sub", `Using fallback · ${failure.fallback}`));
-  }
+export function modelFailureLines(failure) {
   const operations = {
     generate_reply: "Generate reply",
     test_model: "Test model",
     compact_context: "Compact context",
   };
-  const lines = [
+  return [
     operations[failure.operation] || failure.operation,
     failure.http_status == null ? null : `HTTP ${failure.http_status}`,
     failure.provider_code,
     failure.provider_message,
     failure.observation,
-  ];
-  node.append(failureDetails(lines.filter(Boolean)));
+    failure.reset_hint,
+  ].filter(Boolean);
+}
+
+export function modelFailureView(failure, seq) {
+  const node = el("div", "model-failure");
+  const title = failure.server_title || failure.server;
+  node.append(el("strong", null, `Model request failed · ${title}`));
+  if (failure.next_action === "fallback") {
+    node.append(el("div", "sub", `Using fallback · ${failure.fallback}`));
+  }
+  const details = failureDetails(modelFailureLines(failure));
+  if (seq != null) bindFold(details, `failure:${state.open}:${seq}`);
+  node.append(details);
   return node;
 }
 
-let themePreference = "system";
-try {
-  themePreference = localStorage.getItem("zero.theme") || "system";
-} catch {
-  // System appearance works without browser storage.
-}
+let themePreference = choice("theme", ["system", "dark", "light"]);
 const darkScheme = typeof matchMedia === "function"
   ? matchMedia("(prefers-color-scheme: dark)") : null;
+
 const reducedMotion = typeof matchMedia === "function"
   ? matchMedia("(prefers-reduced-motion: reduce)") : null;
+let logoMotion = choice("logoMotion", ["on", "system", "off"]);
+let trayActive = false;
+
+export function syncTray() {
+  if (!globalThis.window?.zeroDesktop?.activity) return;
+  const animate = logoMotion === "on" || (logoMotion === "system" && !reducedMotion?.matches);
+  const active = animate && !state.asleep && state.events?.readyState !== 2
+    && state.sessions.some(row => stateWord(row) === "running");
+  if (active === trayActive) return;
+  trayActive = active;
+  window.zeroDesktop.activity(active);
+}
+
+reducedMotion?.addEventListener("change", syncTray);
+
+export function getLogoMotion() {
+  return logoMotion;
+}
+
+export function setLogoMotion(value) {
+  logoMotion = value;
+  remember("logoMotion", value);
+  document.documentElement.dataset.logoMotion = value;
+  syncTray();
+}
 
 export function getThemePreference() {
   return themePreference;
@@ -223,33 +372,35 @@ export function getThemePreference() {
 
 export function setThemePreference(value) {
   themePreference = value;
-  try {
-    localStorage.setItem("zero.theme", themePreference);
-  } catch {
-    // This tab still uses the chosen theme if storage is unavailable.
-  }
+  remember("theme", value);
   applyTheme();
 }
 
 export function applyTheme() {
-  if (!darkScheme || !reducedMotion) return;
+  if (!darkScheme) return;
   const dark = themePreference === "dark"
     || (themePreference === "system" && darkScheme.matches);
   const theme = dark ? "dark" : "light";
-  document.documentElement.dataset.theme = theme;
-  const still = reducedMotion.matches ? "-still" : "";
-  document.querySelectorAll(".brand source").forEach((source) => {
-    source.srcset = `/ui/wordmark-${theme}${still}.svg`;
-  });
+  const root = document.documentElement;
+  const switching = root.dataset.theme && root.dataset.theme !== theme;
+  root.dataset.theme = theme;
+  root.dataset.logoMotion = logoMotion;
+  if (switching) {
+    // Switch text and control backgrounds together. A hover transition
+    // between palettes can leave white labels on white buttons.
+    for (const effect of document.getAnimations()) {
+      if (effect instanceof CSSTransition && effect.transitionProperty.endsWith("color")) effect.finish();
+    }
+  }
+  for (const mark of document.querySelectorAll(".brand, .start-mark")) {
+    if (!mark.querySelector(".dot-ring")) mark.append(dotRing(mark.classList.contains("brand")));
+  }
   const img = document.querySelector(".brand img");
-  if (img) img.src = `/ui/wordmark-${theme}${still}.svg`;
+  if (img) img.src = `/ui/wordmark-${theme}-grid.svg`;
   document.querySelectorAll('link[rel="icon"]').forEach((icon) => {
     icon.removeAttribute("media");
-    icon.href = `/ui/favicon-${theme}${still}.svg`;
+    icon.href = `/ui/favicon-${theme}-still.svg`;
   });
 }
 
-if (darkScheme && reducedMotion) {
-  darkScheme.addEventListener("change", applyTheme);
-  reducedMotion.addEventListener("change", applyTheme);
-}
+darkScheme?.addEventListener("change", applyTheme);

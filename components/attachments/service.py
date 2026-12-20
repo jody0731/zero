@@ -11,7 +11,7 @@ import threading
 import time
 from pathlib import Path
 
-from core import entries as core_entries
+from core import attribution, entries as core_entries
 from components.attachments.entries import (
     ATTACHMENT_TYPE,
     METADATA_KEYS,
@@ -56,6 +56,20 @@ def _format_boundary_attachments_section(summary, attachments):
     cleaned = _ATTACHMENTS_SECTION_RE.sub("", summary or "").rstrip()
     section = "## Attachments\n" + "\n".join(lines)
     return f"{cleaned}\n\n{section}" if cleaned else section
+
+
+_LEGACY_TRANSPORT_OWNERS = frozenset(("local", "relayed"))
+
+
+def _check_staged_owner(stored_owner, principal):
+    """Require exact actor-scoped ownership on staged attachments."""
+    if stored_owner == principal.owner_key:
+        return
+    if stored_owner in _LEGACY_TRANSPORT_OWNERS:
+        raise Refused(
+            "This staged attachment predates actor ownership and must be restaged."
+        )
+    raise Refused("staged attachment belongs to another caller")
 
 
 def _megabytes_to_bytes(value):
@@ -240,7 +254,6 @@ class AttachmentsService(Service):
     schema = SCHEMA
     tables = ("session_attachments",)
     features = ("attachments",)
-    looking_messages = ("attachment/read", "attachment/get", "attachment/list")
     principal_messages = (
         "attachment/upload",
         "attachment/add",
@@ -317,18 +330,6 @@ class AttachmentsService(Service):
             "attachment/prune": self.prune,
         }
 
-    def _check_session_access(self, sid, principal):
-        if not valid_session_id(sid):
-            raise Refused(f"invalid session id {sid!r}")
-        if principal.scope is not None:
-            if not self.runtime.in_workflow_scope(sid, principal.scope):
-                raise Refused("session is outside workflow scope")
-        elif principal.command_session is not None:
-            if sid != principal.command_session:
-                raise Refused("ZERO command may only access its own session")
-        elif principal.is_command:
-            raise Refused("ZERO command cannot access session attachments")
-
     def _authorize_read(self, attachment_id, principal, session=None):
         if not isinstance(attachment_id, str) or not attachment_id:
             raise Refused("attachment_id must be a nonempty string")
@@ -343,38 +344,10 @@ class AttachmentsService(Service):
             "SELECT * FROM session_attachments WHERE attachment_id = ?",
             attachment_id,
         )
-        if session is not None:
-            self._check_session_access(session, principal)
-        if principal.scope is not None:
-            if row["state"] == "staged":
-                if row["owner_key"] != principal.owner_key:
-                    raise Refused("attachment belongs to another caller")
-                if row["expires_at"] is not None and row["expires_at"] <= now:
-                    raise Refused("staged attachment lease has expired")
-                if session is not None:
-                    raise Refused("staged attachment is not attached to that session")
-                return row, None
-            allowed = [
-                sa for sa in sa_rows
-                if self.runtime.in_workflow_scope(sa["session"], principal.scope)
-                and (session is None or sa["session"] == session)
-            ]
-            if not allowed:
-                raise Refused("attachment is outside workflow scope")
-            return row, allowed[0] if session is not None else None
-        if principal.is_command or principal.command_session is not None:
-            if principal.command_session is None:
-                raise Refused("ZERO command cannot read attachments")
-            matched = [
-                sa for sa in sa_rows if sa["session"] == principal.command_session
-            ]
-            if not matched:
-                raise Refused("attachment does not belong to this command's session")
-            return row, matched[0]
-        # User client (local or relayed).
+        if session is not None and not valid_session_id(session):
+            raise Refused(f"invalid session id {session!r}")
         if row["state"] == "staged":
-            if row["owner_key"] != principal.owner_key:
-                raise Refused("staged attachment belongs to another caller")
+            _check_staged_owner(row["owner_key"], principal)
             if row["expires_at"] is not None and row["expires_at"] <= now:
                 raise Refused("staged attachment lease has expired")
             if session is not None:
@@ -391,8 +364,6 @@ class AttachmentsService(Service):
 
     def upload(self, request, principal=None):
         principal = principal or Principal()
-        if principal.is_command or principal.command_session is not None:
-            raise Refused("ZERO commands cannot upload attachments")
         abort = request.get("abort", False)
         if not isinstance(abort, bool):
             raise Refused("abort must be true or false")
@@ -537,16 +508,6 @@ class AttachmentsService(Service):
             raise Refused("session must be a string")
         if not isinstance(include_staged, bool):
             raise Refused("include_staged must be true or false")
-        if principal.scope is not None:
-            if session is None:
-                raise Refused("workflow attachment/list requires a session")
-            self._check_session_access(session, principal)
-        elif principal.command_session is not None:
-            if session is None:
-                session = principal.command_session
-            self._check_session_access(session, principal)
-        elif principal.is_command:
-            raise Refused("ZERO command cannot list attachments")
         items = []
         if session is not None:
             rows = self.runtime.store.query(
@@ -561,13 +522,12 @@ class AttachmentsService(Service):
                 items.append(
                     _format_meta(row, link_name=row["link_name"], path=path)
                 )
-        if session is None or (include_staged and principal.scope is None
-                               and not principal.is_command
-                               and principal.command_session is None):
+        if session is None or include_staged:
             now = time.time()
             staged = self.runtime.store.query(
                 "SELECT * FROM attachments "
-                "WHERE state = 'staged' AND owner_key = ? "
+                "WHERE state = 'staged' "
+                "AND owner_key = ? "
                 "AND (expires_at IS NULL OR expires_at > ?) "
                 "ORDER BY created_at, id",
                 principal.owner_key, now,
@@ -577,10 +537,6 @@ class AttachmentsService(Service):
         return {"ok": True, "attachments": items}
 
     def prune(self, request, principal=None):
-        principal = principal or Principal()
-        if (principal.scope is not None or principal.is_command
-                or principal.command_session is not None):
-            raise Refused("attachment/prune requires a user client")
         include_trashed = request.get("include_trashed", False)
         if not isinstance(include_trashed, bool):
             raise Refused("include_trashed must be true or false")
@@ -627,8 +583,7 @@ class AttachmentsService(Service):
                 if row is None:
                     raise Refused(f"unknown attachment {aid!r}")
                 if row["state"] == "staged":
-                    if row["owner_key"] != principal.owner_key:
-                        raise Refused("staged attachment belongs to another caller")
+                    _check_staged_owner(row["owner_key"], principal)
                     if row["expires_at"] is not None and row["expires_at"] <= now:
                         raise Refused("staged attachment lease has expired")
                     db.execute(
@@ -644,20 +599,6 @@ class AttachmentsService(Service):
                     ).fetchall()
                     if not existing_any:
                         raise Refused("attachment is no longer accessible")
-                    if principal.scope is not None:
-                        if not any(
-                            self.runtime.in_workflow_scope(
-                                r["session"], principal.scope,
-                            )
-                            for r in existing_any
-                        ):
-                            raise Refused("attachment is outside workflow scope")
-                    elif principal.command_session is not None:
-                        if not any(
-                            r["session"] == principal.command_session
-                            for r in existing_any
-                        ):
-                            raise Refused("attachment does not belong to this session")
                 existing_link = db.execute(
                     "SELECT short_id, link_name FROM session_attachments "
                     "WHERE session = ? AND attachment_id = ?",
@@ -715,14 +656,11 @@ class AttachmentsService(Service):
             self, sid,
         )
         # Ensure upgraded or rebuilt sessions have the attachments mount wired.
-        for key in ("sandbox", "read_only_sandbox"):
-            box = session.tool_context.get(key)
-            if box is None:
-                continue
-            if hasattr(box, "shown") and folder not in box.shown:
-                box.shown.append(folder)
-            if hasattr(box, "own_attachments"):
-                box.own_attachments = folder
+        box = session.tool_context.get("sandbox")
+        if hasattr(box, "shown") and folder not in box.shown:
+            box.shown.append(folder)
+        if hasattr(box, "own_attachments"):
+            box.own_attachments = folder
         if not self._session_has_attachments(sid):
             return
         rows = self.runtime.store.query(
@@ -860,7 +798,7 @@ class AttachmentsService(Service):
             for rec in records
         ]
 
-    def session_forked(self, db, parent_sid, child_sid, copied_records):
+    def session_forked(self, db, parent_sid, child_sid, copied_records, *, header_row=None):
         """Grant the fork ONLY attachments referenced in the copied prefix."""
         now = time.time()
         referenced = collect_record_attachments(copied_records)

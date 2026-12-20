@@ -3,12 +3,8 @@
 from core import entries, replay
 from core.entries import Entry, EntrySpec
 
-HANDOFF = (
-    "[Compacted {when}: the conversation before this point is replaced by "
-    "this handoff, which you wrote. The session's log keeps all of it, and "
-    "the outputs cleared from view are saved whole in the files named.]"
-)
-COMPACTED = "[Compacted {when}: {what}{size}{asked}]"
+from components.context.prompts import PROMPTS
+
 ASKERS = {"user": "The user", "zero": "You"}
 ASKED = "\n{whose} asked for it, with these words on what the handoff keeps:\n{words}"
 CLEARED_ONLY = ("older outputs were saved whole and cleared from view, each in "
@@ -33,7 +29,7 @@ def compacted(entry: Entry):
         ASKED.format(whose=ASKERS.get(whose, whose), words=replay.quoted(words))
         for whose, words in (entry.get("instructions") or {}).items()
     )
-    return COMPACTED.format(when=replay.when(entry.created_at), what=what, size=size,
+    return PROMPTS.notice("compacted", when=replay.when(entry.created_at), what=what, size=size,
                             asked=asked)
 
 
@@ -44,7 +40,7 @@ def handoff(entry: Entry):
     stamp = entry.get("handoff_at") or entry.created_at
     if stamp is None:
         return summary
-    head = HANDOFF.format(when=replay.when(stamp))
+    head = PROMPTS.notice("handoff_header", when=replay.when(stamp))
     return f"{head}\n\n{summary}"
 
 
@@ -71,7 +67,7 @@ ENTRY_SPECS = (
         "model_visible", "compaction_notice", "note",
     }), project=compacted, role="compaction_notice",
               public_fields=("reason", "line", "tokens_before", "tokens_after")),
-    EntrySpec("context/compaction_failed", frozenset({"compaction_failed"}),
+    EntrySpec("context/compaction_failed", frozenset({"compaction_failed", "durable_boundary"}),
               role="compaction_failed",
               public_fields=("reason", "error", "model_failure")),
     EntrySpec("context/nothing_to_compact", frozenset({"nothing_to_compact"}),

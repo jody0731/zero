@@ -5,6 +5,8 @@ from dataclasses import dataclass
 
 import httpx2
 
+from components.model.apis.transport import client as http_client
+from components.model.apis.credentials import utility_api_key
 from components.model.apis.http_errors import response_error_text
 
 
@@ -31,9 +33,9 @@ class ImageResponse:
     billed: bool | None = None
 
 
-def _http_error(reply, key):
+def _http_error(reply):
     return ImageError(response_error_text(
-        reply, "The image service redirected the request.", key=key,
+        reply, "The image service redirected the request.",
     ))
 
 
@@ -78,11 +80,9 @@ class OpenAIImages:
         if not isinstance(prompt, str) or not prompt.strip():
             raise ImageError("Image prompt must not be empty.")
         n = max(1, min(int(count or 1), 4))
-        headers = {"Authorization": f"Bearer {service.key}"}
+        headers = {"Authorization": f"Bearer {utility_api_key(service, ImageError)}"}
         try:
-            with httpx2.Client(
-                timeout=seconds, transport=transport, follow_redirects=False,
-            ) as client:
+            with http_client(service.url, timeout=seconds, transport=transport) as client:
                 if check is not None:
                     check()
                 if source_images:
@@ -114,7 +114,7 @@ class OpenAIImages:
                         body["quality"] = str(quality)
                     reply = client.post(url, json=body, headers=headers)
                 if not reply.is_success:
-                    raise _http_error(reply, service.key)
+                    raise _http_error(reply)
                 payload = reply.json()
         except ImageError:
             raise
@@ -158,7 +158,7 @@ class OpenAIImages:
 
 
 class GoogleImages:
-    """Google Gemini Image (`gemini-3.1-flash-image`, `responseModalities=IMAGE`)."""
+    """Google Gemini Image (`responseModalities=IMAGE`)."""
 
     NAME = "google_images"
     REQUIRES_MODEL = True
@@ -201,16 +201,14 @@ class GoogleImages:
             "generationConfig": gen_config,
         }
         url = f"{service.url.rstrip('/')}/{service.model}:generateContent"
-        headers = {"x-goog-api-key": service.key}
+        headers = {"x-goog-api-key": utility_api_key(service, ImageError)}
         try:
-            with httpx2.Client(
-                timeout=seconds, transport=transport, follow_redirects=False,
-            ) as client:
+            with http_client(service.url, timeout=seconds, transport=transport) as client:
                 if check is not None:
                     check()
                 reply = client.post(url, json=body, headers=headers)
                 if not reply.is_success:
-                    raise _http_error(reply, service.key)
+                    raise _http_error(reply)
                 payload = reply.json()
         except ImageError:
             raise

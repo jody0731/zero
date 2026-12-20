@@ -11,21 +11,13 @@ from dataclasses import dataclass
 
 from settings import Setting
 
-# The agent's thinking effort, least to most
-MODEL_DEFAULT_EFFORT = "model_default"
-THINKING_EFFORTS = (MODEL_DEFAULT_EFFORT, "off", "low", "high", "max")
-# The feature of the model's API each effort needs (features.py)
-THINKING_EFFORT_FEATURES = {"off": "thinking_off", "low": "thinking_on",
-                            "high": "thinking_on", "max": "thinking_on"}
-THINKING_EFFORT_NEEDS = tuple(THINKING_EFFORT_FEATURES.items())
-
 # Canonical input/output modalities tracked by passive capability discovery.
 MODALITIES = ("text", "image", "audio", "video", "pdf")
 
-# Same-Provider Default routing sentinels shared by utility capability settings.
-SERVICE_CURRENT_SERVER = "current_server"
+# Auto routing sentinels shared by utility capability settings.
+SERVICE_AUTO = "auto"
 SERVICE_OFF = "off"
-SERVICE_CHOICES = (SERVICE_CURRENT_SERVER, SERVICE_OFF)
+SERVICE_CHOICES = (SERVICE_AUTO, SERVICE_OFF)
 UTILITY_SETTING_NAMES = (
     "search_service", "stt_service", "tts_service",
     "image_service", "video_service",
@@ -131,8 +123,8 @@ class ModalitySupport:
 class ModelCapabilities:
     """Passive capabilities for one (model, endpoint, api, role).
 
-    Tri-state fields preserve explicit False vs None (unknown). Unknown stays
-    unavailable with zero inference probes.
+    Tri-state fields distinguish refusal from missing evidence. An actual
+    request may try an unknown feature without paying for a separate probe.
     """
 
     input: ModalitySupport = ModalitySupport()
@@ -291,28 +283,27 @@ SETTINGS = (
             unset_means="none set"),
     # The model a call goes to when the session's own fails past its
     # retries (a server down): that turn goes on with it, the next turn
-    # tries the session's own again; a judge on the failing model asks it
-    # too. None: a failed call ends the turn
+    # tries the session's own again. Without a fallback, a failed call ends the turn.
     Setting("fallback_model", "Default", "Fallback model", None, "model",
             unset_means="none"),
     # The agent's own calls only; the consent check stays on the API's
     # default
-    Setting("thinking_effort", "Default", "Thinking effort", MODEL_DEFAULT_EFFORT,
-            "choice", choices=THINKING_EFFORTS, needs=THINKING_EFFORT_NEEDS,
-            runs_on="model", aliases=("effort",), switchable=True,
+    Setting("thinking_effort", "Default", "Thinking effort", "default",
+            "effort", runs_on="model", aliases=("effort",), switchable=True,
+            none_means_default=True,
             model_visible=True),
-    # Utility capability routing under Same-Provider Default.
+    # Utility capability routing under Auto.
     Setting("stt_service", "Default", "Speech-to-text service",
-            SERVICE_CURRENT_SERVER, "service", choices=SERVICE_CHOICES,
+            SERVICE_AUTO, "service", choices=SERVICE_CHOICES,
             switchable=True, none_means_default=True),
     Setting("tts_service", "Default", "Text-to-speech service",
-            SERVICE_CURRENT_SERVER, "service", choices=SERVICE_CHOICES,
+            SERVICE_AUTO, "service", choices=SERVICE_CHOICES,
             switchable=True, none_means_default=True),
     Setting("image_service", "Default", "Image generation service",
-            SERVICE_CURRENT_SERVER, "service", choices=SERVICE_CHOICES,
+            SERVICE_AUTO, "service", choices=SERVICE_CHOICES,
             switchable=True, none_means_default=True),
     Setting("video_service", "Default", "Video generation service",
-            SERVICE_CURRENT_SERVER, "service", choices=SERVICE_CHOICES,
+            SERVICE_AUTO, "service", choices=SERVICE_CHOICES,
             switchable=True, none_means_default=True),
     # Silence, not the whole call: before the first token and between
     # tokens, a server's progress through the prompt counting as life where

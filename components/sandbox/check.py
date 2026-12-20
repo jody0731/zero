@@ -5,6 +5,9 @@ reaches the model and the user with its known cause.
 """
 
 import shutil
+import sys
+
+import operating_system
 import subprocess
 import tempfile
 import threading
@@ -17,21 +20,6 @@ from components.sandbox.sandbox import Sandbox, SandboxError
 # is asked again, rather than every failed command running one
 CHECK_SECONDS = 10
 CHECK_KEPT_SECONDS = 60
-# What bwrap prints before its own errors, as against the command's
-BWRAP_SAYS = "bwrap: "
-# The causes known from what bwrap says: words in its message → the cause
-USER_NAMESPACES = (
-    "user namespaces, which bwrap needs, are restricted on this machine "
-    "(Ubuntu 23.10 and later restrict them through AppArmor; ZERO's README "
-    "shows how to lift it)"
-)
-CAUSES = (
-    (("uid map", "new namespace", "namespace failed", "RTM_NEWADDR"),
-     USER_NAMESPACES),
-    (("Can't mount proc",),
-     "the system won't let bwrap mount /proc, as in a container without the "
-     "rights to"),
-)
 # What a command's result gets when bwrap itself couldn't start it and the
 # check finds why (shell/tool.py)
 CANT_START = ("(The sandbox can't start on this machine: {why}. `zero doctor` "
@@ -41,33 +29,41 @@ CHECKING = threading.Lock()
 LAST = {"at": None, "found": None}
 
 
+def shell_status(values, verify):
+    workspace = values.get("workspace")
+    if workspace and not Path(workspace).is_dir():
+        return False, "Workspace missing"
+    host = operating_system.probe()
+    if host.sandbox.unavailable(values.get("mode"), values.get("network")):
+        return False, "Check process isolation"
+    try:
+        if not operating_system.InteractiveTerminal.available(verify=verify):
+            return False, "Check the terminal shell"
+    except (ImportError, KeyError, OSError):
+        return False, "Terminal unavailable"
+    if verify and check_sandbox():
+        return False, "Confined command failed"
+    return True, f"{host.shell} · {host.sandbox.engine} · PTY"
+
+
 def check_sandbox():
     """None when a command runs in the sandbox here; else what is wrong, in a
     sentence, with the known cause where there is one."""
     workspace = Path(tempfile.mkdtemp(prefix="zero-check-"))
     try:
-        box = Sandbox(workspace, no_changes=True)
+        capabilities = operating_system.probe().sandbox
+        if not capabilities.modes:
+            return capabilities.problem
+        offline = capabilities.blocks_network
+        box = Sandbox(workspace.resolve(), no_changes=offline, read_only=True, allow_network=not offline)
         try:
-            argv = box.command(["true"])
+            done = box.run([sys.executable, "-I", "-B", "-c", "pass"], text=True, timeout=CHECK_SECONDS)
         except SandboxError as error:
             return str(error)
-        tries = 0
-        while True:
-            tries += 1
-            try:
-                done = subprocess.run(
-                    argv, env=box.env(), cwd=workspace,
-                    stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                    timeout=CHECK_SECONDS,
-                )
-            except subprocess.TimeoutExpired:
-                return f"a command in it didn't end in {CHECK_SECONDS} s"
-            except OSError as error:
-                return f"bwrap didn't run: {error}"
-            # A path to cover gone since the look says nothing of the machine
-            if not box.start_again(tries, done.returncode, done.stderr):
-                break
-            argv = box.command(["true"])
+        except subprocess.TimeoutExpired:
+            return f"a command in it didn't end in {CHECK_SECONDS} s"
+        except OSError as error:
+            return f"{capabilities.engine} could not start: {error}"
         if done.returncode == 0:
             return None
         said = (done.stderr + done.stdout).strip().splitlines()
@@ -77,18 +73,11 @@ def check_sandbox():
 
 
 def cause_of(message):
-    """bwrap's message, with its known cause after it."""
-    message = message.removeprefix(BWRAP_SAYS).strip()
-    for words, cause in CAUSES:
-        if any(word in message for word in words):
-            return f"bwrap says {message!r}: {cause}"
-    return f"bwrap says {message!r}"
+    return operating_system.native("sandbox").cause_of(message)
 
 
 def failed_to_start(exit_code, output_head):
-    """Whether a sandboxed command's result is bwrap's own failure to start
-    it, not the command's: bwrap's exit code 1 and its message first."""
-    return exit_code == 1 and output_head.startswith(BWRAP_SAYS)
+    return operating_system.native("sandbox").failed_to_start(exit_code, output_head)
 
 
 def why_it_cant_start(now=None):

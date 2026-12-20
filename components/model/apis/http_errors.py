@@ -2,7 +2,7 @@
 
 from http import HTTPStatus
 
-from core.llm import error_body_fields, safe_error_text
+from core.llm import error_body_fields, clean_error_text
 
 
 def json_body(response):
@@ -14,14 +14,14 @@ def json_body(response):
     return body if isinstance(body, (dict, list)) else None
 
 
-def error_detail(body, *, key=None):
-    """Render the named fields after redacting each one."""
+def error_detail(body):
+    """Render the named fields with whitespace normalized."""
     code, message = error_body_fields(body)
-    fields = (safe_error_text(code, key), safe_error_text(message, key))
-    return safe_error_text(" · ".join(field for field in fields if field))
+    fields = (clean_error_text(code), clean_error_text(message))
+    return clean_error_text(" · ".join(field for field in fields if field))
 
 
-def status_error_text(status, redirect, *, body=None, key=None):
+def status_error_text(status, redirect, *, body=None):
     if 300 <= status < 400:
         return f"HTTP {status}. {redirect}"
     try:
@@ -29,11 +29,11 @@ def status_error_text(status, redirect, *, body=None, key=None):
     except ValueError:
         reason = "unexpected status"
     text = f"HTTP {status} ({reason})."
-    detail = error_detail(body, key=key)
+    detail = error_detail(body)
     return f"{text} {detail}" if detail else text
 
 
-def response_error_text(response, redirect, *, key=None):
+def response_error_text(response, redirect):
     status = response.status_code
     body = None if 300 <= status < 400 else json_body(response)
-    return status_error_text(status, redirect, body=body, key=key)
+    return status_error_text(status, redirect, body=body)

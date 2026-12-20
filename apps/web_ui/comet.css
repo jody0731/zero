@@ -1,0 +1,37 @@
+:root { --ring-head: #c92e26; --ring-tail: #ecebea; }
+:root[data-theme="dark"] { --ring-head: #ff6157; --ring-tail: #303132; }
+
+/* One clockwise revolution in 16 steps. Start each dot partway through
+   its fade so the very first frame also forms a complete comet. */
+.dot-ring circle:nth-child(1) { --age: 0; }
+.dot-ring circle:nth-child(2) { --age: 15; }
+.dot-ring circle:nth-child(3) { --age: 14; }
+.dot-ring circle:nth-child(4) { --age: 13; }
+.dot-ring circle:nth-child(5) { --age: 12; }
+.dot-ring circle:nth-child(6) { --age: 11; }
+.dot-ring circle:nth-child(7) { --age: 10; }
+.dot-ring circle:nth-child(8) { --age: 9; }
+.dot-ring circle:nth-child(9) { --age: 8; }
+.dot-ring circle:nth-child(10) { --age: 7; }
+.dot-ring circle:nth-child(11) { --age: 6; }
+.dot-ring circle:nth-child(12) { --age: 5; }
+.dot-ring circle:nth-child(13) { --age: 4; }
+.dot-ring circle:nth-child(14) { --age: 3; }
+.dot-ring circle:nth-child(15) { --age: 2; }
+.dot-ring circle:nth-child(16) { --age: 1; }
+.dot-ring circle {
+  fill: color-mix(in srgb, var(--ring-tail) calc(var(--age) * 100% / 15), var(--ring-head));
+  animation: dot-chase 1.6s linear infinite;
+  animation-delay: calc(var(--age) * -100ms);
+}
+.turn-progress.waiting .dot-ring circle,
+:root[data-logo-motion="off"] .dot-ring circle { animation: none; }
+@media (prefers-reduced-motion: reduce) {
+  /* Standalone artwork follows the reader's preference. The app has
+     its own control for this color change, separate from window motion. */
+  :root:not([data-logo-motion="on"]) .dot-ring circle { animation: none; }
+}
+@keyframes dot-chase {
+  0%, 100% { fill: var(--ring-head); }
+  93.75% { fill: var(--ring-tail); }
+}

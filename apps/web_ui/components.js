@@ -4,8 +4,9 @@ export const SLOTS = [
   "ask",
   "entry",
   "toolAction",
-  "details",
+  "panel",
   "settings",
+  "account",
   "sessionBadge",
   "command",
   "composer",
@@ -15,8 +16,9 @@ export function createRegistry() {
   const asks = new Map();
   const entries = new Map();
   const toolActions = [];
-  const detailsSections = [];
+  const panels = new Map();
   const settingsTabs = new Map();
+  const accounts = new Map();
   const sessionBadges = [];
   const commands = new Map();
   const composers = [];
@@ -31,11 +33,22 @@ export function createRegistry() {
     registerToolAction(fn) {
       toolActions.push(fn);
     },
-    registerDetails(fn) {
-      detailsSections.push(fn);
+    registerPanel(panel) {
+      if (!panel || !/^[a-z][a-z0-9-]*$/.test(panel.id || "") || !panel.label
+          || typeof panel.render !== "function" || typeof panel.supportsStage !== "boolean") {
+        throw new TypeError("A panel needs an id, label, render function and stage availability.");
+      }
+      if (panels.has(panel.id)) throw new Error("Duplicate panel " + panel.id);
+      panels.set(panel.id, panel);
     },
     registerSettings(tabName, render) {
       settingsTabs.set(tabName, render);
+    },
+    registerAccount(owner, provider) {
+      accounts.set(owner, provider);
+    },
+    getAccount(owner) {
+      return accounts.get(owner);
     },
     registerSessionBadge(fn) {
       sessionBadges.push(fn);
@@ -55,8 +68,8 @@ export function createRegistry() {
     toolActions() {
       return [...toolActions];
     },
-    detailsSections() {
-      return [...detailsSections];
+    panels() {
+      return [...panels.values()].sort((a, b) => (a.order ?? 100) - (b.order ?? 100));
     },
     settingsTabs() {
       return [...settingsTabs.keys()];
@@ -77,7 +90,7 @@ export function createRegistry() {
       asks.clear();
       entries.clear();
       toolActions.length = 0;
-      detailsSections.length = 0;
+      panels.clear();
       settingsTabs.clear();
       sessionBadges.length = 0;
       commands.clear();
@@ -95,8 +108,9 @@ export function createHost(base = {}, targetRegistry = registry) {
     ask: (kind, render) => targetRegistry.registerAsk(kind, render),
     entry: (type, render) => targetRegistry.registerEntry(type, render),
     toolAction: (fn) => targetRegistry.registerToolAction(fn),
-    details: (fn) => targetRegistry.registerDetails(fn),
+    registerPanel: (panel) => targetRegistry.registerPanel(panel),
     settings: (tabName, render) => targetRegistry.registerSettings(tabName, render),
+    account: (owner, provider) => targetRegistry.registerAccount(owner, provider),
     sessionBadge: (fn) => targetRegistry.registerSessionBadge(fn),
     command: (name, handler) => targetRegistry.registerCommand(name, handler),
     composer: (fn) => targetRegistry.registerComposer(fn),
@@ -133,16 +147,16 @@ export async function loadComponents(host, opts = {}) {
     failed.push({ name: "manifest", error: String(error?.message || error) });
     return { loaded, failed };
   }
-  for (const item of items) {
-    const name = item?.name || "unknown";
+  // Fetch modules together, then register in manifest order even if one fails.
+  const modules = await Promise.allSettled(items.map(async item => {
+    if (item.style) attachStyle(item.style);
+    return item.module ? importModule(item.module) : null;
+  }));
+  for (const [index, result] of modules.entries()) {
+    const name = items[index]?.name || "unknown";
     try {
-      if (item.style) attachStyle(item.style);
-      if (item.module) {
-        const mod = await importModule(item.module);
-        if (typeof mod?.register === "function") {
-          await mod.register(host);
-        }
-      }
+      if (result.status === "rejected") throw result.reason;
+      if (typeof result.value?.register === "function") await result.value.register(host);
       loaded.push(name);
     } catch (error) {
       failed.push({ name, error: String(error?.message || error) });

@@ -1,0 +1,25 @@
+{
+  "message_extensions": {
+    "session/read": {
+      "fields": {
+        "include_usage": {
+          "type": "boolean",
+          "description": "Include this session's total weighted tokens and billed dollars."
+        }
+      },
+      "reply": {
+        "session_usage": {
+          "type": "object",
+          "properties": {
+            "weighted_tokens": { "type": "number" },
+            "dollars": { "type": ["number", "null"] },
+            "summary": { "type": "string" },
+            "elapsed_seconds": { "type": "number" }
+          },
+          "required": ["weighted_tokens", "dollars", "summary", "elapsed_seconds"],
+          "additionalProperties": false
+        }
+      }
+    }
+  }
+}

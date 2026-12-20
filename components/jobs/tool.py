@@ -7,7 +7,10 @@ row, its notices, its check-ins) belongs to the server that hands a session its
 everything in the foreground.
 """
 
+import time
+
 from core import tools
+from components.jobs.prompts import PROMPTS
 from core.tools import tool
 
 # A job's messages to its session: notices, not the user's words; the
@@ -16,7 +19,7 @@ from core.tools import tool
 SOURCE = "job"
 NOTICE_SENDERS = {SOURCE: "a background job"}
 
-# A job with no estimate checks in first after this, then each time it has run
+# A job checks in first after this, then each time it has run
 # as long again
 FIRST_CHECKIN = 30 * 60
 
@@ -26,7 +29,6 @@ NOT_HERE = "Background jobs aren't available in this session."
 def minutes(seconds):
     if seconds < 60:
         return f"{int(seconds)} s"
-    # Rounded, so an estimate of 10 minutes just begun reads as 10, not 9
     whole = round(seconds / 60)
     if whole < 120:
         return f"{whole} min"
@@ -57,12 +59,6 @@ def moved_status(id, timeout):
 def state_text(row, now):
     if row["state"] == "running":
         text = f"running {minutes(now - row['started_at'])}"
-        if row["due_at"] is not None:
-            left = row["due_at"] - now
-            if left >= 0:
-                text += f", expected to end in about {minutes(left)}"
-            else:
-                text += f", {minutes(-left)} past its estimate"
         return text
     took = minutes((row["ended_at"] or now) - row["started_at"])
     if row["state"] == "ended":
@@ -106,10 +102,7 @@ def lost_notice(row, last, now, crashed):
 
 def checkin_notice(row, last, now):
     ran = minutes(now - row["started_at"])
-    if row["due_at"] is None:
-        where = f"has run {ran} with no estimate"
-    else:
-        where = f"has run {ran} and is past its estimate"
+    where = f"has run {ran}"
     summary = (
         f"Check-in: background job {row['id']} {where}; it is still running. "
         f"Command: `{row['command']}`."
@@ -118,37 +111,25 @@ def checkin_notice(row, last, now):
 
 
 def job_summary(args):
-    """A call as an ask and the judge show it (on the raw arguments a stop of
-    the model's own job looked like any job's)."""
+    """Summarize the job named by the call and the action it takes."""
     if args.get("id") is None:
         return "job: list this session's jobs"
     if args.get("stop") is True:
         return f"job {args['id']}: stop"
-    text = f"job {args['id']}: look"
-    if args.get("expect_minutes") is not None:
-        text += f", new estimate {args['expect_minutes']:g} min"
-    return text
+    if seconds := args.get("wait_seconds"):
+        return f"job {args['id']}: wait up to {seconds} s"
+    return f"job {args['id']}: look"
 
 
-# What a background job is for, beside the other means in the system message
-# (prompt/instructions.py, MEANS_FACTS); how one starts, by the tool and
-# argument declaring "starts_job_argument" in its "jobs" metadata
-MEANS = (
-    "a background job{started}: a command that takes long. It runs with no "
-    "call to your model while you go on. You manage its lifetime as the task "
-    "changes, including stopping work that is no longer useful."
-)
-MEANS_STARTED = " ({tool}'s `{argument}`)"
-DESCRIPTION = (
-    "Background jobs{started}, or moved there after its timeout. With no id: "
-    "list this session's jobs. With an id: its state and its output since you "
-    "last looked. `stop`: stop it. Managing these jobs includes stopping work "
-    "whose purpose is finished, obsolete or replaced; still-useful work can "
-    "continue across turns. A changed plan or finished answer does not stop "
-    "a running job. `expect_minutes`: a new estimate of how long it still "
-    "needs, from now."
-)
-STARTED = " started with {tool}'s `{argument}`"
+def check(args):
+    seconds = args.get("wait_seconds", 0)
+    if type(seconds) not in (float, int) or not 0 <= seconds <= 3600:
+        return "wait_seconds must be between 0 and 3600."
+    if seconds and (not args.get("id") or args.get("stop")):
+        return "Waiting needs a job id and stop=false."
+
+
+MEANS_STARTED = " (`{tool}` with `{argument}`)"
 
 
 def started_with(text, context=None):
@@ -166,31 +147,22 @@ def means(context):
     jobs; None where it hasn't."""
     if context.get("jobs") is None:
         return None
-    return MEANS.format(started=started_with(MEANS_STARTED, context))
-
-
-def describe(limits, context=None):
-    """The job tool's description, naming what starts a job."""
-    return DESCRIPTION.format(started=started_with(STARTED, context))
+    return PROMPTS.text("means", started=started_with(MEANS_STARTED, context))
 
 
 @tool(
-    describe,
-    optional=("id", "stop", "expect_minutes"),
+    PROMPTS,
+    injected=('jobs',),
     summary=job_summary,
-    # A running job's output: the same call looks again
+    validate=check,
     traits=("changing",),
     metadata={
-        # Only a stop changes anything; a new estimate is the job's own note
         "permissions": {"needs_permission": lambda args: args.get("stop") is True},
         # A means only where the session has a server for jobs
         "prompt": {"means": means},
     },
-    id=("string", "The job's id, e.g. job-3f9a2c"),
-    stop=("boolean", "Stop the job"),
-    expect_minutes=("number", "A new estimate, in minutes from now"),
 )
-def job(id=None, stop=False, expect_minutes=None, jobs=None):
+def job(id: str = None, stop: bool = False, wait_seconds: float = 0, jobs=None):
     """`jobs`: the session's jobs, from its server; None means there are none.
     The output since the last look comes whole: past its share, the context
     component saves it to a file. `stop` is the model's argument: the turn's stop flag,
@@ -215,16 +187,20 @@ def job(id=None, stop=False, expect_minutes=None, jobs=None):
         return f"Unknown job {id}."
     if stop is True:
         if jobs.stop(id):
-            return f"Stopped {id}: its process group was sent SIGTERM, then SIGKILL."
-        return f"{id} wasn't running: {state_text(row, jobs.now())}."
+            return f"Stop requested for {id}."
+        current = jobs.row(id) or row
+        if current["state"] == "running":
+            return f"Stop pending for {id}."
+        return f"{id} wasn't running: {state_text(current, jobs.now())}."
+    if wait_seconds and row["state"] == "running":
+        return tools.Observation({"job_id": id, "deadline": time.time() + wait_seconds})
+    return read_output(jobs, row)
+
+
+def read_output(jobs, row, *, claims=None):
+    id = row["id"]
     lines = []
-    if expect_minutes is not None:
-        if not isinstance(expect_minutes, (int, float)) or expect_minutes <= 0:
-            return "Error: expect_minutes must be a positive number."
-        jobs.set_estimate(id, float(expect_minutes))
-        lines.append(f"New estimate: about {minutes(expect_minutes * 60)} from now.")
-        row = jobs.row(id)
-    text, dropped = jobs.look(id)
+    text, dropped = jobs.look(row, claims=claims)
     lines.append(f"{id}: {state_text(row, jobs.now())}. Command: `{row['command']}`")
     if dropped:
         lines.append(

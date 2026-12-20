@@ -1,37 +1,16 @@
-"""`wait`: this turn held until a notice or a message from the user comes,
-or `minutes` pass.
+"""Observe committed events without holding a model or command open."""
 
-What comes for a running turn waits in the server's inbox for its next step
-(core/loop.py takes it in before each model call); the loop hands a call
-`steers`, which lists what waits, and `stop`, the turn's stop flag. The
-call returns as soon as the list is non-empty, saying only that something
-came: the next step reads it, as it reads anything that comes mid-turn.
-Nothing bounds `minutes`; the user's stop ends a held turn at once.
-"""
-
-import time
+from typing import Literal
 
 from core import attribution
-from core.control import Stopped
 from core.tools import tool
+from components.wait.prompts import PROMPTS
 
-DESCRIPTION = (
-    "Hold this turn until a notice or user message arrives or the time runs "
-    "out. There are no model calls while the turn is held. An arriving "
-    "message is read at the next step."
-)
-NOT_HERE = (
-    "Nothing reaches a running turn in this session, so there is nothing to "
-    "wait for."
-)
-CAME = "Held {took}: {what} came, read at the next step."
-NOTHING = "Held {took}: nothing came."
-# How often the inbox is looked at while a turn is held
-LOOK_SECONDS = 0.5
+
+NOT_HERE = "Waiting for events requires a server session."
 
 
 def held_text(seconds):
-    """How long a turn was held: "42 s", "2.5 min", "75 min"."""
     if seconds < 60:
         return f"{round(seconds)} s"
     if seconds < 600:
@@ -44,59 +23,46 @@ def counted(count, one):
 
 
 def came_text(steers):
-    """What came, by kind: "2 notices", "1 message from the user", or both."""
     notices = sum(attribution.is_notice(steer) for steer in steers)
     messages = len(steers) - notices
     parts = []
     if notices:
         parts.append(counted(notices, "notice"))
     if messages:
-        one = counted(messages, "message")
-        parts.append(f"{one} from the user")
+        parts.append(counted(messages, "message"))
     return " and ".join(parts)
 
 
-def check_minutes(args):
-    minutes = args.get("minutes")
-    if isinstance(minutes, bool) or not isinstance(minutes, (int, float)):
-        return "minutes is a number"
-    if minutes <= 0:
-        return "minutes is above 0"
-    return None
+def check(args):
+    seconds = args.get("wait_seconds", 50)
+    if type(seconds) not in (float, int) or not 0 <= seconds <= 3600:
+        return "wait_seconds must be between 0 and 3600."
+    if args.get("until") in ("quiet", "any_settled", "all_settled") and not args.get("agent_ids"):
+        return "This wait needs agent_ids."
+    if not args.get("board_id"):
+        if args.get("mentions"):
+            return "Mentions need a board_id."
+        if args.get("since_seq") and (
+            args.get("until") != "any_event" or len(args.get("agent_ids") or ()) != 1
+        ):
+            return "since_seq needs a board_id or one any_event target."
 
 
 @tool(
-    DESCRIPTION,
-    summary=lambda args: f"wait: up to {args.get('minutes')} min",
-    # Offered where a server carries the session: there notices reach a turn
+    PROMPTS,
+    injected=("session_wait",),
+    summary=lambda args: f"wait: up to {held_text(args.get('wait_seconds', 50))}",
     ready=lambda context: bool(context.get("on_a_server")),
-    validate=check_minutes,
-    # The same call made again waits again
+    validate=check,
     traits=("changing",),
     metadata={"permissions": {"needs_permission": lambda args: False}},
-    minutes=("number", "The longest it holds, in minutes"),
 )
-def wait(minutes, steers=None, stop=None):
-    """`steers()`: what has come for the running turn and waits for its next
-    step; `stop`: the turn's stop flag. Both from the loop, never the model."""
-    if steers is None:
+def wait(until: Literal["any_settled", "all_settled", "quiet", "any_event", "message"] = "message",
+         agent_ids: list = None, wait_seconds: float = 50, board_id: str = None,
+         since_seq: int = 0, mentions: list = None, session_wait=None):
+    if session_wait is None:
         return NOT_HERE
-    started = time.monotonic()
-    deadline = started + minutes * 60
-    while True:
-        found = steers()
-        now = time.monotonic()
-        if found:
-            return CAME.format(took=held_text(now - started), what=came_text(found))
-        if now >= deadline:
-            return NOTHING.format(took=held_text(now - started))
-        pause = min(LOOK_SECONDS, deadline - now)
-        if stop is None:
-            time.sleep(pause)
-        elif stop.wait(pause):
-            raise Stopped()
+    return session_wait(until, agent_ids, wait_seconds, board_id, since_seq, mentions)
 
 
-# What this component offers the model, in the order it reads them; the
-# assembly adds them to core's registry (core/tools.py, add)
 TOOLS = (wait,)

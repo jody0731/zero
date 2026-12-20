@@ -423,12 +423,7 @@ def _check_static_eligibility(descriptor, *, api_name, wire_role, capabilities):
             reason=f"not sent natively: this model does not support "
                    f"{modality} input",
         )
-    if raw_support is not True:
-        return AttachmentDecision(
-            (), descriptor, wire_role, modality, outcome="withheld",
-            reason=f"not sent natively: {modality} input support is unknown "
-                   "for this model",
-        )
+    # Missing provider metadata leaves the decision to the selected wire.
     allowed_roles = WIRE_ROLE_MODALITIES.get((api_name, wire_role), frozenset())
     if modality not in allowed_roles:
         return AttachmentDecision(
@@ -633,9 +628,9 @@ def request_hash(body):
     return sha256(raw.encode("utf-8")).hexdigest()
 
 
-def with_max_output_tokens(api_name, body, limit):
+def with_max_output_tokens(api_name, body, limit, *, supported=True):
     """Return a shallow copy of a prepared wire body with `limit` applied."""
-    if limit is None:
+    if limit is None or not supported:
         return body
     updated = dict(body)
     if api_name == "responses":

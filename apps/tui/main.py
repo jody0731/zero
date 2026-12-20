@@ -4,7 +4,7 @@ given, as it does server/main.py and apps/mcp/main.py, so the command line never
 loads the full screen, nor the full screen the command line.
 
 Usage:
-    zero [new] [-r] [--mode MODE] [--model NAME]
+    zero tui [new] [-r] [--mode MODE] [--network {off,on}] [--model NAME]
 """
 
 import argparse
@@ -21,10 +21,13 @@ if __name__ == "__main__":
         sys.path.insert(0, folder)
     else:
         sys.path[0] = folder
+    if (Path(folder).parent / "release.json").is_file():
+        from installation.install_folder import hold_engine
+        hold_engine()
 
 import settings  # noqa: E402
-from apps.tui import config  # noqa: E402
 from client import session_list  # noqa: E402
+from client.commands import network_flag
 from client.connection import Connection, NotRunning, ProtocolError  # noqa: E402
 from client.launcher import Hung, ensure_server  # noqa: E402
 from paths import Paths  # noqa: E402
@@ -35,7 +38,7 @@ MODES_HELP = "the mode the session starts in (/mode in zero lists them)"
 
 def parser():
     parser = argparse.ArgumentParser(
-        prog="zero", usage="zero [new] [-r] [--mode MODE] [--model NAME]",
+        prog="zero tui",
         description="ZERO's full screen: this folder's latest session, a new "
         "one (new) or the session list (-r).",
     )
@@ -44,21 +47,30 @@ def parser():
     parser.add_argument("-r", "--resume", dest="r", action="store_true",
                         help="open the session list")
     parser.add_argument("--mode", help=MODES_HELP)
+    network_flag(parser)
     parser.add_argument("--model", help="the model the session starts with")
+    parser.add_argument("--status", metavar="ROW", help="open a setting from zero status")
+    parser.add_argument("--session", help="the session to inspect")
     return parser
 
 
 def interactive(connection, args, workspace, older):
-    """Which session the full screen opens: at /, the last one the user
+    """Which session the full screen opens: at a volume root, the last one the user
     worked in; elsewhere that folder's latest, or a new one made on the first
     message. `zero new` a new one; `-r` the list."""
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise LookupError("zero needs a terminal; scripts use: zero -p [TEXT]")
     greeting = connection.hello()
-    defaults = {name: greeting.get(name)
-                for name in ("mode", "model", "modes", "default_model")}
+    defaults = {name: greeting.get(name) for name in (
+        "mode", "modes", "network", "networks", "model", "default_model",
+    )}
+    defaults["updates"] = "updates" in (greeting.get("features") or ()) and not greeting.get("development")
+    listed, _ = connection.settings()
+    defaults.update({row["name"]: row["value"] for row in listed if row["name"] == "queue_messages"})
     session, show_list = None, False
-    if not args.new:
+    if args.status or args.session:
+        session = args.session
+    elif not args.new:
         live = connection.sessions(archived=False)
         session, show_list = session_list.session_to_open(
             workspace, greeting.get("last_session"), live)
@@ -68,7 +80,8 @@ def interactive(connection, args, workspace, older):
 
     return run_full_screen(
         connection, workspace, session=session, mode=args.mode, model=args.model,
-        defaults=defaults, show_list=show_list, older=older,
+        defaults=defaults, show_list=show_list, older=older, network=args.network,
+        status_target=args.status,
     )
 
 
@@ -83,8 +96,6 @@ def main(argv=None):
         print(text, file=sys.stderr)
 
     try:
-        # The full screen's own settings under [tui], once
-        config.move()
         connection = Connection(paths, ensure=lambda: ensure_server(
             paths, report=report, kept_older=lambda: older_kept.append(True)))
         return interactive(

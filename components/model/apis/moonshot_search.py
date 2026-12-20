@@ -1,6 +1,8 @@
 """Moonshot's Search Basic API."""
 
+from components.model.apis.credentials import utility_api_key
 from components.model.apis.search import (
+    SearchError,
     SearchResponse,
     Source,
     bearer,
@@ -20,8 +22,7 @@ def endpoint(base_url):
 def search(service, query, count, seconds, transport, check):
     body = {"text_query": query, "limit": count}
     answer = post_json(
-        service.url, body, bearer(service.key), seconds, transport, check,
-        key=service.key,
+        service.url, body, bearer(utility_api_key(service, SearchError)), seconds, transport, check,
     )
     sources = [
         Source(

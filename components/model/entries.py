@@ -45,14 +45,18 @@ CONTINUATION_KINDS = (
 
 
 def provider_items(draft, route, keep_continuation):
-    if not keep_continuation:
-        return
     known = [kind for kind in CONTINUATION_KINDS
              if kind in draft.continuation_items]
     extra = sorted(kind for kind in draft.continuation_items
                    if kind not in CONTINUATION_KINDS)
     for kind in (*known, *extra):
         for _, fields in sorted(draft.continuation_items[kind].items()):
+            if not keep_continuation:
+                item = fields.get("item", {})
+                if not (draft.stream_state.get("keep_encrypted_reasoning")
+                        and kind == "response_item" and isinstance(item, Mapping)
+                        and item.get("type") == "reasoning" and item.get("encrypted_content")):
+                    continue
             yield entries.make("provider_item",
                                fields={"route": route, "kind": kind, **fields})
 

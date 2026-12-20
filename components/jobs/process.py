@@ -5,10 +5,8 @@ The shell runs its foreground commands with the same pump and stop
 (shell/), and clips their output as a job's look does.
 """
 
-import os
+import codecs
 import secrets
-import selectors
-import signal
 import subprocess
 import threading
 import time
@@ -16,12 +14,11 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from core.control import Stopped
+from operating_system import process_tree
 
 # The start and the end of a job's output are kept; the middle is dropped
 HEAD_BYTES = 8 << 20
 TAIL_BYTES = 8 << 20
-# After SIGTERM, how long a command gets to clean up before SIGKILL
-KILL_GRACE_SECONDS = 1.0
 DRAIN_SECONDS = 2.0
 
 
@@ -41,11 +38,16 @@ class Spawner:
         # One worker, and an idle worker never exits
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="spawner")
 
-    def popen(self, argv, **options):
-        return self.pool.submit(subprocess.Popen, argv, **options).result()
+    def spawn(self, start, spec):
+        return self.pool.submit(start, spec).result()
 
 
 SPAWNER = Spawner()
+
+
+# Readers open their own OutputFiles for a job. Serialize segment rollover
+# with snapshots of the same path without retaining a lock per past job.
+_output_locks = tuple(threading.Lock() for _ in range(64))
 
 
 class OutputFiles:
@@ -54,12 +56,16 @@ class OutputFiles:
     between is counted, never kept, so a runaway printer can't fill the disk."""
 
     def __init__(self, base, head=HEAD_BYTES, tail=TAIL_BYTES):
-        self.transform = None
         self.base = Path(base)
         self.head, self.tail = head, tail
         self.base.parent.mkdir(parents=True, exist_ok=True)
         self.start_file = self.base.with_suffix(".out")
         self.start_file.touch()
+        self.lock = _output_locks[hash(self.base) % len(_output_locks)]
+        with self.lock:
+            self._locate()
+
+    def _locate(self):
         tails = self.tails()
         self.current = tails[-1] if tails else None
         if self.current is None:
@@ -77,10 +83,12 @@ class OutputFiles:
 
     def add(self, data, final=False):
         """The pump's sink (read_output); `final` changes nothing."""
-        if self.transform is not None:
-            data = self.transform(data, final=final)
         if not data:
             return
+        with self.lock:
+            self._append(data)
+
+    def _append(self, data):
         room = self.head - self.size
         if room > 0:
             with open(self.start_file, "ab") as out:
@@ -101,17 +109,51 @@ class OutputFiles:
             self.size += min(take, len(data))
             data = data[take:]
 
+    def recent(self, limit):
+        """A contiguous tail for a human observer. Rotation may retire an older piece."""
+        with self.lock:
+            return self._recent(limit)
+
+    def _recent(self, limit):
+        position = self.size
+        start = max(0, position - limit)
+        chunks = []
+        for file in [*reversed(self.tails()), self.start_file]:
+            offset = 0 if file == self.start_file else self.offset(file)
+            if offset >= position:
+                continue
+            first = max(offset, start)
+            try:
+                with file.open("rb") as stream:
+                    stream.seek(first - offset)
+                    chunk = stream.read(position - first)
+            except FileNotFoundError:
+                break
+            if len(chunk) < position - first:
+                break
+            chunks.append(chunk)
+            position = first
+            if first <= start:
+                break
+        return b"".join(reversed(chunks)).decode("utf-8", errors="replace"), position
+
     def read(self, start):
         """The kept output from byte `start` on, and how much of it was dropped."""
-        text, dropped, _ = self.read_through(start)
+        text, dropped, _ = self.read_through(start, final=True)
         return text, dropped
 
-    def read_through(self, start):
-        """As `read`, with the byte it read up to: the pump may write on
-        while this reads, past the size this was made with, and the next read
-        starts where this one ended, not where the size said."""
-        pieces = [(0, self.start_file.read_bytes())]
-        pieces += [(self.offset(p), p.read_bytes()) for p in self.tails()]
+    def read_through(self, start, *, final=False):
+        """Retain an incomplete UTF-8 suffix at the cursor until more bytes arrive."""
+        with self.lock:
+            pieces = [(0, self.start_file.read_bytes())]
+            for path in self.tails():
+                try:
+                    pieces.append((self.offset(path), path.read_bytes()))
+                except FileNotFoundError:
+                    # Another process may have retired a tail during enumeration.
+                    # Its gap ends at the next retained offset.
+                    continue
+        chunks = []
         out = bytearray()
         position = start
         dropped = 0
@@ -120,13 +162,15 @@ class OutputFiles:
             if end <= position:
                 continue
             if offset > position:
+                chunks.append(out.decode("utf-8", errors="replace"))
+                out.clear()
                 dropped += offset - position
                 position = offset
             out += data[position - offset:]
             position = end
-        dropped += max(0, self.size - position)
-        return out.decode("utf-8", errors="replace"), dropped, max(position,
-                                                                   start)
+        text, used = codecs.utf_8_decode(out, "replace", final)
+        chunks.append(text)
+        return "".join(chunks), dropped, position - (len(out) - used)
 
 
 class Job:
@@ -140,8 +184,11 @@ class Job:
         self.proc = proc
         self.files = files
         self.on_end = on_end
+        self.state_lock = threading.Lock()
         self.stop_flag = threading.Event()
+        self.done = threading.Event()
         self.stopped_by = None
+        self.output_error = None
         self.thread = threading.Thread(target=self.run, name=id, daemon=True)
 
     def start(self):
@@ -149,51 +196,60 @@ class Job:
 
     def run(self):
         try:
-            read_output(self.proc, self.files, stop=self.stop_flag)
-        except Stopped:
-            stop_group(self.proc)
-            drain(self.proc, self.files)
-        finally:
+            try:
+                read_output(self.proc, self.files, stop=self.stop_flag, reap=False)
+            except Stopped:
+                process_tree.stop_group(self.proc)
+                drain(self.proc, self.files)
+            else:
+                # Keep the leader pinned until detached group members have exited.
+                if process_tree.has_children(self.proc.pid):
+                    process_tree.stop_group(self.proc)
+            code = self.proc.wait()
             self.proc.stdout.close()
-        code = self.proc.wait()
+        except BaseException as error:
+            self.output_error = str(error) or type(error).__name__
+            stop_and_close(self.proc)
+            code = self.proc.returncode or 1
+        with self.state_lock:
+            self.done.set()
         self.on_end(self, code)
 
-    def stop(self, by):
-        """Ask the pump to end the process group; True if it was still running."""
-        if self.stop_flag.is_set() or self.proc.poll() is not None:
-            return False
-        self.stopped_by = by
-        self.stop_flag.set()
+    def stop(self, by, *, before_signal=None):
+        """Claim the stop before completion and keep persistence outside the lock."""
+        with self.state_lock:
+            if self.stopped_by is not None or self.done.is_set():
+                return False
+            self.stopped_by = by
+        try:
+            if before_signal is not None:
+                before_signal(self)
+        finally:
+            self.stop_flag.set()
         return True
 
 
-def read_output(proc, output, timeout=None, stop=None):
+def read_output(proc, output, timeout=None, stop=None, *, reap=True):
     """Drain stdout in chunks, including pipes held open by child processes."""
     deadline = None if timeout is None else time.monotonic() + timeout
-    with selectors.DefaultSelector() as selector:
-        selector.register(proc.stdout, selectors.EVENT_READ)
-        while True:
-            if stop is not None and stop.is_set():
-                raise Stopped()
-            remaining = None if deadline is None else deadline - time.monotonic()
-            if remaining is not None and remaining <= 0:
-                raise subprocess.TimeoutExpired(proc.args, timeout)
-            interval = 0.2 if remaining is None else min(0.2, remaining)
-            if not selector.select(interval):
-                continue
-            data = os.read(proc.stdout.fileno(), 65536)
-            if not data:
-                break
-            output.add(data)
-    output.add(b"", final=True)
-    while proc.poll() is None:
+    def interval():
         if stop is not None and stop.is_set():
             raise Stopped()
         remaining = None if deadline is None else deadline - time.monotonic()
         if remaining is not None and remaining <= 0:
             raise subprocess.TimeoutExpired(proc.args, timeout)
+        return 0.2 if remaining is None else min(0.2, remaining)
+
+    for data in process_tree.read_chunks(proc, interval):
+        output.add(data)
+    output.add(b"", final=True)
+    if not reap:
+        process_tree.wait_leader(proc, interval)
+        return
+    while proc.poll() is None:
+        pause = interval()
         try:
-            proc.wait(timeout=0.2 if remaining is None else min(0.2, remaining))
+            proc.wait(timeout=pause)
         except subprocess.TimeoutExpired:
             continue
 
@@ -208,24 +264,15 @@ def drain(proc, output):
     return False
 
 
-def stop_group(proc):
-    """End a command's whole process group: SIGTERM, a short grace, then SIGKILL.
-
-    The grace lets commands clean up (temp files, locks), as Codex and DSH do.
-    """
+def stop_and_close(proc):
+    """Reap the group and release its pipe if ownership could not transfer."""
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
-    except ProcessLookupError:
-        return
-    try:
-        proc.wait(timeout=KILL_GRACE_SECONDS)
-    except subprocess.TimeoutExpired:
-        pass
-    # Children may outlive bash itself, so kill whatever is left in the group
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
+        if proc.returncode is None:
+            process_tree.stop_group(proc)
+        proc.wait()
+    finally:
+        if proc.stdout is not None:
+            proc.stdout.close()
 
 
 def clip(text, limit):

@@ -18,10 +18,15 @@ had. Either way it's kept in `errors` for the log.
 """
 
 import traceback
+from dataclasses import dataclass
+
+from core.entries import Entry
+from core.llm import model_errors, QuotaExhausted
 
 # compaction_asked: a compaction asked for between turns (the user's), done
 # by the hook that keeps the context
-WATCH = {"turn_start", "after_model", "after_tool", "turn_end", "compaction_asked"}
+WATCH = {"turn_start", "after_model", "after_tool", "turn_parked", "turn_end",
+         "compaction_asked"}
 # switched: what a session runs with after the user changed it between
 # turns, told to the model in a note; resumed: what the restart note adds,
 # when a turn cut off by a stopped server goes on; interrupted: what the
@@ -29,6 +34,8 @@ WATCH = {"turn_start", "after_model", "after_tool", "turn_end", "compaction_aske
 # rewound: what the note of a rewind adds of the part it leaves behind (the
 # files written there, the jobs started there that still run)
 COLLECT = {"system_prompt", "switched", "resumed", "interrupted", "rewound"}
+COLLECT_ITEMS = {"compaction_carry_candidates", "deferred_sources"}
+COLLECT_ENTRIES = {"compaction_carry", "turn_input_entries"}
 DECIDE = {"before_model", "before_model_request", "model_error", "before_tool",
           "approve", "step_end"}
 # tool_result: a call's result before it is logged; notice: a notice's text
@@ -38,7 +45,13 @@ DECIDE = {"before_model", "before_model_request", "model_error", "before_tool",
 PIPE = {"tool_result", "notice", "assistant_entry"}
 # allows_side_by_side: veto parallel execution of a side_by_side tool call
 VETO = {"allows_side_by_side"}
-EVENTS = WATCH | COLLECT | DECIDE | PIPE | VETO
+EVENTS = WATCH | COLLECT | COLLECT_ITEMS | COLLECT_ENTRIES | DECIDE | PIPE | VETO
+
+
+@dataclass(frozen=True, slots=True)
+class CarryCandidate:
+    name: str
+    description: str
 
 
 class Hook:
@@ -66,7 +79,7 @@ class Stop:
 class Park:
     """Don't run this tool call yet: the turn waits on disk for the user's reply
    . `why` is what the user is shown; `about`, what the ask is about, a
-    statement; `reason`, the judge's own, over the call's."""
+    statement; `reason` can override the one in the call."""
 
     def __init__(self, why, about=None, reason=None):
         self.why = why
@@ -77,10 +90,11 @@ class Park:
 class Question(Park):
     """A question's answer is data, never permission to execute a call."""
 
-    def __init__(self, text, labels, kind="question"):
+    def __init__(self, text, labels, kind="question", *, storage_notice=None):
         super().__init__(text)
         self.labels = labels
         self.kind = kind
+        self.storage_notice = storage_notice
 
 
 class ModelAsk(Park):
@@ -124,7 +138,11 @@ class HookRunner:
                 continue
             try:
                 yield hook, method(*args), None
+            except QuotaExhausted:
+                raise
             except Exception as e:
+                if name == "before_model_request" and isinstance(e, model_errors()):
+                    raise
                 where = f"{hook!r}.{name}"
                 self.errors.append({"where": where, "error": traceback.format_exc()})
                 print(f"(warning: {where} crashed: {type(e).__name__}: {e})")
@@ -138,6 +156,18 @@ class HookRunner:
     def collect(self, name, *args):
         assert name in COLLECT, name
         return "".join(text for _, text, _ in self._each(name, *args) if text)
+
+    def collect_items(self, event, *args) -> tuple:
+        assert event in COLLECT_ITEMS, event
+        return self._collect_values(event, *args)
+
+    def collect_entries(self, event, *args) -> tuple[Entry, ...]:
+        assert event in COLLECT_ENTRIES, event
+        return self._collect_values(event, *args)
+
+    def _collect_values(self, event, *args):
+        return tuple(item for _, items, _ in self._each(event, *args)
+                     for item in (items or ()))
 
     def pipe(self, name, value, *args):
         """`value` handed through every hook that joins `name`, in profile

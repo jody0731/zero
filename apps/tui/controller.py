@@ -13,9 +13,10 @@ import shlex
 import time
 from pathlib import Path
 
+import settings
 from apps.tui import keybindings
 from client import render
-from client.session_list import short_path
+from client.session_list import short_path, workspace_root
 from client.session_state import SessionState
 from client.commands import COMMANDS, INIT
 
@@ -24,42 +25,96 @@ LEAVE = ("exit", "quit", "/bye")
 WAITING = "Nothing is running: a question is waiting. Answer it, or type a message."
 # How long after the last keystroke an ask's box may take the input's place
 BOX_DELAY_SECONDS = 1.0
-# What /init sends: the user's own request, so each change it leads to is
-# asked about as any other
-HELP = """Sending: a new turn, or a steer while one runs; a \\ just before the
-send key starts a new line too. A follow-up waits for the answer. /mode, /model
-and /cd change the session from its next turn; /settings sets this session, what
-new sessions start with, the theme and these keybindings, and in Advanced the
-judge and the limits. Scrolling to the top brings earlier records. Click a command to
-unfold it; drag over text and Ctrl+C copies it (Shift+drag: the terminal's own
-selection); Ctrl+V pastes, Ctrl+A selects the input. The mouse wheel scrolls.
-Leaving, turns and jobs go on. Esc leaves a view."""
 
 
-def help_text(overrides=None):
-    """The help view: what sending means, the keys as the user has them, and
-    the commands."""
+def help_topics(overrides=None):
+    """The current shortcuts and command catalog, next to the workbench guide."""
     bound = keybindings.current_keys(overrides)
-    width = max(len(keybindings.shown(k)) for k in bound.values())
-    lines = [HELP, "", "Keys:"]
-    for id, now in bound.items():
-        what = keybindings.ACTIONS[id].what
-        lines.append(f"  {keybindings.shown(now):<{width}}  {what}")
-    lines += ["", "Commands:"]
-    lines += [f"  {command:<11} {what}" for command, what in COMMANDS.items()]
-    return "\n".join(lines)
+    return {
+        "Guide": (
+            ("Send or steer",
+             "Send a message to start a turn or steer the active one. "
+             "A follow-up waits for the answer. Turn on Queue messages in Settings → Defaults "
+             "to wait every time. A backslash just before the send key starts a new line."),
+            ("Sessions",
+             "Switch sessions to move between conversations. Your draft stays with its session "
+             "in this window. Turns and background jobs continue when you close the terminal."),
+            ("Inspect work",
+             "Open /agents for this session’s tree, /boards for shared posts and /jobs for task output. "
+             "Use 1, 2 and 3 to switch."),
+            ("Review",
+             "Scroll up for earlier messages. Click a command to open its output. "
+             "Select text to copy it. PgUp and PgDn scroll long approval details."),
+            ("Settings",
+             "/mode, /model and /cd take effect next turn. /settings has session and default "
+             "options, terminal appearance, model connections, key bindings and limits."),
+        ),
+        "Shortcuts": [(keybindings.shown(keys), keybindings.ACTIONS[key].what) for key, keys in bound.items()],
+        "Commands": list(COMMANDS.items()),
+    }
+
+
+def merge_attachments(*groups):
+    """Stage one copy of each attachment, keeping the first occurrence."""
+    staged = {}
+    for group in groups:
+        for item in group:
+            staged.setdefault(item["attachment_id"], item)
+    return list(staged.values())
+
+
+class ComposerSends:
+    """The outstanding sends of one composer and the drafts returned so far."""
+
+    def __init__(self):
+        self.pending_count = 0
+        self.submission_count = 0
+        self.restored = {}
+        # Only the normal requests thread reads or writes this flag.
+        self.creation_failed = False
+
+    def add(self, *, owns_text):
+        self.pending_count += 1
+        self.submission_count += 1
+        if owns_text:
+            self.restored.clear()
+        return self.submission_count
+
+    def restore(self, number, text, attachments, draft, staged):
+        # A full request queue can reject a later send before earlier ones return.
+        prior = [self.restored[key] for key in sorted(self.restored)]
+        prefix = "\n\n".join(words for words, _ in prior if words)
+        keeps_prefix = draft == prefix or draft.startswith(prefix + "\n\n")
+        if prefix and keeps_prefix:
+            draft = draft[len(prefix) + 2:]
+        staged_ids = {item["attachment_id"] for item in staged}
+        for key, (words, items) in self.restored.items():
+            self.restored[key] = (
+                words if keeps_prefix else "",
+                [item for item in items if item["attachment_id"] in staged_ids],
+            )
+        self.restored[number] = text, attachments
+        restored = [self.restored[key] for key in sorted(self.restored)]
+        texts = [words for words, _ in restored]
+        draft = "\n\n".join(filter(None, [*texts, draft]))
+        staged = merge_attachments(*(items for _, items in restored), staged)
+        return draft, staged
 
 
 class SessionInput(SessionState):
     """The session in view: what a line, Ctrl+C or Ctrl+D does there."""
 
     def __init__(self, connection, session=None, mode=None, model=None,
-                 workspace=None):
-        super().__init__(connection, session, mode, model, workspace)
+                 workspace=None, network=None, project_id=None):
+        super().__init__(
+            connection, session, mode, model, workspace,
+            network=network, project_id=project_id,
+        )
         # A line for the terminal to print once, then clear
         self.notice = None
         self.interrupt_armed = False
         self.leaving = False
+        self.composer_sends = None
 
     def leaves(self, text):
         """Whether this line means leave, as Ctrl+D does."""
@@ -128,45 +183,54 @@ def choices(ask):
 def command(text):
     """(name, rest) when a line is a slash command; None for a message. A
     path such as "/usr/share is big?" is a message: only the names count."""
-    word, _, rest = text.strip().partition(" ")
-    if word in COMMANDS or word == "/bye":
-        return word, rest.strip()
+    words = text.split(None, 1)
+    if words and words[0] != "/skill" and (
+        words[0] in COMMANDS or words[0] == "/bye"
+    ):
+        return words[0], words[1].strip() if len(words) == 2 else ""
     return None
 
 
-def completions(text):
-    """The slash commands a typed start could be (exact match first)."""
-    if not text.startswith("/") or " " in text:
+def completions(text, skills=()):
+    """Local commands and skill starts that complete this prefix."""
+    command, separator, argument = text.partition(" ")
+    if (not text.startswith("/") or (separator and command != "/skill")
+            or any(char.isspace() for char in command + argument)):
         return []
-    matches = [name for name in COMMANDS if name.startswith(text)]
-    return sorted(matches, key=lambda name: name != text)
+    rows = [(name, about) for name, about in COMMANDS.items() if name != "/skill"]
+    for skill in skills:
+        name, description = skill["name"], skill["description"]
+        direct = f"/{name}"
+        if direct not in COMMANDS and direct not in ("/skill", "/bye") and not skill["collides_with_command"]:
+            rows.append((direct, description))
+        rows.append((f"/skill {name}", description))
+    return sorted((row for row in rows if row[0].startswith(text)),
+                  key=lambda row: row[0] != text)
 
 
-def status_pieces(client, row, defaults, home=None, older=False, now=None):
+def status_pieces(client, row, defaults, home=None, older=False, now=None, *, split_header=False):
     """The status line's pieces, most important first: mode, model,
-    workspace, state, the context's meter, work in rounds (`round 3/8 ·
-    42 min of 2 h · $0.12 of $1.00`, the server's line), and a note when the
-    server runs older code."""
+    workspace, state, context meter and server version."""
     now = time.monotonic() if now is None else now
     mode = (row or {}).get("mode") or client.mode or defaults.get("mode") or "?"
-    model = (row or {}).get("model") or client.model or defaults.get("model") or "?"
+    model = (row or {}).get("model") or client.model or defaults.get("model") or "No model"
     if "/" in model:
         model = model.rsplit("/", 1)[-1]
-    workspace = short_path((row or {}).get("workspace") or client.workspace or "/", 30,
+    workspace = short_path((row or {}).get("workspace") or client.workspace or workspace_root(), 30,
                            home)
     # What a running or waiting turn still holds from before: its next turn
     pending = (row or {}).get("pending") or ()
-    mode, model, workspace = (
+    pieces = [
         f"{value} (next turn)" if name in pending else value
         for name, value in (("mode", mode), ("model", model),
                             ("workspace", workspace))
-    )
-    pieces = [mode, model, workspace, state_text(client, row)]
+        if not split_header or name != "workspace" or name in pending
+    ]
+    if not split_header:
+        pieces.append(state_text(client, row))
     meter = render.meter_text(getattr(client, "context", None))
     if meter:
         pieces.append(meter)
-    if (row or {}).get("rounds"):
-        pieces.append(row["rounds"])
     if older:
         pieces.append("the server runs older code")
     return pieces
@@ -241,19 +305,39 @@ def mode_named(name, modes):
     return name
 
 
+def network_line(row):
+    """A network choice as Settings lists it, with the server's description."""
+    return f"{row['name']:<18} {row.get('about') or ''}".rstrip()
+
+
+def network_named(name, networks):
+    """The server's spelling of a network name, or the name as typed."""
+    return next((network for network in networks if network.lower() == name.lower()), name)
+
+
 def model_choices(default, sessions, served=()):
     """/model's pick list: the default, the models the sessions use, then
     the servers', each once."""
-    names = [default] + [row.get("model") for row in sessions] + list(served)
+    names = [default] + [row.get("model") for row in sessions if not row.get("archived")] + list(served)
     return list(dict.fromkeys(name for name in names if name))
 
 
-def served_models(reply):
-    """The models every server lists, from the server's `models` reply; none
-    from a server that couldn't list them."""
+def served_models(reply, *, all_models=False):
+    """Use the server's choices within today's roster, keeping the rest searchable."""
     if not reply.get("ok"):
         return []
-    return [name for row in reply.get("servers", ()) for name in row["models"]]
+    names = []
+    for row in reply.get("servers", ()):
+        models = row["models"]
+        picker = row.get("picker", {})
+        saved = picker.get("saved")
+        if not all_models:
+            enabled = saved if saved is not None else picker.get("suggested")
+            if enabled is not None:
+                listed = set(models)
+                models = [name for name in enabled if name in listed]
+        names.extend(models)
+    return list(dict.fromkeys(names))
 
 
 def fit(pieces, width, separator=" · "):
@@ -266,10 +350,10 @@ def fit(pieces, width, separator=" · "):
 
 
 def resolve_workspace(text, cwd):
-    """A typed workspace: empty is /, ~ is home, a relative path from cwd."""
+    """An empty path chooses the root of the current volume. Relative paths start at cwd."""
     text = text.strip()
     if not text:
-        return "/"
+        return workspace_root(cwd)
     path = Path(os.path.expanduser(text))
     if not path.is_absolute():
         path = Path(cwd) / path
@@ -278,18 +362,11 @@ def resolve_workspace(text, cwd):
 
 # What the settings views say under each section: when a change counts
 WHEN_IT_APPLIES = {
-    "Current session": "Applies from this session's next turn, as /mode and "
-                       "/model do.",
+    "Current session": "Applies from this session's next turn.",
     "Default": (
-        "For sessions made from now: a session keeps what it was made with; "
-        "/mode and /model change the session in view."
+        "Applies to new sessions."
     ),
-    "TUI": "Applies at once; auto follows the desktop's dark or light setting.",
-    "Judge": (
-        "The judge answers the asks in auto and auto+: its reason, a second "
-        "look at it, then its decision. This session's rows apply from its "
-        "next turn; the default's to sessions made from now."
-    ),
+    "TUI": "Applies immediately. Auto follows your desktop theme.",
     "Limits": (
         "Applies at once, to every session, open ones too, at its next use; "
         "a call already running keeps its number. Evals keep their own."
@@ -298,7 +375,13 @@ WHEN_IT_APPLIES = {
 }
 # A line more for a setting whose effect depends on the server
 SETTING_NOTES = {
-    "max_subagent_depth": "0 is off.",
+    "mode": "Choose how file writes and permission requests work. Network access is set separately.",
+    "network": "Controls network access for commands.",
+    "queue_messages": "Queue new messages until the turn ends. With this off, a message steers the active turn.",
+    "subagent_model": "Uses the session model until you choose a model for new subagents.",
+    "subagent_effort": "Inherit follows the session. Default uses the selected model’s own effort.",
+    "max_subagent_depth": "0 is unlimited.",
+    "max_jobs": "0 is unlimited.",
     "context_note_every_tokens": "0 is off.",
     "fallback_model": "Applies at once, to every session, at a call that fails.",
     "time_or_tokens": (
@@ -307,19 +390,19 @@ SETTING_NOTES = {
         "next turn."
     ),
     "thinking_effort": "Sent in the session model's API format where supported.",
-    "judge_thinking_effort": "Sent in the judge model's API format where supported.",
 }
 # How a switch names what it changed, in a notice
 SWITCHED = {
     "thinking_effort": "thinking effort",
-    "judge_model": "the judge's model",
-    "judge_thinking_effort": "the judge's thinking",
     "search_service": "web search",
     "stt_service": "speech to text",
     "tts_service": "text to speech",
     "image_service": "image generation",
     "video_service": "video generation",
     "auto_speak": "auto-speak replies",
+    "subagents": "subagents",
+    "subagent_model": "subagent model",
+    "subagent_effort": "subagent effort",
 }
 
 
@@ -352,14 +435,11 @@ def parse_attach_args(rest):
 
 
 def switched_text(changes):
-    """What a switch set, in words: "Mode auto, the judge's model the
-    session's own"."""
+    """What a switch set, as a notice for the user."""
     said = []
     for name, value in changes.items():
-        if name == "judge_model" and not value:
-            value = "the session's own"
-        elif value == "current_server":
-            value = "current server"
+        if name in settings.BY_NAME:
+            value = setting_text(settings.BY_NAME[name], value)
         said.append(f"{SWITCHED.get(name, name)} {value}")
     text = ", ".join(said)
     return text[:1].upper() + text[1:]
@@ -368,17 +448,21 @@ def switched_text(changes):
 def setting_text(setting, value, default_model=None):
     """A setting's value as the settings view shows it."""
     if value is None:
-        if setting.name in ("model", "judge_model") and default_model:
+        if setting.kind == "mode":
+            return "unset (choose mode)"
+        if setting.name == "model" and default_model:
             return f"{setting.unset_means} ({default_model})"
         # An effort the session was made without: none was sent
         return setting.unset_means or "the API's default"
-    if value == "model_default":
-        return "Model default"
+    if value == "default" and getattr(setting, "kind", None) == "effort":
+        return "Default"
     if getattr(setting, "kind", None) == "service":
-        if value == "current_server":
-            return "Current server"
+        if value == "auto":
+            return "Auto"
         if value == "off":
             return "Off"
+    if getattr(setting, "kind", None) == "boolean" or isinstance(value, bool):
+        return "true" if value else "false"
     if isinstance(value, float):
         return f"{value:g}"
     return str(value)
@@ -388,9 +472,8 @@ def thinking_problem(reply, effort):
     """Explain which saved choice must change before beginning a turn."""
     if error := reply.get("tools_error"):
         return error
-    available = reply.get("thinking_efforts", {})
-    if available.get(effort) is False:
-        label = "Model default" if effort == "model_default" else effort
+    if render.effort_support(reply, effort) is False:
+        label = render.effort_label(reply, effort)
         return (f"{label} is unavailable on this route. Choose a supported "
                 "thinking effort in /model.")
     return ""
@@ -404,6 +487,13 @@ def parse_setting(setting, text):
     text = text.strip()
     if not text:
         return setting.default, None
+    if setting.kind == "boolean":
+        lowered = text.lower()
+        if lowered == "true":
+            return True, None
+        if lowered == "false":
+            return False, None
+        return None, f"{setting.label}: true or false, please"
     if setting.kind == "string":
         return text, settings.check(setting, text)
     try:

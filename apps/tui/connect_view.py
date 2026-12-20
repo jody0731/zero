@@ -1,57 +1,52 @@
-"""Connecting a model: the servers ZERO knows, from the server's `servers`.
-
-One view, two doors: "Connect a model" opens in front of the session view
-when new sessions' model can't start (its key missing, no window, or none
-set with no server connected), and "Models and keys" from the settings.
-With a server connected and none set, new sessions' model is picked
-instead (`pick_default`). A connect is a few small steps (a key, the
-server's models, a name, a window: only those the server doesn't already
-answer), then the server's `connect` with all of them in one request:
-the server keeps nothing between the steps, so the same request could come
-from anywhere. A key is typed into a masked line and goes straight to the
-server, which keeps it in keys.toml; the view never shows it.
-"""
+"""Welcome and Connections share the same server-side probe and test call."""
 
 import re
-import threading
 from urllib.parse import urlparse
 
-from rich.text import Text
+from rich.cells import cell_len
 from textual.binding import Binding
 from textual.containers import VerticalScroll
-from textual.screen import Screen
-from textual.widgets import Static
+from textual.widgets import Button, Static
 
-import paths
-from apps.tui import controller
+from apps.tui.accounts_view import AccountsView, account_display, model_status_lines
 from apps.tui.dialogs import ChoiceView, PromptView, TextView
+from apps.tui.model_view import ModelsView
+from apps.tui.panels import Panel, Picker
 from apps.tui.widgets import ERRORS, Plain
-from client import render, session_list
+from client import render
 
 # The last row: a server the catalog doesn't know
-OWN = "Your own server…"
+OWN = "Remote server · SSH or LAN…"
 # The model list's last choice
 OTHER = "another model…"
-# The pick of new sessions' model: its title and its last choice
-PICK = "New sessions' model"
 CONNECT = "Connect a model…"
-KEY_STATE = {"there": "Key saved", "none needed": "No key required",
-             "missing": "Key missing", "environment": "Key from environment"}
 ADD_KEY = "Add API key"
 REPLACE_KEY = "Replace saved key"
 REMOVE_KEY = "Remove saved key"
-VIEW_MODELS = "View models"
+MANAGE_MODELS = "Manage models"
 TEST_MODEL = "Test model"
 CONTEXT_WINDOW = "Context window"
 CHECK_FEATURES = "Check features"
-URL_LABEL = "API URL, for example http://localhost:8080/v1"
-NO_MODEL_YET = ("ZERO needs a model to talk to. Pick a server and paste its API "
-                "key, or point ZERO at a server of your own.")
+SIGN_OUT = "Sign out"
+START_OVER = "Start over"
+CANCEL_SIGN_IN = "Cancel sign-in"
+URL_LABEL = "SSH host or API URL · ssh://alias or http://host.lan:8080"
+SETUP = {
+    "connected": "Your connections",
+    "api_key": "Paste an API key",
+    "sign_in": "Sign in",
+    "local": "Automatic when running",
+    "custom": "Other servers",
+    "unverified": "Check connection",
+}
 
 
 def name_from(url):
     """A server's short name, suggested from its URL."""
-    server = (urlparse(url).hostname or "").lower()
+    try:
+        server = (urlparse(url).hostname or "").lower()
+    except ValueError:
+        return "server"
     if not server or server in ("localhost", "127.0.0.1", "::1"):
         return "local"
     if server.replace(".", "").isdigit():
@@ -59,55 +54,132 @@ def name_from(url):
     return re.sub(r"[^a-z0-9_-]", "-", server.split(".")[0]).strip("-") or "server"
 
 
-def connected_servers(listed):
-    """The servers of a `servers` reply a model can be picked from: a key
-    saved, or one of the user's own that needs none."""
-    return [row for row in listed if row["key_state"] in ("there", "environment")
-            or (row["user_added"] and row["key_state"] != "missing")]
+def uses_oauth(row):
+    return bool(row and row.get("auth"))
 
 
-def pick_default(zero):
-    """New sessions' model, picked where a server is connected and none is
-    set: the models the sessions used, then the servers' (asked off the
-    screen's thread, since a server may be slow to list), another typed, and
-    "Connect a model…" last. The pick is the default."""
+class LoginView(Panel):
+    AUTO_FOCUS = ""
+    BINDINGS = [Binding("escape", "back", show=False)]
 
-    def listed():
-        zero.wait_for_list(1)
-        return controller.model_choices(None, zero.lists.sessions,
-                                        zero.served_models())
+    def __init__(self, servers, row, attempt):
+        super().__init__()
+        self.servers = servers
+        self.row = row
+        self.attempt = attempt
+        self.checking = False
+        self.changing = False
 
-    def offer(named):
-        zero.push_screen(ChoiceView(PICK, [*named, OTHER, CONNECT]), chosen)
+    def compose(self):
+        yield Plain(f"Sign in with {self.row['auth_title']}", classes="view-title")
+        with VerticalScroll(id="sign-in"):
+            device = self.row["auth_flow"] == "device_code"
+            intro = "Open this page and enter the code." if device else "Open the link to finish signing in."
+            yield Plain(intro)
+            yield Plain(self.sign_in_link(), id="sign-in-link")
+            if device:
+                yield Plain(self.device_code(), id="user-code")
+            elif self.attempt.get("supports_manual_callback"):
+                yield Button("Paste callback URL", id="paste-callback", compact=True)
+            yield Button(START_OVER, id="start-over", compact=True)
+            yield Button(CANCEL_SIGN_IN, id="cancel-sign-in", compact=True)
+        yield Plain("Tab move · Enter choose · Esc back", classes="view-keys")
 
-    def chosen(value):
-        if value == CONNECT:
-            zero.push_screen(ServersView(zero, first=True))
-        elif value == OTHER:
-            zero.push_screen(PromptView(f"{PICK}: its name", ""),
-                             lambda text: text and text.strip()
-                             and take(text.strip()))
-        elif value is not None:
-            take(value)
+    def on_mount(self):
+        self.set_interval(0.7, self.poll)
 
-    def take(model):
-        def taken():
-            zero.note(f"ZERO: new sessions use {model}; /settings changes it.")
-            zero.focus_input()
+    def sign_in_link(self):
+        field = "verification_uri" if self.row["auth_flow"] == "device_code" else "auth_url"
+        return self.attempt[field]
 
-        with_model_window(
-            zero, model, lambda: zero.set_setting("model", model, then=taken),
+    def device_code(self):
+        return f"Enter code {self.attempt['user_code']}"
+
+    def poll(self):
+        if self.checking or self.changing or self.app.screen is not self:
+            return
+        self.checking = True
+        login_id = self.attempt["login_id"]
+        self.request(
+            lambda: self.servers.zero.connection.login_status(login_id, name=self.row["name"]),
+            then=self.checked, failed=self.failed,
         )
 
-    def run():
-        named = listed()
-        try:
-            zero.call_from_thread(offer, named)
-        except RuntimeError:
-            # The full screen closed meanwhile
-            pass
+    def checked(self, reply):
+        self.checking = False
+        if (self.changing or reply["login_id"] != self.attempt["login_id"]
+                or reply["status"] == "pending"):
+            return
+        if reply["status"] == "completed":
+            self.finish("Sign-in completed.", connected=True)
+        else:
+            self.finish(reply.get("login_error") or f"{self.row['auth_title']} sign-in {reply['status']}.")
 
-    threading.Thread(target=run, daemon=True).start()
+    def failed(self, error):
+        self.checking = False
+        if not self.changing:
+            self.finish(str(error))
+
+    def on_button_pressed(self, event):
+        action = event.button.id
+        if self.changing:
+            return
+        if action == "paste-callback":
+            self.app.push_screen(PromptView("Paste callback URL", secret=True, submit="Finish sign-in"),
+                                 self.complete_callback)
+            return
+        if action not in ("start-over", "cancel-sign-in"):
+            return
+        self.changing = True
+        connection = self.servers.zero.connection
+        if action == "start-over":
+            self.request(
+                lambda: connection.login_start(self.row["name"], replace=True),
+                then=self.restarted, failed=self.change_failed,
+            )
+        else:
+            login_id = self.attempt["login_id"]
+            self.request(lambda: connection.login_cancel(login_id, name=self.row["name"]),
+                         then=self.login_changed, failed=self.change_failed)
+
+    def complete_callback(self, value):
+        if not value or not value.strip():
+            return
+        self.changing = True
+        connection = self.servers.zero.connection
+        name, login_id = self.row["name"], self.attempt["login_id"]
+        self.request(lambda: connection.login_complete(name, login_id, value.strip()),
+                     then=self.login_changed, failed=self.change_failed)
+
+    def restarted(self, attempt):
+        self.changing = False
+        self.attempt = attempt
+        if self.app.screen is self:
+            self.query_one("#sign-in-link", Plain).update(self.sign_in_link())
+            if self.row["auth_flow"] == "device_code":
+                self.query_one("#user-code", Plain).update(self.device_code())
+
+    def login_changed(self, reply):
+        self.changing = False
+        self.checked(reply)
+
+    def change_failed(self, error):
+        self.changing = False
+        if self.app.screen is self:
+            self.notify(str(error), severity="error")
+
+    def action_back(self):
+        self.app.pop_screen()
+        self.servers.fetch()
+
+    def finish(self, message, connected=False):
+        if self.app.screen is self:
+            self.app.pop_screen()
+            self.servers.notify(message)
+            if connected and self.servers.first:
+                self.servers.read_server(self.row, lambda row: Connecting(self.servers, row).list_models())
+            else:
+                self.servers.fetch()
 
 
 def parse_context_window(text):
@@ -138,22 +210,18 @@ def format_features_text(reply):
     lines.append("")
     for name, honoured in (reply.get("features") or {}).items():
         lines.append(f"  {name}: {words.get(honoured, str(honoured))}")
-    efforts = reply.get("thinking_efforts") or {}
-    if efforts:
-        shown = []
-        for name, ok in efforts.items():
-            label = "Model default" if name == "model_default" else name
-            suffix = (" (unavailable)" if ok is False
-                      else " (unverified)" if ok is None else "")
-            shown.append(label + suffix)
-        lines.append(f"  thinking_efforts: {', '.join(shown)}")
+    if reply.get("thinking_effort"):
+        shown = [render.effort_label(reply, value) for value in render.effort_values(reply)]
+        lines.append(f"  Thinking effort · {', '.join(shown)}")
     if error := reply.get("tools_error"):
         lines.extend(("", error))
     return "\n".join(lines)
 
 
-def with_model_window(zero, model, done):
+def with_model_window(zero, model, done, *, owner=None):
     """Continue a model selection when its endpoint's window is known."""
+    request = owner.request if owner is not None else zero.request
+
     def resolved(window):
         if window["context_window"] is not None:
             done()
@@ -168,7 +236,7 @@ def with_model_window(zero, model, done):
                             severity="warning")
                 resolved(window)
                 return
-            zero.request(
+            request(
                 lambda: zero.connection.set_model_window(model, window["url"], tokens),
                 then=lambda _: done(),
             )
@@ -177,7 +245,7 @@ def with_model_window(zero, model, done):
             PromptView(f"{model}'s configured context window in tokens"), remember,
         )
 
-    zero.request(lambda: zero.connection.model_window(model), then=resolved)
+    request(lambda: zero.connection.model_window(model), then=resolved)
 
 
 class Connecting:
@@ -204,22 +272,16 @@ class Connecting:
     def start(self):
         if self.row is None:
             self.app.push_screen(PromptView(URL_LABEL), self.url_given)
+        elif uses_oauth(self.row) and self.row["key_state"] == "missing":
+            self.view.sign_in(self.row)
         elif self.row["key_state"] == "missing":
             self.ask_key()
         else:
             self.list_models()
 
     def run_in_background(self, work, then):
-        """`work()` on a thread of its own; `then(result, error)` back on
-        the screen's."""
-        def run():
-            try:
-                result, error = work(), None
-            except ERRORS as e:
-                result, error = None, e
-            self.app.call_from_thread(then, result, error)
-
-        threading.Thread(target=run, daemon=True).start()
+        self.view.request(work, then=lambda answer: then(answer, None),
+                          failed=lambda error: then(None, error), lane="lookup")
 
     def url_given(self, text):
         if not text or not text.strip():
@@ -280,10 +342,16 @@ class Connecting:
         self.context_reported_on_load = {
             m["id"] for m in found if m.get("context_reported_on_load")
         }
-        named = list(self.row["models"]) if self.row else []
-        choices = [*self.listed, *(m for m in named if m not in self.listed),
-                   OTHER]
-        self.app.push_screen(ChoiceView(f"{self.title}: which model?", choices),
+        named = list(self.row["models"]) if self.row and not self.view.first else []
+        directory = list(dict.fromkeys([*self.listed, *named]))
+        choices = [m["id"] for m in found if m.get("in_picker", True)] if found else named
+        if found and not choices:
+            choices = list(self.listed)
+        preferred = next((m["id"] for m in found if m.get("recommended")), None)
+        if self.app.screen is not self.view:
+            return
+        self.app.push_screen(ChoiceView(f"{self.title}: which model?", choices, current=preferred,
+                                        directory=directory, actions=(OTHER,)),
                              self.model_chosen)
 
     def model_chosen(self, choice):
@@ -320,6 +388,9 @@ class Connecting:
         self.ask_context_window()
 
     def ask_context_window(self):
+        if self.listed.get(self.model) or self.model in self.context_reported_on_load:
+            self.connect(None)
+            return
         self.run_in_background(
             lambda: self.connection.model_window(self.model, name=self.name,
                                                  url=self.url),
@@ -330,7 +401,7 @@ class Connecting:
         if error is not None:
             self.view.notify(str(error), severity="warning")
             return
-        if resolved["context_window"] or self.model in self.context_reported_on_load:
+        if resolved["context_window"]:
             self.connect(None)
             return
         self.app.push_screen(
@@ -351,14 +422,38 @@ class Connecting:
 
     def connect(self, context_window):
         fields = {"url": self.url, "key": self.key, "context_window": context_window}
+        if self.view.first:
+            fields["default"] = True
         self.view.notify(f"Testing {self.model}…")
         self.run_in_background(lambda: self.connection.connect(self.name, self.model,
                                                                **fields),
                                self.view.connected)
 
 
-class ServersView(Screen):
-    """Every server ZERO knows, a row each, then "Your own server…".
+class ClientsView(TextView):
+    """Inspect active callers and paired windows without requesting credentials."""
+
+    def __init__(self, zero, target=None):
+        super().__init__("Connections · Clients", "Reading connections…")
+        self.zero = zero
+        self.target = target
+
+    def on_mount(self):
+        def loaded(reply):
+            sessions = [row for row in reply["extensions"] if row["page"] == "pairing"]
+            sessions.sort(key=lambda row: row["id"] != self.target)
+            lines = [f"{row['name']}  ·  {row['detail']}" for row in sessions]
+            if self.target and not any(row["id"] == self.target for row in sessions):
+                lines.insert(0, "This client has disconnected.")
+            self.query_one("#help", Plain).update("\n".join(lines) or "No clients connected.")
+
+        self.request(self.zero.connection.status, then=loaded,
+                     failed=lambda error: self.query_one("#help", Plain).update(str(error)),
+                     lane="status")
+
+
+class ServersView(Picker):
+    """Every server ZERO knows, a row each, then a remote connection.
     `first`: opened because new sessions' model can't start; Enter on a
     server connects it. From the settings, Enter offers what can be done
     with it: connect a model, a new key, a test, remove."""
@@ -368,46 +463,87 @@ class ServersView(Screen):
         Binding("up", "move(-1)", show=False, priority=True),
         Binding("down", "move(1)", show=False, priority=True),
         Binding("enter", "change", show=False, priority=True),
+        Binding("a", "accounts", show=False),
+        Binding("c", "clients", show=False),
     ]
 
-    def __init__(self, zero, first=False):
+    def __init__(self, zero, first=False, listed=None):
         super().__init__()
         self.zero = zero
+        self.initial = listed
         self.first = first
         self.selected = 0
         self.rows = [None]
         self.default = None
         self.default_server = None
         self.not_ready_reason = None
+        self.fetching = False
 
     def compose(self):
         if self.first:
-            title = "Connect a model"
+            title = "Welcome to ZERO  ·  Connect a model"
         else:
-            where = session_list.tilde_path(str(paths.models_file()))
-            title = f"Models and keys · {where}"
+            title = "Connections · Models"
         yield Plain(title, classes="view-title")
         if self.first:
-            yield Plain(NO_MODEL_YET, id="first")
-        yield VerticalScroll(Plain(id="rows"))
-        yield Plain(id="preview")
-        yield Plain("↑↓ choose · Enter open · Esc back", classes="view-keys")
+            yield Plain("Choose a connection. Selecting a model runs a short, potentially billable test "
+                        "before saving your default.", id="first")
+        yield self.body()
+        yield Plain("↑↓ choose · Enter open · A accounts & MCP · C clients · Esc back", classes="view-keys")
 
     def on_mount(self):
-        self.fetch()
-        self.draw()
+        if self.initial:
+            self.fetched(self.initial)
+            self.initial = None
+        else:
+            self.fetch()
+            self.draw()
+        self.set_interval(1, self.refresh_accounts)
 
-    def fetch(self):
+    def action_accounts(self):
+        self.app.push_screen(AccountsView(self.zero), lambda _: self.fetch())
+
+    def action_clients(self):
+        self.app.push_screen(ClientsView(self.zero))
+
+    def refresh_accounts(self):
+        if self.app.screen is self and any(uses_oauth(row) for row in self.rows):
+            self.fetch(background=True)
+
+    def fetch(self, *, background=False):
         """The servers, asked on the requests thread; drawn again once they
         come."""
-        self.zero.request(self.zero.connection.servers, then=self.fetched)
+        if self.fetching:
+            return
+        self.fetching = True
+
+        def read(reply):
+            self.fetching = False
+            self.fetched(reply)
+
+        def failed(error):
+            self.fetching = False
+            if not background:
+                self.show_error(error)
+
+        self.request(self.zero.connection.servers, then=read, failed=failed)
 
     def fetched(self, reply):
+        if self.first and reply.get("readiness") == "ready" and self.app.screen is self:
+            self.zero.defaults["model"] = reply["default"]
+            self.app.pop_screen()
+            self.zero.connected(reply["default"])
+            return
         listed = reply["servers"]
         # The catalog's in its order, then the user's own
         ordered = ([r for r in listed if r["in_catalog"]]
                    + [r for r in listed if not r["in_catalog"]])
+        if self.first:
+            ordered = [row for setup in SETUP for row in ordered if row["setup"] == setup]
+        previous = self.rows[self.selected] if self.selected < len(self.rows) else None
         self.rows = [*ordered, None]
+        if previous:
+            self.selected = next((i for i, row in enumerate(ordered) if row["name"] == previous["name"]), 0)
         self.default = reply["default"]
         # The server the default model goes to, as the server routes it
         self.default_server = reply.get("default_server")
@@ -419,29 +555,56 @@ class ServersView(Screen):
     def draw(self):
         self.selected = max(0, min(self.selected, len(self.rows) - 1))
         using = self.default_server
-        text = Text()
-        for index, row in enumerate(self.rows):
-            style = "reverse" if index == self.selected else ""
+        menu = self.menu()
+        if self.first:
+            return self.welcome(menu)
+        states = [model_status_lines(row, compact=True) if row else ("", "") for row in self.rows]
+        # Align statuses without letting one long account name squeeze the whole catalog.
+        status_width = min(24, max(cell_len(state) for state, _ in states))
+        width = min(38, max(9, menu.width - 2 - status_width))
+        for row, (state, account) in zip(self.rows, states):
             if row is None:
-                text.append(f"\n{OWN}\n", style=style)
+                menu.next_line()
+                menu.item(OWN, mark=("+", "$foreground"))
                 continue
-            mark = "●" if row["name"] == using else " "
+            mark = ("●", "$accent") if row["name"] == using else ("○", "$text-muted")
             yours = row["user_added"] and not row["in_catalog"]
             title = row["title"] + (" (yours)" if yours else "")
-            text.append(f"{mark} {title:<40} ", style=style)
-            text.append(KEY_STATE[row["key_state"]], style=style)
-            text.append("\n")
-        self.query_one("#rows", Static).update(text)
-        self.query_one("#preview", Static).update(self.preview())
+            menu.item(title, state, mark=mark, width=width, subtitle=account)
+        row = self.rows[self.selected]
+        self.present(menu, self.preview(), category="Model server", title=row["title"] if row else OWN,
+                     value=states[self.selected][0] if row and not uses_oauth(row) else "")
+
+    def welcome(self, menu):
+        section = None
+        for row in self.rows:
+            if row is None:
+                menu.next_line()
+                menu.item(OWN, mark=("+", "$accent"))
+                continue
+            if section != row["setup"]:
+                section = row["setup"]
+                menu.heading(SETUP[section])
+            title = row["title"]
+            if section == "sign_in":
+                title = f"Sign in with {row['auth_title']} · {title}"
+            menu.item(title, mark=("●", "$success") if section == "connected" else None)
+        row = self.rows[self.selected]
+        self.present(menu, self.preview(), category=SETUP[row["setup"]] if row else "Custom",
+                     title=row["title"] if row else OWN)
 
     def preview(self):
         row = self.rows[self.selected]
         if row is None:
-            return ("A server of your own: its URL, a key if it takes one, and "
-                    "a model it serves.")
+            return ("Use a trusted SSH alias (ssh://studio or ssh://studio/8080 for a custom "
+                    "model port) or a LAN URL. Supply an API key only if the server needs it.")
         api_title = row.get("api_title")
         endpoint = f"{api_title} · {row['url']}" if api_title else row["url"]
-        said = [endpoint]
+        said = [endpoint] if self.wide else [row["title"], endpoint]
+        if uses_oauth(row):
+            said.extend(filter(None, model_status_lines(row)))
+        if reason := row.get("not_ready_reason"):
+            said.append(reason)
         if self.not_ready_reason and self.default:
             said.append(self.not_ready_reason)
         return "\n".join(said)
@@ -452,6 +615,15 @@ class ServersView(Screen):
 
     def action_change(self):
         row = self.rows[self.selected]
+        if self.first and uses_oauth(row):
+            if pending := row.get("pending_login"):
+                self.follow_login(row, pending)
+            else:
+                Connecting(self, row).start()
+            return
+        if uses_oauth(row):
+            self.read_server(row, self.account_actions)
+            return
         if row is None or self.first:
             Connecting(self, row).start()
             return
@@ -462,12 +634,101 @@ class ServersView(Screen):
         if saved:
             actions.append(REMOVE_KEY)
         actions.extend((
-            VIEW_MODELS, TEST_MODEL, CONTEXT_WINDOW, CHECK_FEATURES, CONNECT,
+            MANAGE_MODELS, TEST_MODEL, CONTEXT_WINDOW, CHECK_FEATURES, CONNECT,
         ))
         if row["user_added"]:
             actions.append("Remove server")
         self.app.push_screen(ChoiceView(row["title"], actions),
                              lambda action: self.act(row, action))
+
+    def read_server(self, row, then):
+        def listed(reply):
+            self.fetched(reply)
+            if self.app.screen is self:
+                current = next((item for item in reply["servers"] if item["name"] == row["name"]), None)
+                if current is not None:
+                    then(current)
+
+        self.request(self.zero.connection.servers, then=listed, failed=self.show_error)
+
+    def account_actions(self, row):
+        attempt = row.get("pending_login")
+        saved = row["accounts"]
+        if attempt and not any(item["disconnect_pending"] for item in saved):
+            self.follow_login(row, attempt)
+            return
+        account = row.get("account") or {}
+        name, title = row["name"], row["auth_title"]
+        actions = []
+        if attempt:
+            actions.append(("Resume sign-in", self.follow_login, (row, attempt)))
+        elif account.get("inference_ready"):
+            actions.extend((action, self.act, (row, action))
+                           for action in (MANAGE_MODELS, TEST_MODEL, CONTEXT_WINDOW, CHECK_FEATURES, CONNECT))
+        elif not saved or (account and not account["disconnect_pending"]):
+            actions.append((f"Sign in with {title}", self.sign_in, (row, account.get("registration_id"))))
+        if account.get("signed_in"):
+            actions.append((SIGN_OUT, self.disconnect, (name, account["registration_id"], False)))
+        if saved and not attempt:
+            actions.append((f"Add {title} account", self.sign_in, (row, None, True)))
+        for item in saved:
+            identifier, label = item["registration_id"], account_display(item)
+            if item["disconnect_pending"]:
+                actions.extend((
+                    (f"Retry disconnect · {label}", self.disconnect, (name, identifier, False)),
+                    (f"Clear locally · {label}", self.disconnect, (name, identifier, True)),
+                ))
+            elif not item["active"] and item["signed_in"]:
+                actions.append((f"Use {label}", self.use_account, (name, identifier)))
+            elif not item["active"] and not attempt:
+                actions.append((f"Sign in as {label}", self.sign_in, (row, identifier)))
+
+        def chosen(index):
+            if index is not None:
+                _, action, arguments = actions[index]
+                action(*arguments)
+
+        heading = f"{row['title']} · {account_display(account)}" if account else row["title"]
+        self.app.push_screen(ChoiceView(heading, [label for label, _, _ in actions],
+                                        values=list(range(len(actions)))), chosen)
+
+    def sign_in(self, row, registration_id=None, new_account=False):
+        def failed(error):
+            def listed(current):
+                if attempt := current.get("pending_login"):
+                    self.follow_login(current, attempt)
+                else:
+                    self.show_error(error)
+
+            self.read_server(row, listed)
+
+        self.request(
+            lambda: self.zero.connection.login_start(
+                row["name"], registration_id=registration_id, new_account=new_account,
+            ),
+            then=lambda attempt: self.follow_login(row, attempt),
+            failed=failed,
+        )
+
+    def follow_login(self, row, attempt):
+        if self.app.screen is self:
+            self.app.push_screen(LoginView(self, row, attempt))
+
+    def disconnect(self, name, registration_id, force_local):
+        self.request(lambda: self.zero.connection.logout(name, registration_id, force_local),
+                     then=self.signed_out, failed=self.account_error)
+
+    def use_account(self, name, registration_id):
+        self.request(lambda: self.zero.connection.account_use(name, registration_id),
+                     then=lambda reply: self.fetch(), failed=self.account_error)
+
+    def account_error(self, error):
+        self.show_error(error)
+        self.fetch()
+
+    def signed_out(self, reply):
+        self.notify(render.disconnect_text(reply["revocation"]))
+        self.fetch()
 
     def act(self, row, action):
         if action in (ADD_KEY, REPLACE_KEY):
@@ -481,8 +742,8 @@ class ServersView(Screen):
                            [REMOVE_KEY, "Cancel"]),
                 lambda answer: answer == REMOVE_KEY and self.save_key(row, None),
             )
-        elif action == VIEW_MODELS:
-            self.zero.request(
+        elif action == MANAGE_MODELS:
+            self.request(
                 lambda: self.zero.connection.models(server=row["name"]),
                 then=lambda reply: self.show_models(row, reply["servers"]),
                 failed=self.show_error,
@@ -524,13 +785,13 @@ class ServersView(Screen):
                              render.model_failure_details(failure))
 
     def failure_details(self, heading, detail, row=None):
-        choices = ["Details", "View models", "Close"] if row else ["Details", "Close"]
+        choices = ["Details", MANAGE_MODELS, "Close"] if row else ["Details", "Close"]
 
         def chosen(choice):
             if choice == "Details":
                 self.app.push_screen(TextView(heading, detail))
-            elif choice == VIEW_MODELS:
-                self.act(row, VIEW_MODELS)
+            elif choice == MANAGE_MODELS:
+                self.act(row, MANAGE_MODELS)
 
         self.app.push_screen(
             ChoiceView(heading, choices),
@@ -554,7 +815,7 @@ class ServersView(Screen):
                     message += " No models listed."
             self.notify(message)
 
-        self.zero.request(
+        self.request(
             lambda: self.zero.connection.set_model_server_key(row["name"], key),
             then=saved, failed=self.show_error,
         )
@@ -562,11 +823,10 @@ class ServersView(Screen):
     def show_models(self, row, directories):
         directory = next((item for item in directories
                           if item["server"] == row["name"]), {})
-        prefix = row.get("model_prefix", "")
-        lines = [model.removeprefix(prefix) for model in directory.get("models", ())]
-        text = directory.get("error") or "\n".join(lines) or "No models listed."
-        self.app.push_screen(TextView(f"Models from {row['title']}",
-                                      text))
+        if not directory or (directory.get("error") and not directory.get("models")):
+            self.show_error(directory.get("error") or "The model server is no longer available.")
+            return
+        self.app.push_screen(ModelsView(self.zero, row, directory, self.default), lambda _: self.fetch())
 
     def pick_model(self, row, label, done):
         def chosen(model):
@@ -578,10 +838,13 @@ class ServersView(Screen):
             elif model is not None:
                 done(model)
 
-        self.app.push_screen(ChoiceView(label, [*row["models"], OTHER]), chosen)
+        picker = row["picker"]
+        enabled = picker["saved"] if picker["saved"] is not None else picker["suggested"]
+        initial = [model.removeprefix(row["model_prefix"]) for model in enabled]
+        self.app.push_screen(ChoiceView(label, initial, directory=list(row["models"]), actions=(OTHER,)), chosen)
 
     def test_model(self, row, model):
-        self.zero.request(
+        self.request(
             lambda: self.zero.connection.test_model(row["name"], model),
             then=lambda reply: self.notify(f"{reply['model']} answered the test."),
             failed=self.show_error,
@@ -613,7 +876,7 @@ class ServersView(Screen):
                     self.notify(f"Context window for {full} set to {tokens:,}.")
                     self.fetch()
 
-                self.zero.request(
+                self.request(
                     lambda: self.zero.connection.set_model_window(full, url, tokens),
                     then=saved, failed=self.show_error,
                 )
@@ -642,7 +905,7 @@ class ServersView(Screen):
                             )
                             self.fetch()
 
-                        self.zero.request(
+                        self.request(
                             lambda: self.zero.connection.set_model_window(
                                 full, info["url"], None,
                             ),
@@ -657,7 +920,7 @@ class ServersView(Screen):
                 return
             prompt_tokens(info)
 
-        self.zero.request(
+        self.request(
             lambda: self.zero.connection.model_window(full),
             then=resolved, failed=self.show_error,
         )
@@ -665,7 +928,7 @@ class ServersView(Screen):
     def check_features(self, row, model):
         full = full_model_name(row, model)
         self.notify(f"Checking features for {full}…")
-        self.zero.request(
+        self.request(
             lambda: self.zero.connection.features(full, test=True),
             then=lambda reply: self.app.push_screen(
                 TextView(f"Features for {reply['model']}",

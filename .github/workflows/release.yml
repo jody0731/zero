@@ -1,0 +1,135 @@
+name: ZERO candidates
+on:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zero-candidates-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: github.repository == 'jody0731/zero' || github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-26.04
+            target: x86_64-linux
+          - runner: macos-latest
+            target: aarch64-macos
+          - runner: windows-latest
+            target: x86_64-windows
+    name: Package ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      PYTHONUTF8: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.14t'
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      # setup-uv v10.4.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          version: '0.13.6'
+          enable-cache: false
+      - name: Prepare build tools and choose the source root
+        shell: bash
+        run: |
+          set -eu
+          echo "WORK=$RUNNER_TEMP/z" >> "$GITHUB_ENV"
+          source_dir=.
+          if [ -f agents/zero/src/build_release.py ]; then
+            source_dir=agents/zero/src
+          fi
+          echo "SOURCE=$source_dir" >> "$GITHUB_ENV"
+          if [ -f "$source_dir/dev/installed/proof.py" ]; then
+            echo "HAS_PROOFS=1" >> "$GITHUB_ENV"
+          fi
+          python -m pip install --only-binary=:all: cryptography==50.0.2 psutil==7.2.2
+          if [ "$RUNNER_OS" = Linux ]; then
+            # Ubuntu's bwrap profile applies to the distro path. Exercise the
+            # same command capability required by the installed MCP schemas.
+            if ! command -v bwrap >/dev/null; then
+              sudo apt-get install -y --no-install-recommends bubblewrap
+            fi
+            probe=(bwrap --die-with-parent --unshare-user --unshare-pid --unshare-ipc --unshare-uts
+                   --ro-bind / / --dev /dev --proc /proc -- /bin/true)
+            if ! "${probe[@]}"; then
+              # Some images ship the Ubuntu policy without loading it at boot.
+              sudo apparmor_parser --replace /etc/apparmor.d/bwrap-userns-restrict
+              "${probe[@]}"
+            fi
+          fi
+      - name: Build and try the engine once
+        env:
+          ZERO_RELEASE_SIGNING_KEY: ${{ github.event_name == 'workflow_dispatch' && secrets.ZERO_RELEASE_SIGNING_KEY || '' }}
+        run: python "${{ env.SOURCE }}/build_release.py" engine --work "${{ env.WORK }}"
+      - name: Verify restricted child startup under a private Windows install
+        if: env.HAS_PROOFS == '1' && runner.os == 'Windows'
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          python "$GITHUB_WORKSPACE/$SOURCE/dev/installed/proof.py" --work "$WORK" --command-only
+      - name: Embed the same generation in the native workbench
+        env:
+          CSC_LINK: ${{ github.event_name == 'workflow_dispatch' && secrets.CSC_LINK || '' }}
+          CSC_KEY_PASSWORD: ${{ github.event_name == 'workflow_dispatch' && secrets.CSC_KEY_PASSWORD || '' }}
+        run: node "${{ env.SOURCE }}/packaging/desktop.cjs" "${{ env.WORK }}"
+      - name: Bind both tracks and the installer to the release manifest
+        env:
+          ZERO_RELEASE_SIGNING_KEY: ${{ github.event_name == 'workflow_dispatch' && secrets.ZERO_RELEASE_SIGNING_KEY || '' }}
+        run: python "${{ env.SOURCE }}/build_release.py" seal --work "${{ env.WORK }}"
+      - name: Verify installs, update both tracks and interrupt real coordinators
+        if: env.HAS_PROOFS == '1'
+        shell: bash
+        run: |
+          set -eu
+          drivers=("$GITHUB_WORKSPACE/$SOURCE/dev/installed/proof.py")
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            drivers+=("$GITHUB_WORKSPACE/$SOURCE/dev/installed/upgrade.py")
+          fi
+          interpreter=(python)
+          cd "$RUNNER_TEMP"
+          if [ "$RUNNER_OS" = Linux ]; then
+            # Install the Debian package's application profile at the extracted test
+            # executable only. Chromium keeps its sandbox on Ubuntu runners.
+            if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null)" = 1 ]; then
+              app="$WORK/trial/shell/{squashfs-root,deb/opt/ZERO}/zero-desktop"
+              profile="$WORK/zero-desktop.profile"
+              dpkg-deb --fsys-tarfile "$WORK"/public/*.deb \
+                | tar -xOf - ./opt/ZERO/resources/apparmor-profile \
+                | sed "s|/opt/ZERO/zero-desktop|$app|g" > "$profile"
+              grep -F "$app" "$profile"
+              sudo apparmor_parser --add "$profile"
+              trap 'sudo apparmor_parser --remove "$profile"' EXIT
+            fi
+            interpreter=(xvfb-run --auto-servernum --server-args="-screen 0 1440x960x24" dbus-run-session -- python)
+          fi
+          for driver in "${drivers[@]}"; do
+            "${interpreter[@]}" "$driver" --work "$WORK"
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: zero-${{ matrix.target }}
+          path: ${{ env.WORK }}/public/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1

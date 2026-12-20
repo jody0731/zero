@@ -1,7 +1,7 @@
-"""The file tools: read, write, edit, inspect_file, read_file_part, present_file.
+"""Text and binary file tools.
 
 Text disk work runs in sandboxed_io.py through the session's own sandbox so the
-walls are the same ones as bash's. Binary and rich file inspection/rendering
+walls are the same ones as a command's. Binary and rich file inspection/rendering
 runs in reader_worker.py inside a single-layer outer networkless bwrap that
 preserves the session Sandbox's hidden covers and reads workspace files and
 session attachments in place (zero copying into the attachment store).
@@ -12,15 +12,17 @@ import errno
 import hashlib
 import json
 import os
-import shutil
 import stat
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import Literal
 
 import paths as home_paths
-from core.asking import PARK, TO_APPROVER
+from operating_system import files
+from core.asking import PARK
+from components.files.prompts import PROMPTS
 from core.tools import Result, tool
 from components.attachments import metadata as attachment_metadata
 from components.attachments.entries import make_attachment_entry
@@ -33,7 +35,6 @@ from components.attachments.store import (
 from components.files import SETTINGS, reader_worker, sandboxed_io
 from components.sandbox.sandbox import (
     NOT_OUTSIDE,
-    OUTSIDE_ARGUMENT,
     SandboxError,
     WALL,
     outside_crossing,
@@ -45,7 +46,7 @@ DEFAULT_MEGABYTES = {s.name: s.default for s in SETTINGS}["max_file_megabytes"]
 BINARY_PROBE_BYTES = 8192
 # How long a read or write in the sandbox may run.
 SANDBOXED_IO_SECONDS = 30
-SANDBOXED_IO_SOURCE = Path(sandboxed_io.__file__).read_text()
+SANDBOXED_IO_SOURCE = Path(sandboxed_io.__file__).read_text(encoding="utf-8")
 # System interpreter for stdlib-only sandboxed_io.
 PYTHON = os.path.realpath(sys.executable)
 WALL_ERRORS = (errno.EROFS, errno.EACCES, errno.EPERM)
@@ -65,21 +66,11 @@ class SandboxedIOError(Exception):
 def run_sandboxed_io(box, request):
     """One request to sandboxed_io, through `box` (a Sandbox, Unsandboxed or
     Outside). The sandbox raises rather than hand back a bare command."""
-    # A start the sandbox spoiled ran nothing, so it may go again.
-    tries = 0
-    while True:
-        tries += 1
-        done = subprocess.run(
-            box.command([PYTHON, "-I", "-c", SANDBOXED_IO_SOURCE]),
-            input=json.dumps(request),
-            capture_output=True,
-            text=True,
-            env=box.env(),
-            cwd=box.workspace,
-            timeout=SANDBOXED_IO_SECONDS,
-        )
-        if not box.start_again(tries, done.returncode, done.stderr):
-            break
+    done = box.run(
+        [PYTHON, "-I", "-B", "-X", "utf8", "-c", SANDBOXED_IO_SOURCE],
+        input=json.dumps(request), text=True,
+        timeout=SANDBOXED_IO_SECONDS,
+    )
     try:
         return json.loads(done.stdout)
     except json.JSONDecodeError:
@@ -152,8 +143,7 @@ def note(text, extra):
     return f"{text}\n\n{extra}" if extra else text
 
 
-# How much of a write's content or an edit's strings an ask shows; the judge
-# reads them whole.
+# How much of a write's content or an edit's strings an ask shows.
 SHOWN_CHARS = 2000
 
 
@@ -279,25 +269,23 @@ def _copy_worker_output(
             "worker reported an invalid output filename"
         )
     filename = rel.parts[0]
-    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(
-        os, "O_NOFOLLOW", 0,
-    )
-    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    dir_flags = os.O_RDONLY | files.O_DIRECTORY | files.O_NOFOLLOW
+    file_flags = os.O_RDONLY | files.O_NOFOLLOW | files.O_NONBLOCK
     try:
-        dir_fd = os.open(out_root, dir_flags)
+        dir_fd = files.open(out_root, dir_flags)
     except OSError as exc:
         raise reader_worker.ReaderWorkerError(
             f"worker output directory unavailable: {exc}"
         ) from None
     try:
         try:
-            src_fd = os.open(filename, file_flags, dir_fd=dir_fd)
+            src_fd = files.open(filename, file_flags, dir_fd=dir_fd)
         except OSError as exc:
             raise reader_worker.ReaderWorkerError(
                 f"rejected worker output {filename!r}: {exc}"
             ) from None
     finally:
-        os.close(dir_fd)
+        files.close(dir_fd)
 
     host_fd, host_tmp = tempfile.mkstemp(
         prefix="zero-worker-out-", dir=copy_dir,
@@ -402,6 +390,10 @@ def read_summary(args):
         if args.get("attachment_id")
         else args.get("path", "")
     )
+    if args.get("mode") or any(args.get(key) for key in ("pages", "sheet", "range", "member")):
+        parts = " ".join(f"{key}={args[key]}" for key in ("mode", "pages", "sheet", "range", "member")
+                         if args.get(key))
+        return f"read {target} {parts}"
     start = args.get("offset") or 1
     if args.get("limit"):
         return f"read {target} lines {start}–{start + args['limit'] - 1}"
@@ -416,29 +408,28 @@ def write_summary(args, whole=False):
 
 def edit_summary(args, whole=False):
     every = " (every occurrence)" if args.get("replace_all") is True else ""
-    old = clipped(str(args["old_string"]), whole)
-    new = clipped(str(args["new_string"]), whole)
-    return f"edit {args['path']}{every}: replace\n{old}\nwith\n{new}"
+    parts = [f"replace\n{edit['old_string']}\nwith\n{edit['new_string']}"
+             for edit in args.get("edits") or [args]]
+    return f"edit {args['path']}{every}: " + clipped("\n".join(parts), whole)
 
 
-def inspect_summary(args):
-    if args.get("attachment_id"):
-        return f"inspect_file attachment {args['attachment_id']}"
-    return f"inspect_file {args.get('path', '')}"
-
-
-def read_part_summary(args):
-    target = (
-        f"attachment {args['attachment_id']}"
-        if args.get("attachment_id")
-        else args.get("path", "")
-    )
-    mode = args.get("mode") or "text"
-    bits = [f"mode={mode}"]
-    for key in ("pages", "sheet", "range", "member"):
-        if args.get(key):
-            bits.append(f"{key}={args[key]}")
-    return f"read_file_part {target} ({', '.join(bits)})"
+def edit_problem(args):
+    edits = args.get("edits")
+    if edits is not None:
+        if not edits or any(name in args for name in ("old_string", "new_string", "replace_all")):
+            return "supply either edits or a single old_string and new_string pair"
+    else:
+        edits = [args]
+    for edit in edits:
+        if not isinstance(edit, dict):
+            return "each edit needs an old_string and new_string pair"
+        old, new = edit.get("old_string"), edit.get("new_string")
+        if not isinstance(old, str) or not isinstance(new, str):
+            return "old_string and new_string are strings"
+        if not old:
+            return "old_string is empty. write_file makes or replaces a whole file"
+        if old == new:
+            return "old_string and new_string are the same"
 
 
 def present_summary(args):
@@ -457,45 +448,35 @@ def _over_limit_crossing(args):
     }
 
 
-READ_DESCRIPTION = (
-    "Read a text file or session attachment (`attachment_id`). Lines come "
-    "numbered (12→text). `offset` (from 1) and `limit` pick a range; with a "
-    "limit they come whole, without one within its share of the context's "
-    "room. Readable images attach for vision models."
-)
-
-
 @tool(
-    READ_DESCRIPTION,
-    optional=("path", "offset", "limit", "attachment_id"),
+    PROMPTS,
+    injected=('sandbox', 'notes', 'limits', 'session_attachments', 'attachments_dir', 'files_model'),
     validate=_validate_source_args,
     summary=read_summary,
-    traits=("side_by_side",),
+    traits=("side_by_side", "offline_read"),
     metadata={
         # Where a part starts and how many lines: texts naming a saved file say
         # how to read it in parts by these.
         "context": {"reads_in_parts": ("offset", "limit")},
         # It changes nothing on the machine.
-        "permissions": {"needs_permission": lambda args: False},
+        "permissions": {"crossing": _over_limit_crossing},
     },
-    path=("string", "The file: relative to the workspace, or absolute"),
-    offset=("integer", "The first line to read, from 1"),
-    limit=("integer", "How many lines to read"),
-    attachment_id=("string", "A session attachment ID to read"),
 )
-def read(
-    path=None,
-    offset=None,
-    limit=None,
-    attachment_id=None,
-    sandbox=None,
-    notes=None,
-    limits=None,
-    session_attachments=None,
-    attachments_dir=None,
+def read_file(
+    path: str = None, offset: int = None, limit: int = None, attachment_id: str = None,
+    mode: Literal["inspect", "text", "render", "ocr"] = None,
+    pages: str = None, sheet: str = None, range: str = None, member: str = None,
+    dpi: int = None, crop: str = None, allow_over_limit: bool = False, reason: str = "",
+    sandbox=None, notes=None, limits=None, session_attachments=None, attachments_dir=None,
     files_model=None,
 ):
-    """Read a text file or attachment, or attach a readable image for vision."""
+    """Read inside the session boundary, delegating rich formats to the offline reader."""
+    if mode == "inspect":
+        return inspect_document(path, attachment_id, sandbox, session_attachments, attachments_dir)
+    if mode or any(value is not None for value in (pages, sheet, range, member, dpi, crop)):
+        return read_slice(path, attachment_id, mode or "text", pages, sheet, range, member,
+                          offset, limit, dpi, crop, allow_over_limit, reason, sandbox, notes, limits,
+                          session_attachments, attachments_dir, files_model)
     box = sandbox
     for name, value in (("offset", offset), ("limit", limit)):
         if value is not None and (
@@ -541,8 +522,14 @@ def read(
             return f"Not read: attachment {attachment_id!r} has no readable file."
 
     megabytes = most_megabytes(limits)
-    answer = run_sandboxed_io(box, {"op": "load", "path": target_path,
-                                    "cap": megabytes << 20})
+    answer = run_sandboxed_io(box, {"op": "load", "path": target_path, "cap": megabytes << 20,
+                                    "list": True, "offset": offset or 1, "limit": limit or 200})
+    if answer.get("kind") == "directory":
+        start = offset or 1
+        names = answer["names"]
+        end = start - 1 + len(names)
+        more = f" Next offset {end + 1}." if end < answer["total"] else ""
+        return "\n".join([f"{answer['path']} · {answer['total']} entries.{more}", *names])
     if "error" in answer:
         return failure_text(box, answer, "read", target_path)
     shown = answer["path"]
@@ -570,6 +557,8 @@ def read(
         extra = _vision_fact_note(files_model)
         summary = f"Image {shown}{dims} ({sniffed}, {len(data):,} bytes)."
         return Result(note(summary, extra), entries=(entry,))
+    if reader_worker.detect_kind(shown, data[:4096])[0] in ("pdf", "docx", "xlsx", "pptx", "archive"):
+        return inspect_document(path, attachment_id, sandbox, session_attachments, attachments_dir)
     if b"\0" in data[:BINARY_PROBE_BYTES]:
         return f"Not read: {shown} is binary ({len(data):,} bytes)."
     if notes is not None:
@@ -591,7 +580,7 @@ def read(
         else:
             notes["whole_at"] = shown
     last = len(lines) if limit is None else min(start + limit - 1, len(lines))
-    body = "\n".join(f"{n}→{lines[n - 1]}" for n in range(start, last + 1))
+    body = "\n".join(f"{n}→{line}" for n, line in enumerate(lines[start - 1:last], start))
     if last < len(lines):
         total, after = len(lines), last + 1
         body += f"\n\n[Lines {start}–{last} of {total}; offset {after} goes on.]"
@@ -630,11 +619,27 @@ def store(box, shown, before, data, notes):
     return None
 
 
-OUTSIDE_SANDBOX_TEXT = (
-    f"Run this one call outside the sandbox, as the user. It goes first to "
-    f"{TO_APPROVER}"
-)
-REASON_TEXT = f"With {OUTSIDE_ARGUMENT}: why the task needs it"
+def describe_outside(limits, context):
+    return PROMPTS.text("outside_access" if context.get("outside") else "outside_unavailable")
+
+
+def write_crossing(args, context, notes):
+    """Request one crossing for an out-of-scope path. Links inside stay confined by the OS."""
+    explicit = args.get("outside_sandbox") is True
+    box = (context or {}).get("sandbox")
+    if box is None or not args.get("path"):
+        return outside_crossing(args, context)
+    target = Path(os.path.abspath(box.workspace / os.path.expanduser(args["path"])))
+    if not explicit:
+        if context.get("mode") != "workspace" or box.writable_paths is not None:
+            return None
+        if (box.workspace != box.workspace.parent and target.is_relative_to(box.workspace)
+                or any(target.is_relative_to(wt.path) for wt in box.managed_worktrees)
+                or box.tmp and target.is_relative_to(box.tmp)):
+            return None
+    if notes is not None:
+        notes["grant_items"] = [str(target)]
+    return outside_crossing({**args, "outside_sandbox": True}, context)
 
 
 def written_path(args):
@@ -652,24 +657,28 @@ PATHS = {
 
 
 @tool(
-    "Write a file whole: created, with any missing folders, or replaced. An "
-    "existing file is replaced only when this session has read it and it hasn't "
-    "changed since.",
-    optional=(OUTSIDE_ARGUMENT, "reason"),
+    PROMPTS,
+    injected=('sandbox', 'outside', 'notes', 'files', 'limits', 'write_sandbox'),
+    values={
+        "outside_access": describe_outside,
+    },
     summary=write_summary,
+    traits=("offline_write",),
     metadata={
-        "permissions": {"crossing": outside_crossing, "grant": PATHS},
+        "permissions": {"crossing": write_crossing, "crossing_uses_notes": True,
+                        "grant": PATHS},
         "files": {"written_files": written_path},
     },
-    path=("string", "The file: relative to the workspace, or absolute"),
-    content=("string", "The file's whole new content"),
-    **{OUTSIDE_ARGUMENT: ("boolean", OUTSIDE_SANDBOX_TEXT)},
-    reason=("string", REASON_TEXT),
 )
-def write(path, content, outside_sandbox=False, reason="", sandbox=None,
-          outside=None, notes=None, files=None, limits=None):
+def write_file(
+    path: str, content: str, outside_sandbox: bool = False, reason: str = '', sandbox=None,
+    outside=None, notes=None, files=None, limits=None, write_sandbox=None,
+):
     """Write a file whole through the session's sandbox."""
-    box, extra = pick_box(sandbox, outside, outside_sandbox)
+    reviewed = (notes or {}).get("grant_items")
+    box, extra = pick_box(write_sandbox or sandbox, outside, outside_sandbox or reviewed is not None)
+    if reviewed is not None:
+        path = reviewed[0]
     if not isinstance(content, str):
         return "Not changed: content is a string."
     megabytes = most_megabytes(limits)
@@ -705,34 +714,34 @@ def write(path, content, outside_sandbox=False, reason="", sandbox=None,
 
 
 @tool(
-    "Replace old_string with new_string in a file. It applies when old_string "
-    "occurs exactly once, or, with replace_all, at every occurrence. A file "
-    "with CRLF line endings is matched with \\n and keeps its endings. A file "
-    "that changed since this session last read or wrote it isn't changed.",
-    optional=("replace_all", OUTSIDE_ARGUMENT, "reason"),
-    summary=edit_summary,
+    PROMPTS,
+    injected=('sandbox', 'outside', 'notes', 'files', 'limits', 'write_sandbox'),
+    values={
+        "outside_access": describe_outside,
+    },
+    summary=edit_summary, validate=edit_problem,
+    traits=("offline_write",),
     metadata={
-        "permissions": {"crossing": outside_crossing, "grant": PATHS},
+        "permissions": {"crossing": write_crossing, "crossing_uses_notes": True,
+                        "grant": PATHS},
         "files": {"written_files": written_path},
     },
-    path=("string", "The file: relative to the workspace, or absolute"),
-    old_string=("string", "The exact text to replace"),
-    new_string=("string", "The text to put in its place"),
-    replace_all=("boolean", "Replace every occurrence"),
-    **{OUTSIDE_ARGUMENT: ("boolean", OUTSIDE_SANDBOX_TEXT)},
-    reason=("string", REASON_TEXT),
 )
-def edit(path, old_string, new_string, replace_all=False, outside_sandbox=False,
-         reason="", sandbox=None, outside=None, notes=None, files=None,
-         limits=None):
+def edit_file(
+    path: str, old_string: str = None, new_string: str = None, replace_all: bool = False,
+    edits: list = None,
+    outside_sandbox: bool = False, reason: str = '', sandbox=None, outside=None, notes=None,
+    files=None, limits=None, write_sandbox=None,
+):
     """Exact-string edit of a UTF-8 file through the session's sandbox."""
-    box, extra = pick_box(sandbox, outside, outside_sandbox)
-    if not isinstance(old_string, str) or not isinstance(new_string, str):
-        return "Not changed: old_string and new_string are strings."
-    if old_string == "":
-        return "Not changed: old_string is empty; write makes or replaces a whole file."
-    if old_string == new_string:
-        return "Not changed: old_string and new_string are the same."
+    reviewed = (notes or {}).get("grant_items")
+    box, extra = pick_box(write_sandbox or sandbox, outside, outside_sandbox or reviewed is not None)
+    if reviewed is not None:
+        path = reviewed[0]
+    if edits is None:
+        edits = [{"old_string": old_string, "new_string": new_string}]
+    if problem := edit_problem({"edits": edits}):
+        return f"Not changed: {problem}."
     megabytes = most_megabytes(limits)
     answer = run_sandboxed_io(box, {"op": "load", "path": path,
                                     "cap": megabytes << 20})
@@ -749,10 +758,20 @@ def edit(path, old_string, new_string, replace_all=False, outside_sandbox=False,
         text = before.decode("utf-8")
     except UnicodeDecodeError:
         return note(f"Not changed: {shown} isn't UTF-8 text.", extra)
-    result = replace(text, old_string, new_string, replace_all is True)
-    if isinstance(result, str):
-        return note(result.format(path=shown), extra)
-    new_text, count, first, last = result
+    new_text = text
+    count = 0
+    first, last = None, 0
+    for index, edit in enumerate(edits, 1):
+        result = replace(new_text, edit["old_string"], edit["new_string"], replace_all is True)
+        if isinstance(result, str):
+            which = f"Edit {index}: " if len(edits) > 1 else ""
+            return note(which + result.format(path=shown), extra)
+        new_text, replaced, start, end = result
+        count += replaced
+        first = min(first, start) if first is not None else start
+        last = max(last, end)
+    if len(new_text.encode("utf-8")) > megabytes << 20:
+        return note(f"Not changed: the result exceeds {megabytes} MB.", extra)
     problem = store(box, shown, before, new_text.encode("utf-8"), notes)
     if problem:
         return note(problem, extra)
@@ -769,20 +788,22 @@ def replace(text, old, new, every):
         and "\r" not in old + new
     )
     view = text.replace("\r\n", "\n") if crlf else text
-    count = view.count(old)
-    if count == 0:
+    at = view.find(old)
+    if at == -1:
         return "Not changed: old_string isn't in {path}."
-    if count > 1 and not every:
+    if not every and (second := view.find(old, at + 1)) != -1:
+        if second < at + len(old):
+            return "Not changed: old_string has overlapping matches in {path}."
         return (
-            f"Not changed: old_string occurs {count} times in {{path}}; "
+            f"Not changed: old_string occurs {view.count(old)} times in {{path}}; "
             "replace_all replaces every one."
         )
-    at = view.index(old)
+    count = view.count(old) if every else 1
     first = view.count("\n", 0, at) + 1
     last = first + new.count("\n")
     view = view.replace(old, new) if every else view.replace(old, new, 1)
     done = view.replace("\n", "\r\n") if crlf else view
-    return done, count if every else 1, first, last
+    return done, count, first, last
 
 
 # ------------------------------------------------------------ rich readers
@@ -817,35 +838,8 @@ def _resolve_target_for_worker(
     return path, path, False, None, None
 
 
-INSPECT_FILE_DESCRIPTION = (
-    "Inspect a file's structure and metadata in place (`path` or "
-    "`attachment_id`, no copy): PDF, Excel, Word, PowerPoint, images, "
-    "audio/video, archives, and text."
-)
-
-
-@tool(
-    INSPECT_FILE_DESCRIPTION,
-    optional=("path", "attachment_id"),
-    validate=_validate_source_args,
-    summary=inspect_summary,
-    traits=("side_by_side",),
-    metadata={"permissions": {"needs_permission": lambda args: False}},
-    path=("string", "File path (workspace-relative or absolute)"),
-    attachment_id=("string", "Session attachment ID"),
-    fields={
-        "kind": ("string", "Detected file kind"),
-        "media_type": ("string", "Detected MIME type"),
-        "size_bytes": ("integer", "File size in bytes"),
-        "path": ("string", "Inspected path"),
-        "attachment_id": ("string", "Inspected attachment ID"),
-    },
-)
-def inspect_file(
-    path=None,
-    attachment_id=None,
-    sandbox=None,
-    session_attachments=None,
+def inspect_document(
+    path: str = None, attachment_id: str = None, sandbox=None, session_attachments=None,
     attachments_dir=None,
 ):
     """Inspect structure and metadata of a file or attachment in place."""
@@ -879,79 +873,13 @@ def inspect_file(
     return Result(str(answer.get("text") or ""), fields=fields)
 
 
-READ_FILE_PART_DESCRIPTION = (
-    "Read a bounded slice of a file in place (`path` or `attachment_id`): "
-    "`mode='text'` for PDF/Office/spreadsheet/archive text and tables, "
-    "`mode='render'` for PNG pages/slides/images, `mode='ocr'` for local OCR."
-)
-
-
-@tool(
-    READ_FILE_PART_DESCRIPTION,
-    optional=(
-        "path", "attachment_id", "mode", "pages", "sheet", "range", "member",
-        "offset", "limit", "dpi", "crop", "allow_over_limit", "reason",
-    ),
-    validate=_validate_source_args,
-    summary=read_part_summary,
-    traits=("side_by_side",),
-    metadata={
-        "permissions": {
-            "needs_permission": lambda args: False,
-            "crossing": _over_limit_crossing,
-        },
-    },
-    path=("string", "File path (workspace-relative or absolute)"),
-    attachment_id=("string", "Session attachment ID"),
-    mode=(
-        {"type": "string", "enum": ["text", "render", "ocr"]},
-        "Mode: 'text' (default), 'render' (PNG), or 'ocr'",
-    ),
-    pages=("string", "1-based page/slide range (e.g. '1-3')"),
-    sheet=("string", "Spreadsheet sheet name"),
-    range=("string", "Spreadsheet range (e.g. 'A1:F30')"),
-    member=("string", "Archive member path"),
-    offset=("integer", "1-based start line/paragraph/row"),
-    limit=("integer", "Max lines/paragraphs/rows"),
-    dpi=("integer", "Render DPI (72-200, default 150)"),
-    crop=("string", "Image crop 'x,y,width,height'"),
-    allow_over_limit=(
-        "boolean",
-        f"Store rendered previews past the soft cap. Goes first to {TO_APPROVER}",
-    ),
-    reason=("string", "With allow_over_limit: why"),
-    fields={
-        "kind": ("string", "Detected file kind"),
-        "media_type": ("string", "Detected MIME type"),
-        "mode": ("string", "Mode used"),
-        "rendered_attachments": (
-            {"type": "array", "items": {"type": "string"}},
-            "Rendered PNG attachment IDs",
-        ),
-        "path": ("string", "Path read"),
-        "attachment_id": ("string", "Attachment ID read"),
-    },
-)
-def read_file_part(
-    path=None,
-    attachment_id=None,
-    mode="text",
-    pages=None,
-    sheet=None,
-    range=None,
-    member=None,
-    offset=None,
-    limit=None,
-    dpi=None,
-    crop=None,
-    allow_over_limit=False,
-    reason="",
-    sandbox=None,
-    notes=None,
-    limits=None,
-    session_attachments=None,
-    attachments_dir=None,
-    files_model=None,
+def read_slice(
+    path: str = None, attachment_id: str = None, mode: Literal["text", "render", "ocr"] = "text",
+    pages: str = None,
+    sheet: str = None, range: str = None, member: str = None, offset: int = None,
+    limit: int = None, dpi: int = None, crop: str = None, allow_over_limit: bool = False,
+    reason: str = '', sandbox=None, notes=None, limits=None, session_attachments=None,
+    attachments_dir=None, files_model=None,
 ):
     """Read bounded text/tables/slices or render visual PNG pages/slides."""
     if mode not in ("text", "render", "ocr"):
@@ -1064,17 +992,9 @@ def read_file_part(
     return Result(text, fields=fields, entries=tuple(rendered_entries))
 
 
-PRESENT_FILE_DESCRIPTION = (
-    "Surface a file (`path` or `attachment_id`) as a deliverable card "
-    "(`delivery='reference'`, never sent as native model media). Snapshots "
-    "workspace files within soft caps; if declined over cap, references the "
-    "workspace path in place."
-)
-
-
 @tool(
-    PRESENT_FILE_DESCRIPTION,
-    optional=("path", "attachment_id", "title", "allow_over_limit", "reason"),
+    PROMPTS,
+    injected=('sandbox', 'notes', 'limits', 'session_attachments', 'attachments_dir', 'present_file_ask'),
     validate=_validate_source_args,
     summary=present_summary,
     traits=("side_by_side",),
@@ -1083,38 +1003,12 @@ PRESENT_FILE_DESCRIPTION = (
             "needs_permission": lambda args: False,
             "crossing": _over_limit_crossing,
         },
-        "tool_boundary": {"keep_stand_ins": ("title",)},
-    },
-    path=("string", "File path to present"),
-    attachment_id=("string", "Existing attachment ID to present"),
-    title=("string", "Optional label"),
-    allow_over_limit=(
-        "boolean",
-        f"Snapshot past the soft cap. Goes first to {TO_APPROVER}",
-    ),
-    reason=("string", "With allow_over_limit: why"),
-    fields={
-        "delivery": ("string", "Always 'reference'"),
-        "snapshotted": ("boolean", "Whether snapshotted into store"),
-        "attachment_id": ("string", "Attachment ID if snapshotted"),
-        "path": ("string", "Presented file path"),
-        "name": ("string", "Display filename"),
-        "media_type": ("string", "Detected MIME type"),
-        "size_bytes": ("integer", "File size in bytes"),
     },
 )
 def present_file(
-    path=None,
-    attachment_id=None,
-    title=None,
-    allow_over_limit=False,
-    reason="",
-    sandbox=None,
-    notes=None,
-    limits=None,
-    session_attachments=None,
-    attachments_dir=None,
-    present_file_ask=None,
+    path: str = None, attachment_id: str = None, title: str = None,
+    allow_over_limit: bool = False, reason: str = '', sandbox=None, notes=None, limits=None,
+    session_attachments=None, attachments_dir=None, present_file_ask=None,
 ):
     """Surface a file as a reference-only deliverable card."""
     if attachment_id:
@@ -1364,4 +1258,4 @@ def present_file(
 
 
 # What this component offers the model, in the order it reads them.
-TOOLS = (read, write, edit, inspect_file, read_file_part, present_file)
+TOOLS = (read_file, write_file, edit_file, present_file)

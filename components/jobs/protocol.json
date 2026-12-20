@@ -48,17 +48,6 @@
             }
           ]
         },
-        "due_at": {
-          "anyOf": [
-            {
-              "type": "number"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "when the model's estimate runs out"
-        },
         "stopped_by": {
           "anyOf": [
             {
@@ -84,6 +73,11 @@
       "jobs": {
         "type": "integer",
         "description": "its running background jobs"
+      },
+      "finished_jobs": {
+        "type": "integer",
+        "minimum": 0,
+        "description": "Number of jobs in this session that have ended."
       }
     }
   },
@@ -111,6 +105,12 @@
       "fields": {
         "job": {
           "type": "string"
+        },
+        "tail_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 262144,
+          "description": "Return only this many recent bytes for a live viewer."
         }
       },
       "required": [

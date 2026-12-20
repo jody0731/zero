@@ -23,6 +23,8 @@ import json
 import threading
 import time
 
+from core import attribution
+
 # How long an id's reply is kept, and how often the old ones are swept
 KEEP_SECONDS = 24 * 3600
 SWEEP_EVERY_SECONDS = 3600
@@ -41,42 +43,42 @@ STILL_RUNNING = ("message id {id!r} is still running after {seconds} s; "
                  "send it again later for its reply")
 
 
-DIGEST_VERSION = "v2:"
+DIGEST_VERSION = "v3:"
 
 
-def legacy_request_hash(request):
-    """Pre-principal unversioned request-only digest (32 hex chars)."""
-    asked = {k: v for k, v in request.items() if k not in NOT_HASHED}
-    text = json.dumps(asked, sort_keys=True, ensure_ascii=False, default=str)
-    return hashlib.sha256(text.encode()).hexdigest()[:32]
+def caller_scope(principal=None):
+    """Canonical idempotency namespace key: '' for human user, '{kind}:{id}' for other callers."""
+    if principal is None:
+        return ""
+    actor = getattr(principal, "actor", None)
+    if actor is None or attribution.is_user_actor(actor):
+        return ""
+    return f"{actor.kind}:{actor.id}"
 
 
-def is_legacy_digest(digest):
-    """True when `digest` is a pre-upgrade unversioned request-only hash."""
-    return isinstance(digest, str) and not digest.startswith(DIGEST_VERSION)
-
-
-def matches_request_hash(stored, digest, *, legacy_digest=None, allow_legacy=False):
-    """Compare stored idempotency digest against current (and authorized legacy)."""
-    if stored == digest:
-        return True
-    if not is_legacy_digest(stored):
-        return False
-    allowed = allow_legacy() if callable(allow_legacy) else allow_legacy
-    if not allowed:
-        return False
-    expected = legacy_digest() if callable(legacy_digest) else legacy_digest
-    return expected is not None and stored == expected
+def scoped_id(msg_id, principal=None):
+    """Injective storage/in-flight key scoping `msg_id` to its caller namespace."""
+    scope = caller_scope(principal)
+    if not scope:
+        return msg_id
+    return f"p:{len(scope)}:{scope}:{msg_id}"
 
 
 def request_hash(request, *, principal=None):
     """What a request asks, as a versioned digest scoped to its principal."""
     asked = {k: v for k, v in request.items() if k not in NOT_HASHED}
-    if principal is None:
-        return legacy_request_hash(asked)
-    target = {"principal": principal.owner_key, "request": asked}
+    target = {"principal": principal.owner_key if principal else None, "request": asked}
     text = json.dumps(target, sort_keys=True, ensure_ascii=False, default=str)
     return f"{DIGEST_VERSION}{hashlib.sha256(text.encode()).hexdigest()[:32]}"
+
+
+class _InFlight:
+    __slots__ = ("digest", "done", "aborted_reply")
+
+    def __init__(self, digest):
+        self.digest = digest
+        self.done = threading.Event()
+        self.aborted_reply = None
 
 
 class MessageReplies:
@@ -99,90 +101,166 @@ class MessageReplies:
         self.swept_at = now
         self.store.forget_replies(now - KEEP_SECONDS)
 
-    def run(self, name, request, answer, *, principal=None, allow_legacy=True,
-            legacy_check=None):
-        """`answer(request)`'s reply, run once for the request's id; the
-        first reply again for an id already run."""
+    def _reply_for(self, owner_key, msg_id):
+        found = self.store.message_reply(msg_id, owner_key=owner_key)
+        if found is None and owner_key:
+            # An opaque receipt cannot establish ownership. It blocks
+            # another execution but can never authorize a replay.
+            bare = self.store.message_reply(msg_id, owner_key="")
+            if bare and not bare["request_hash"].startswith(DIGEST_VERSION):
+                return bare
+        return found
+
+    def run(self, name, request, answer, *, principal=None,
+            precheck=None, defer_claim=False, atomic_commit=False):
+        """`answer(request)`'s reply, run once for `(principal, id)`; the
+        first reply again for an id already run by the same caller."""
         msg_id = request["id"]
+        owner_key = caller_scope(principal)
+        key = (owner_key, msg_id)
         full_request = {**request, "message": name}
         digest = request_hash(full_request, principal=principal)
         with self.lock:
-            waiting = self.running.get(msg_id)
+            waiting = self.running.get(key)
             if waiting is None:
-                mine = threading.Event()
-                self.running[msg_id] = mine
+                mine = _InFlight(digest)
+                self.running[key] = mine
         if waiting is not None:
-            if not waiting.wait(self.wait_seconds):
+            if not waiting.done.wait(self.wait_seconds):
                 return error(STILL_RUNNING.format(id=msg_id,
                                                   seconds=self.wait_seconds))
-            return self._replay_checked(
-                msg_id,
-                self.store.message_reply(msg_id),
-                digest,
-                full_request,
-                name,
-                request,
-                principal,
-                allow_legacy,
-                legacy_check,
-            )
+            if waiting.aborted_reply is not None:
+                if waiting.digest != digest:
+                    return error(OTHER_REQUEST.format(id=msg_id))
+                return dict(waiting.aborted_reply)
+            return self.replay(msg_id, self._reply_for(owner_key, msg_id), digest)
         try:
-            found = self.store.message_reply(msg_id)
+            found = self._reply_for(owner_key, msg_id)
             if found is not None:
-                return self._replay_checked(
-                    msg_id,
-                    found,
-                    digest,
-                    full_request,
-                    name,
-                    request,
-                    principal,
-                    allow_legacy,
-                    legacy_check,
-                )
+                return self.replay(msg_id, found, digest)
+            if self.store.inbox_row(msg_id, owner_key=owner_key) is not None:
+                conflict = error(OTHER_REQUEST.format(id=msg_id))
+                mine.aborted_reply = conflict
+                return conflict
+            if precheck is not None:
+                short_circuit = precheck(request)
+                if short_circuit is not None:
+                    mine.aborted_reply = short_circuit
+                    return short_circuit
             if time.time() - self.swept_at > SWEEP_EVERY_SECONDS:
                 self.sweep()
-            self.store.claim_reply(msg_id, name, digest)
+            if defer_claim:
+                claimed = False
+                committed_in_tx = False
+
+                def claim():
+                    nonlocal claimed
+                    if not claimed:
+                        self.store.claim_reply(msg_id, name, digest, owner_key=owner_key)
+                        claimed = True
+
+                def commit_reply_deferred(db, tx_reply):
+                    nonlocal claimed, committed_in_tx
+                    self.store.keep_reply_in_tx(
+                        db,
+                        msg_id,
+                        json.dumps(tx_reply, ensure_ascii=False),
+                        owner_key=owner_key,
+                        message=name,
+                        request_hash=digest,
+                    )
+                    claimed = True
+                    committed_in_tx = True
+
+                try:
+                    if atomic_commit:
+                        reply = answer(request, claim, commit_reply_deferred)
+                    else:
+                        reply = answer(request, claim)
+                except ValueError:
+                    if committed_in_tx:
+                        raise
+                    conflict = error(OTHER_REQUEST.format(id=msg_id))
+                    mine.aborted_reply = conflict
+                    return conflict
+                if isinstance(reply, dict) and reply.get("status") == "seq_advanced":
+                    if claimed and not committed_in_tx:
+                        self.store.delete_reply(msg_id, owner_key=owner_key)
+                    mine.aborted_reply = reply
+                    return reply
+                if not claimed:
+                    try:
+                        claim()
+                    except ValueError:
+                        conflict = error(OTHER_REQUEST.format(id=msg_id))
+                        mine.aborted_reply = conflict
+                        return conflict
+                if not committed_in_tx:
+                    encoded = json.dumps(reply, ensure_ascii=False)
+                    if owner_key:
+                        self.store.keep_reply(msg_id, encoded, owner_key=owner_key)
+                    else:
+                        self.store.keep_reply(msg_id, encoded)
+                return reply
+            try:
+                self.store.claim_reply(msg_id, name, digest, owner_key=owner_key)
+            except ValueError:
+                conflict = error(OTHER_REQUEST.format(id=msg_id))
+                mine.aborted_reply = conflict
+                return conflict
+            if atomic_commit:
+                committed_in_tx = False
+
+                def commit_reply(db, tx_reply):
+                    nonlocal committed_in_tx
+                    self.store.keep_reply_in_tx(
+                        db,
+                        msg_id,
+                        json.dumps(tx_reply, ensure_ascii=False),
+                        owner_key=owner_key,
+                        message=name,
+                        request_hash=digest,
+                    )
+                    committed_in_tx = True
+
+                reply = answer(request, commit_reply)
+                if isinstance(reply, dict) and reply.get("status") == "seq_advanced":
+                    if not committed_in_tx:
+                        self.store.delete_reply(msg_id, owner_key=owner_key)
+                    mine.aborted_reply = reply
+                    return reply
+                if committed_in_tx and isinstance(reply, dict) and reply.get("ok") is False:
+                    # Never overwrite an already-committed transactional success receipt.
+                    return reply
+                encoded = json.dumps(reply, ensure_ascii=False)
+                # Refresh the cached reply with final post-commit fields (e.g. summary_revision);
+                # if a crash occurs before this write, commit_reply already persisted state='done'.
+                if owner_key:
+                    self.store.keep_reply(msg_id, encoded, owner_key=owner_key)
+                else:
+                    self.store.keep_reply(msg_id, encoded)
+                return reply
             reply = answer(request)
-            self.store.keep_reply(msg_id, json.dumps(reply, ensure_ascii=False))
+            if isinstance(reply, dict) and reply.get("status") == "seq_advanced":
+                self.store.delete_reply(msg_id, owner_key=owner_key)
+                mine.aborted_reply = reply
+                return reply
+            encoded = json.dumps(reply, ensure_ascii=False)
+            if owner_key:
+                self.store.keep_reply(msg_id, encoded, owner_key=owner_key)
+            else:
+                self.store.keep_reply(msg_id, encoded)
             return reply
         finally:
             with self.lock:
-                self.running.pop(msg_id, None)
-            mine.set()
-
-    @classmethod
-    def _replay_checked(cls, msg_id, found, digest, full_request, name,
-                        request, principal, allow_legacy, legacy_check):
-        if found is None or found["request_hash"] == digest:
-            return cls.replay(msg_id, found, digest)
-        allowed = (
-            legacy_check(name, request, principal)
-            if legacy_check is not None else allow_legacy
-        )
-        legacy_digest = (
-            legacy_request_hash(full_request)
-            if allowed and principal is not None
-            and is_legacy_digest(found["request_hash"]) else None
-        )
-        return cls.replay(
-            msg_id,
-            found,
-            digest,
-            legacy_digest=legacy_digest,
-            allow_legacy=allowed,
-        )
+                self.running.pop(key, None)
+            mine.done.set()
 
     @staticmethod
-    def replay(msg_id, found, digest, *, legacy_digest=None, allow_legacy=False):
+    def replay(msg_id, found, digest):
         if found is None:
             return error(CUT_OFF.format(id=msg_id))
-        if not matches_request_hash(
-            found["request_hash"],
-            digest,
-            legacy_digest=legacy_digest,
-            allow_legacy=allow_legacy,
-        ):
+        if found["request_hash"] != digest:
             return error(OTHER_REQUEST.format(id=msg_id))
         if found["state"] != "done":
             return error(CUT_OFF.format(id=msg_id))

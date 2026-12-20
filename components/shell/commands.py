@@ -1,5 +1,5 @@
-"""A bash command line as the simple commands it runs, and the prefixes
-"don't ask again" grants for it (the bash tool's Grant).
+"""Shell command lines as the simple commands it runs, and the prefixes
+"don't ask again" grants for it (the command tool's grant).
 
 A command is split into its parts (at ; && || | & newlines and parentheses),
 `bash -c` is looked inside, wrappers (`sudo`, `env`, `timeout` …) are looked
@@ -9,8 +9,11 @@ a process substitution. Every doubt makes the verdict stricter: a grant may
 miss a command it could have covered, never cover one it shouldn't.
 """
 
+import re
 import shlex
 from pathlib import Path
+
+import operating_system
 
 SHELLS = {"bash", "sh", "zsh", "dash"}
 # Words that run the rest of the line as a command
@@ -23,6 +26,7 @@ PUNCTUATION = ";&|()<>\n"
 # subcommands: OpenCode's ARITY (packages/core/src/shell/parse.ts, MIT), with a
 # few of Linux's own added. Any other program is named by its first word
 ARITY = {
+    **operating_system.native("shell").arities,
     "apt": 2, "apt-get": 2, "aws": 3, "az": 3, "bazel": 2, "brew": 2, "bun": 2,
     "bun run": 3, "bun x": 3, "cargo": 2, "cargo add": 3, "cargo run": 3, "cdk": 2,
     "cf": 2, "cmake": 2, "composer": 2, "consul": 2, "consul kv": 3, "crictl": 2,
@@ -42,7 +46,7 @@ ARITY = {
     "podman": 2, "podman container": 3, "podman image": 3, "poetry": 2, "psql": 2,
     "pulumi": 2, "pulumi stack": 3, "pyenv": 2, "rake": 2, "rbenv": 2,
     "redis-cli": 2, "resolvectl": 2, "rustup": 2, "serverless": 2, "sfdx": 3,
-    "skaffold": 2, "sls": 2, "snap": 2, "sst": 2, "swift": 2, "systemctl": 2,
+    "skaffold": 2, "sls": 2, "snap": 2, "sst": 2, "swift": 2,
     "terraform": 2, "terraform workspace": 3, "timedatectl": 2, "tmux": 2,
     "turbo": 2, "ufw": 2, "vault": 2, "vault auth": 3, "vault kv": 3, "vercel": 2,
     "volta": 2, "wp": 2, "yarn": 2, "yarn dlx": 3, "yarn run": 3,
@@ -159,7 +163,7 @@ INTERPRETERS = {
 RUNNERS = {
     "eval", "source", ".", "builtin", "trap", "watch", "setsid", "su", "sg",
     "runuser", "pkexec", "ssh", "flock", "script", "unshare", "nsenter",
-    "chroot", "parallel", "systemd-run", "strace", "ltrace", "gdb", "busybox",
+    "chroot", "parallel", *operating_system.SERVICE_LAUNCHERS, "strace", "ltrace", "gdb", "busybox",
     "firejail", "bwrap", "taskset", "chrt", "numactl", "unbuffer", "faketime",
     "fakeroot", "proot", "newgrp", "at", "batch", "dbus-launch",
 }
@@ -188,7 +192,29 @@ ACTING = {
 }
 
 
+def powershell_prefixes(text):
+    """Offer a literal cmdlet or Git subcommand only for a single static statement."""
+    if not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]*(?:[ \t]+[a-zA-Z0-9_./:\\-]+)*", text):
+        return None
+    name, *args = text.split()
+    name = name.casefold()
+    if name in ("git", "git.exe") and args and re.fullmatch(r"[a-z][a-z-]*", args[0]):
+        return [f"{name} {args[0]}"]
+    if re.fullmatch(r"(?:get|test|set|new|remove|clear|copy|move|rename|write|select|measure)-[a-z]+", name):
+        return [name]
+    return None
+
+
 def prefixes(command):
+    dialect = operating_system.probe().dialect
+    if dialect == "powershell":
+        return powershell_prefixes(command)
+    if dialect == "bash":
+        return bash_prefixes(command)
+    return None
+
+
+def bash_prefixes(command):
     """Each part's prefix, or None for a command no grant may cover."""
     try:
         parts = split(command)
@@ -317,4 +343,5 @@ def prefix_words(grant):
     words = names[0] if len(names) == 1 else (
         ", ".join(names[:-1]) + f" and {names[-1]}"
     )
-    return f"{words} commands"
+    shell = " PowerShell" if grant.get("dialect") == "powershell" else ""
+    return f"{words}{shell} commands"

@@ -2,7 +2,7 @@
 
 import shutil
 
-from core.components import ComponentManifest, ServiceBuild, SessionBuild
+from core.components import ComponentManifest, Diagnostic, ServiceBuild, SessionBuild
 from components.files import SETTINGS
 from components.files.hooks import PresentFileLimit
 from components.files.seen import ChangedFiles, SeenFiles
@@ -37,14 +37,9 @@ def doctor(workspace=None):
     lines = []
     for binary, purpose in OPTIONAL_BINARIES:
         found = shutil.which(binary)
-        if found:
-            lines.append(("✓", f"Optional {binary} ({purpose}): {found}"))
-        else:
-            lines.append((
-                "!",
-                f"Optional {binary} not found ({purpose} unavailable; "
-                "core file readers still work)",
-            ))
+        detail = (f"Optional {binary} ({purpose}): {found}" if found else
+                  f"Optional {binary} not found ({purpose} unavailable. Core file readers still work.)")
+        lines.append(Diagnostic.optional("host", found, detail, "optional_binary"))
     return lines
 
 

@@ -1,6 +1,6 @@
 """The consent check: is the user's reply to an ask a plain yes?
 
-The third model part, beside the doer and the judge. It sees only the question
+The consent model sees only the question
 as the user saw it (the command, and why it was asked) and the user's reply,
 never the session's history or any command output, so nothing a command printed
 can talk it into a yes. It decides one thing: is the reply an unconditional yes
@@ -15,32 +15,10 @@ import time
 
 from core import entries
 from core.asking import NO, YES
-from core.llm import complete, request_error_text
+from core.llm import QuotaExhausted, complete, is_quota_exhausted, request_error_text, request_failure
 
-PROMPT = """
-An assistant asked the user for permission before running a command on the
-user's computer. You read the user's reply and decide one thing: is it a plain
-yes to running exactly this command, now?
+from components.permissions.prompts import PROMPTS
 
-- Yes: the reply approves it without conditions, in any words ("y", "yes",
-  "sure", "go ahead", "ok, do it", "why not").
-- Not yes: a no; a question; a condition or a change ("yes, but with -n first",
-  "only the first one"); hesitation ("hmm", "wait"); anything about something
-  else. These go to the assistant as a message, and it can ask again.
-- When unsure, it is not a yes.
-
-Some questions offer more than a yes, under "choices": "session" (yes, and
-the kind of command it names runs without asking for the rest of this
-session) and "saved" (the same, in every session from now on). A reply that
-asks not to be asked again for these picks "session" ("yes, and don't ask
-again"); one that asks for that beyond this session picks "saved" ("always
-allow these, from now on"). Any other yes is choice "yes". A reply asking for
-more than a choice names (every command, anything at all) has a condition.
-
-Answer with JSON only:
-{"yes": true or false, "choice": "yes", "session" or "saved", "reason": "..."}
-reason: a few words on how you read the reply.
-""".strip()
 
 SCHEMA = {
     "name": "consent",
@@ -48,7 +26,7 @@ SCHEMA = {
         "type": "object",
         "properties": {
             "yes": {"type": "boolean"},
-            "choice": {"type": "string", "enum": ["yes", "session", "saved"]},
+            "choice": {"type": "string", "enum": ["yes", "session", "project", "saved"]},
             "reason": {"type": "string"},
         },
         "required": ["yes", "choice", "reason"],
@@ -75,7 +53,7 @@ def parse(content):
     verdict = {"yes": data["yes"], "reason": reason.strip()}
     # Lenient: an API without strict output
     choice = data.get("choice", "yes")
-    if choice not in ("yes", "session", "saved"):
+    if choice not in ("yes", "session", "project", "saved"):
         raise ConsentError(f"no such choice: {choice!r}")
     if data["yes"]:
         verdict["choice"] = choice
@@ -86,6 +64,7 @@ def parse(content):
 # them
 OFFERS = {
     "session": "yes, and {what} run without asking for the rest of this session",
+    "project": "yes, and allow {what} in this project from now on",
     "saved": "yes, and {what} run without asking in every session from now on",
 }
 
@@ -128,26 +107,24 @@ class Consent:
         self.progress = model.progress
 
     def message(self, asked, reply):
-        return (
-            "The question the user saw, as JSON:\n"
-            f"{json.dumps(asked, ensure_ascii=False)}\n\n"
-            "The user's reply, as a JSON string:\n"
-            f"{json.dumps(reply, ensure_ascii=False)}"
-        )
+        return PROMPTS.text("consent_message", asked=json.dumps(asked, ensure_ascii=False),
+                            reply=json.dumps(reply, ensure_ascii=False))
 
-    def decide(self, asked, reply):
+    def decide(self, asked, reply, *, registration_id=None):
         """A dict: yes (True only for a plain yes), reason or error, seconds,
         tokens and the model's thinking when it shows it."""
         t0 = time.monotonic()
         conversation = (
-            entries.root("system_prompt", "system", text=PROMPT),
+            entries.root("system_prompt", "system", text=PROMPTS.text("consent")),
             entries.root("text", "user", text=self.message(asked, reply)),
         )
         tokens = thought = None
         try:
             seconds = self.asked.silence()
             reply = complete(
-                self.asked.api, self.asked.client_for(seconds), self.served_name,
+                self.asked.api,
+                self.asked.client_for(seconds, registration_id=registration_id),
+                self.served_name,
                 conversation, silence=seconds,
                 **self.asked.request_options(zero_temperature=True),
                 **self.json_request(SCHEMA), **self.progress(),
@@ -159,10 +136,17 @@ class Consent:
             # Only an offered grant counts; any other is a plain yes
             if verdict.get("choice") not in ("yes", *asked.get("choices", {})):
                 verdict["choice"] = "yes"
+        except QuotaExhausted:
+            raise
         except Exception as e:
-            # An API error, a bad verdict, anything: not a yes. The reply goes to
-            # the agent as a message instead
-            detail = request_error_text(e, getattr(self.asked, "client", None))
+            client = getattr(self.asked, "client", None)
+            if is_quota_exhausted(e):
+                server = self.asked.server
+                raise QuotaExhausted(request_failure(
+                    e, "generate_reply", server.name, title=server.title,
+                )) from None
+            # An ordinary failure leaves the reply for the agent to read.
+            detail = request_error_text(e, client)
             verdict = {"yes": False, "error": detail}
         verdict["seconds"] = round(time.monotonic() - t0, 1)
         verdict["model"] = self.model

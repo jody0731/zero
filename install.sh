@@ -1,16 +1,9 @@
 #!/bin/sh
-# Z.E.R.O.'s installer. It fetches the newest release for this machine (ZERO
-# with its own Python inside) from GitHub, or from the mirror ZERO_RELEASES_URL
-# names, checks its sha256, unpacks it and hands it to its own `zero install`:
-# the release goes in ~/.local/share/zero, the zero command in ~/.local/bin,
-# then `zero doctor` tries what ZERO needs from the machine. No Python, git or
-# pip is needed. Run again, it installs the newest again, which repairs an
-# install. ZERO's home (~/.zero) is made on first use and never touched here.
-#
-#   install.sh [--bin DIR] [--dir DIR] [--version VERSION]
-#       --bin: where the zero command goes (~/.local/bin)
-#       --dir: where releases go (~/.local/share/zero)
-#       --version: a release other than the newest, as 0.7.5.3
+# Install the self-contained command for this user.
+# Usage: install.sh [--bin DIR] [--dir DIR] [--version VERSION]
+# Use the signed candidate's installer, which embeds the publisher key.
+# ZERO_RELEASES_URL sets the release mirror. It cannot set the key.
+# Installation leaves ZERO_HOME untouched.
 set -eu
 
 SOURCE=${ZERO_RELEASES_URL:-https://github.com/jody0731/zero}
@@ -33,7 +26,7 @@ while [ $# -gt 0 ]; do
             shift 2
             ;;
         -h | --help)
-            sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
@@ -43,10 +36,11 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-case "$(uname -s)" in
-    Linux) MACHINE="$(uname -m)-linux" ;;
+case "$(uname -s):$(uname -m)" in
+    Linux:x86_64) MACHINE=x86_64-linux ;;
+    Darwin:arm64) MACHINE=aarch64-macos ;;
     *)
-        echo "ZERO runs on Linux for now; this machine is $(uname -s)." >&2
+        echo "ZERO needs x86_64 Linux or Apple Silicon macOS. Found $(uname -s) $(uname -m)." >&2
         exit 1
         ;;
 esac
@@ -70,7 +64,10 @@ elif command -v shasum >/dev/null 2>&1; then
 else
     missing="$missing coreutils"
 fi
-command -v bwrap >/dev/null 2>&1 || missing="$missing bubblewrap"
+command -v openssl >/dev/null 2>&1 || missing="$missing openssl"
+if [ "$MACHINE" = x86_64-linux ]; then
+    command -v bwrap >/dev/null 2>&1 || missing="$missing bubblewrap"
+fi
 if [ -n "$missing" ]; then
     echo "ZERO needs:$missing" >&2
     echo "On Debian or Ubuntu: sudo apt install$missing" >&2
@@ -104,32 +101,40 @@ if [ -z "$VERSION" ]; then
     fi
     VERSION=${page##*/tag/v}
 fi
-case "$VERSION" in
-    "" | *[!0-9.]*)
-        echo "ZERO's installer found no release at $SOURCE ($VERSION)." >&2
-        exit 1
-        ;;
-esac
+if ! printf '%s\n' "$VERSION" | grep -Eq '^(0|[1-9][0-9]{0,8})(\.(0|[1-9][0-9]{0,8})){2,3}$' ||
+    [ "$VERSION" != "$(printf '%s' "$VERSION" | tr -cd '0-9.')" ]; then
+    echo "ZERO's installer found no release at $SOURCE." >&2
+    exit 1
+fi
 
 NAME="zero-$VERSION-$MACHINE.tar.gz"
 URL="$SOURCE/releases/download/v$VERSION/$NAME"
 SCRATCH=$(mktemp -d)
 trap 'rm -rf "$SCRATCH"' EXIT
 trap 'exit 1' INT TERM
+cat > "$SCRATCH/publisher.pem" <<'PEM'
+@ZERO_PUBLISHER_PEM@
+PEM
+if ! grep -q '^-----BEGIN PUBLIC KEY-----$' "$SCRATCH/publisher.pem"; then
+    echo "Use install.sh from the ZERO release assets. This source template has no publisher key." >&2
+    exit 1
+fi
 echo "Fetching $NAME from $SOURCE."
-if ! fetch "$URL.sha256" "$SCRATCH/$NAME.sha256"; then
-    echo "ZERO $VERSION has no archive for this machine ($MACHINE)." >&2
+MANIFEST="$SOURCE/releases/download/v$VERSION/zero-$VERSION-$MACHINE.manifest"
+fetch "$MANIFEST" "$SCRATCH/manifest"
+fetch "$MANIFEST.sig" "$SCRATCH/signature"
+openssl dgst -sha256 -verify "$SCRATCH/publisher.pem" -signature "$SCRATCH/signature" "$SCRATCH/manifest"
+if [ "$(head -n 1 "$SCRATCH/manifest")" != "ZERO $VERSION $MACHINE" ]; then
+    echo "The release signature names another version or machine." >&2
     exit 1
 fi
-if ! fetch "$URL" "$SCRATCH/$NAME"; then
-    echo "The download of $NAME didn't finish; nothing was installed." >&2
-    exit 1
-fi
-expected=$(cut -d ' ' -f 1 "$SCRATCH/$NAME.sha256")
+fetch "$URL.sha256" "$SCRATCH/$NAME.sha256"
+fetch "$URL" "$SCRATCH/$NAME"
 actual=$(cd "$SCRATCH" && $SUM "$NAME" | cut -d ' ' -f 1)
-if [ "$expected" != "$actual" ]; then
-    echo "$NAME's sha256 isn't the one its release states; nothing was" \
-        "installed." >&2
+printf '%s  %s\n' "$actual" "$NAME" > "$SCRATCH/actual"
+if ! cmp -s "$SCRATCH/actual" "$SCRATCH/$NAME.sha256" ||
+   ! grep -Fqx "$actual  $NAME" "$SCRATCH/manifest"; then
+    echo "$NAME's sha256 isn't the one its release states. Nothing was installed." >&2
     exit 1
 fi
 mkdir "$SCRATCH/unpacked"
@@ -140,8 +145,7 @@ if [ ! -x "$RELEASE/bin/zero" ]; then
     exit 1
 fi
 
-# The release installs itself: copied into the install folder, tried, made
-# current, the zero command written; then zero doctor
+# The release publishes its engine and command together.
 set -- install
 if [ -n "$BIN" ]; then
     set -- "$@" --bin "$BIN"

@@ -24,7 +24,6 @@ ENTRY_SPECS = (
         frozenset(("media",)),
         role="media",
         public_fields=SPEECH_CACHE_PUBLIC_FIELDS,
-        redact=False,
     ),
 )
 

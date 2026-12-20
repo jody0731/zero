@@ -124,9 +124,10 @@ def _is_svg_attachment(node):
     if not isinstance(path, str) or not path:
         return False
     # Old entries can carry a raster hint for XML. Inspect only a regular file.
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    from operating_system import files
+    flags = os.O_RDONLY | files.O_NONBLOCK | files.O_NOFOLLOW
     try:
-        descriptor = os.open(path, flags)
+        descriptor = files.open(path, flags)
         with os.fdopen(descriptor, "rb") as stream:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                 return False
@@ -326,9 +327,10 @@ class Size:
     estimated: int
 
 
-def _schema_tokens(schemas, tokens):
+def schema_tokens(schemas, tokens=tokens):
+    """Count tool schemas in the compact JSON form sent with requests."""
     return tokens(json.dumps(schemas() if callable(schemas) else schemas,
-                             ensure_ascii=False))
+                             ensure_ascii=False, separators=(",", ":")))
 
 
 def _owner_ids(entries_slice):
@@ -398,7 +400,7 @@ def measure(records, conversation, schemas, tokens=tokens, *, prepared=None,
                         guessed += entry_tokens(
                             conversation[0], tokens, include_media=False,
                         )
-                        guessed += _schema_tokens(schemas, tokens)
+                        guessed += schema_tokens(schemas, tokens)
                     return Size(base_text + guessed, guessed)
                 if not include_media:
                     guessed = sum(
@@ -409,7 +411,7 @@ def measure(records, conversation, schemas, tokens=tokens, *, prepared=None,
                         guessed += entry_tokens(
                             conversation[0], tokens, include_media=False,
                         )
-                        guessed += _schema_tokens(schemas, tokens)
+                        guessed += schema_tokens(schemas, tokens)
                     return Size(base_text + guessed, guessed)
                 guessed = sum(
                     entry_tokens(
@@ -422,7 +424,7 @@ def measure(records, conversation, schemas, tokens=tokens, *, prepared=None,
                     guessed += entry_tokens(
                         conversation[0], tokens, include_media=False,
                     )
-                    guessed += _schema_tokens(schemas, tokens)
+                    guessed += schema_tokens(schemas, tokens)
                 return Size(last.get("prompt_tokens") + guessed, guessed)
     use_local_media = include_media and prepared is None
     guessed = sum(
@@ -434,7 +436,7 @@ def measure(records, conversation, schemas, tokens=tokens, *, prepared=None,
     )
     if prepared is not None:
         guessed += prepared.media_tokens
-    guessed += _schema_tokens(schemas, tokens)
+    guessed += schema_tokens(schemas, tokens)
     return Size(guessed, guessed)
 
 
@@ -444,8 +446,7 @@ def fixed_tokens(records, conversation, schemas, tokens=tokens):
     never more than the smallest prompt a call on this model has sent, which
     held them and more. A token a byte counted a start of 6.4k tokens as
     25k, and a fresh context's room as below zero (7.3's eval)."""
-    found = tokens(entries.project(conversation[0])) + tokens(
-        json.dumps(schemas, ensure_ascii=False))
+    found = tokens(entries.project(conversation[0])) + schema_tokens(schemas, tokens)
     for record in reversed(records):
         entry = record.entry
         if changes_model(entry):
@@ -508,8 +509,7 @@ def bytes_a_token(records):
             later, between = None, 0
             contaminated, later_media = False, None
             continue
-        projected = replay.model_entry(record)
-        if projected is not None:
+        for projected in replay.model_entries(record):
             if entry_has_inline_media(projected):
                 contaminated = True
             between += entry_bytes(projected)

@@ -19,12 +19,11 @@ import threading
 import time
 
 from components.media import transcribe
-from components.model import SERVICE_CURRENT_SERVER, SERVICE_OFF, servers
+from components.model import SERVICE_AUTO, SERVICE_OFF, servers
 from components.model.apis.stt import LocalWhisper, STTError
 from components.model.apis.stt_live import (
     MAX_SAMPLE_RATE,
     MIN_SAMPLE_RATE,
-    live_sample_rate,
     live_stt_class,
     pcm16_to_wav,
     resample_pcm16_mono,
@@ -32,17 +31,20 @@ from components.model.apis.stt_live import (
 )
 from components.model.servers import ModelServerError
 from components.sandbox.sandbox import harness_free_env
-from core.llm import redact_key, safe_error_text
+from core.llm import clean_error_text
 
 DEFAULT_INACTIVITY_SECONDS = 60.0
 # Bound in-memory buffered PCM for batch fallback (8 MiB raw PCM ~ 256s @ 16kHz).
 MAX_DICTATION_BYTES = 8 * 1024 * 1024
 MAX_CHUNK_PCM_BYTES = 512 * 1024
-EVENT_QUEUE_MAX = 256
 
 
 class DictationError(Exception):
-    """A dictation error safe to return to the caller."""
+    """A dictation error with optional text for review by the owning caller."""
+
+    def __init__(self, message, *, draft=None):
+        super().__init__(message)
+        self.draft = draft
 
 
 @dataclass
@@ -58,17 +60,90 @@ class _DictationSession:
     next_seq: int = 0
     closed: bool = False
     cancelled: bool = False
+    unconfirmed: bool = False
     live_adapter: object = None
     reader_thread: threading.Thread | None = None
     pcm_buffer: bytearray = field(default_factory=bytearray)
-    final_segments: list[str] = field(default_factory=list)
-    interim_text: str = ""
-    error: str | None = None
+    transcript: "Transcript" = field(default_factory=lambda: Transcript())
     done_event: threading.Event = field(default_factory=threading.Event)
     lock: threading.Lock = field(default_factory=threading.Lock)
     outbound_lock: threading.Lock = field(default_factory=threading.Lock)
-    subscribers: list[queue.Queue] = field(default_factory=list)
-    history: list[dict] = field(default_factory=list)
+
+
+class Transcript:
+    """Store finalized segments once and replace the provisional tail in place."""
+
+    def __init__(self):
+        self.changed = threading.Condition()
+        self.segments = []
+        self.interim = None
+        self.end = None
+
+    def update(self, kind, text, item_id=None):
+        with self.changed:
+            if self.end:
+                return
+            event = {"event": kind, "text": text, "item_id": item_id}
+            if kind == "final":
+                self.segments.append(event)
+                self.interim = None
+            else:
+                self.interim = event
+            self.changed.notify_all()
+
+    def finish(self, **fields):
+        with self.changed:
+            if not self.end:
+                self.end = fields
+                self.changed.notify_all()
+            return self.end
+
+    def draft(self):
+        """Include any provisional tail when returning unfinished speech for review."""
+        with self.changed:
+            words = [segment["text"].strip() for segment in self.segments]
+            if self.interim:
+                words.append(self.interim["text"].strip())
+            return " ".join(word for word in words if word)
+
+    def result(self, *, live=False):
+        with self.changed:
+            if self.end and "error" in self.end:
+                raise DictationError(self.end["error"])
+            if self.interim and self.interim["text"]:
+                raise DictationError("The last dictation segment was unfinished. Review the draft.")
+            text = self.draft()
+            if live and not text:
+                raise DictationError("No final transcription received. Review the draft.")
+            return text
+
+
+class TranscriptReader:
+    """A slow subscriber holds a cursor, never a queue that can drop completion."""
+
+    def __init__(self, session):
+        self.transcript = session.transcript
+        self.dictation_id = session.dictation_id
+        self.index = 0
+        self.interim = None
+
+    def get(self, timeout):
+        t = self.transcript
+        with t.changed:
+            if not t.changed.wait_for(
+                lambda: self.index < len(t.segments) or t.end or t.interim is not self.interim,
+                timeout,
+            ):
+                raise queue.Empty
+            if self.index < len(t.segments):
+                event = t.segments[self.index]
+                self.index += 1
+                self.interim = None
+            elif t.end:
+                event = t.end
+            else:
+                event = self.interim = t.interim
+            return {"dictation_id": self.dictation_id, **event}
 
 
 class DictationManager:
@@ -82,10 +157,11 @@ class DictationManager:
         ws_connect=None,
         services_provider=None,
     ):
+        self.control_paths = None
         self.inactivity_seconds = float(inactivity_seconds)
         self.transport = transport
         self.ws_connect = ws_connect
-        self._services_provider = services_provider or transcribe.available_stt_services
+        self._services_provider = services_provider or transcribe.dictation_services
         self._lock = threading.Lock()
         self._sessions: dict[str, _DictationSession] = {}
         self._stop_reaper = threading.Event()
@@ -134,7 +210,7 @@ class DictationManager:
             self._abort_session(item, reason="dictation expired after inactivity")
 
     def _resolve_frozen_service(self, *, model, stt_service):
-        saved = SERVICE_CURRENT_SERVER if stt_service is None else stt_service
+        saved = SERVICE_AUTO if stt_service is None else stt_service
         if saved == SERVICE_OFF:
             raise DictationError("Speech-to-text is off in settings.")
         model_server = None
@@ -167,9 +243,11 @@ class DictationManager:
     ):
         """Resolve and freeze the dictation route before any audio leaves."""
         frozen = self._resolve_frozen_service(model=model, stt_service=stt_service)
-        live_cls = live_stt_class(frozen.api)
-        want_live = (mode != "batch") and live_cls is not None
-        target_rate = live_sample_rate(frozen.api) if want_live else 16000
+        live_cls = live_stt_class(frozen) if mode != "batch" else None
+        want_live = live_cls is not None
+        if not want_live and not frozen.supports_batch:
+            raise DictationError(f"{frozen.name} offers live transcription only.")
+        target_rate = live_cls.SAMPLE_RATE if want_live else 16000
         did = f"dict-{secrets.token_hex(16)}"
         clean_lang = (
             language if isinstance(language, str) and language.strip() else None
@@ -189,13 +267,14 @@ class DictationManager:
             try:
                 adapter.connect()
             except STTError as error:
+                if not frozen.supports_batch:
+                    raise DictationError(str(error)) from None
                 # Automatic bounded same-route batch fallback on the frozen service.
                 sess.mode = "batch"
                 sess.target_rate = 16000
                 sess.live_adapter = None
-                warning = safe_error_text(
+                warning = clean_error_text(
                     f"Dictation warning for {frozen.name}: using batch mode. {error}",
-                    key=frozen.key,
                 )
                 print(warning, file=sys.stderr)
             else:
@@ -236,77 +315,27 @@ class DictationManager:
             raise DictationError("dictation has already ended")
         return sess
 
-    def _publish(self, sess, event):
-        with sess.lock:
-            sess.history.append(event)
-            for box in list(sess.subscribers):
-                try:
-                    box.put_nowait(event)
-                except queue.Full:
-                    pass
-
     def _read_live(self, sess):
-        adapter = sess.live_adapter
+        transcript = sess.transcript
         try:
-            while not sess.cancelled and not sess.done_event.is_set():
-                events = adapter.recv_events(timeout=0.2)
-                for ev in events:
-                    if ev.kind == "interim":
-                        with sess.lock:
-                            sess.interim_text = ev.text
-                        self._publish(sess, {
-                            "event": "interim",
-                            "dictation_id": sess.dictation_id,
-                            "text": ev.text,
-                            "full_text": self._full_text(sess),
-                        })
-                    elif ev.kind == "final":
-                        with sess.lock:
-                            if ev.text:
-                                sess.final_segments.append(ev.text)
-                            sess.interim_text = ""
-                        self._publish(sess, {
-                            "event": "final",
-                            "dictation_id": sess.dictation_id,
-                            "text": ev.text,
-                            "item_id": ev.item_id,
-                            "full_text": self._full_text(sess),
-                        })
+            while not sess.done_event.is_set():
+                for ev in sess.live_adapter.recv_events(timeout=0.2):
+                    if ev.kind in ("interim", "final"):
+                        transcript.update(ev.kind, ev.text, ev.item_id)
                     elif ev.kind == "error":
+                        transcript.finish(event="error", error=ev.error or "Live transcription failed.", bye="error")
+                        return
+                    elif ev.kind in ("done", "unconfirmed"):
                         with sess.lock:
-                            sess.error = ev.error or "live transcription error"
-                        self._publish(sess, {
-                            "event": "error",
-                            "dictation_id": sess.dictation_id,
-                            "error": sess.error,
-                        })
-                        sess.done_event.set()
+                            closing = sess.closed
+                            sess.unconfirmed = ev.kind == "unconfirmed"
+                        if not closing:
+                            transcript.finish(event="error", error="Live transcription ended early.", bye="error")
                         return
-                    elif ev.kind == "done":
-                        sess.done_event.set()
-                        return
+        except Exception as exc:
+            transcript.finish(event="error", error=f"Live transcription failed ({type(exc).__name__}).", bye="error")
         finally:
-            if adapter is not None:
-                for ev in adapter.flush():
-                    if ev.kind == "final" and ev.text:
-                        with sess.lock:
-                            sess.final_segments.append(ev.text)
-                        self._publish(sess, {
-                            "event": "final",
-                            "dictation_id": sess.dictation_id,
-                            "text": ev.text,
-                            "item_id": ev.item_id,
-                            "full_text": self._full_text(sess),
-                        })
             sess.done_event.set()
-
-    @staticmethod
-    def _full_text(sess):
-        with sess.lock:
-            parts = list(sess.final_segments)
-            if sess.interim_text:
-                parts.append(sess.interim_text)
-        return " ".join(p.strip() for p in parts if p and p.strip())
 
     def chunk(self, dictation_id, owner_key, *, seq, data_b64, sample_rate=None):
         """Accept one ordered PCM16 mono chunk for an active dictation."""
@@ -416,6 +445,7 @@ class DictationManager:
             }
             if sess.service.api is LocalWhisper:
                 kwargs["env"] = harness_free_env()
+                kwargs["control_paths"] = self.control_paths
             answer = sess.service.api.transcribe(
                 sess.service, str(wav_path), **kwargs,
             )
@@ -423,13 +453,10 @@ class DictationManager:
             raise DictationError(str(exc)) from None
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
-        text = answer.text
-        if key := redact_key(sess.service.key):
-            text = text.replace(key, "[redacted]")
-        return text
+        return answer.text
 
-    def stop(self, dictation_id, owner_key, *, drain_seconds=3.0):
-        """Finish dictation and return raw verbatim transcript text."""
+    def stop(self, dictation_id, owner_key, *, allow_draft=False, drain_seconds=3.0):
+        """Only confirmed speech is returned as text suitable for submission."""
         sess = self._get_owned(dictation_id, owner_key)
         with sess.outbound_lock:
             with sess.lock:
@@ -440,60 +467,41 @@ class DictationManager:
                 adapter = sess.live_adapter
                 reader = sess.reader_thread
                 mode = sess.mode
-            if mode == "live" and adapter is not None:
+        transcript = sess.transcript
+        try:
+            if mode == "live":
                 try:
                     adapter.commit()
-                except Exception:
-                    pass
-
-        if mode == "live" and adapter is not None:
-            sess.done_event.wait(timeout=drain_seconds)
-            adapter.close()
-            if reader is not None and reader.is_alive():
-                reader.join(timeout=1.0)
-            final_text = self._full_text(sess)
-            err = sess.error
-        else:
-            err = None
-            try:
-                final_text = self._run_batch_transcription(sess)
-            except DictationError as exc:
-                err = str(exc)
-                final_text = ""
-                self._publish(sess, {
-                    "event": "error",
-                    "dictation_id": dictation_id,
-                    "error": err,
-                })
-                self._publish(sess, {
-                    "event": "done",
-                    "dictation_id": dictation_id,
-                    "text": "",
-                    "bye": "error",
-                })
-                raise
-            if final_text:
-                with sess.lock:
-                    sess.final_segments = [final_text]
-                    sess.interim_text = ""
-                self._publish(sess, {
-                    "event": "final",
-                    "dictation_id": dictation_id,
-                    "text": final_text,
-                    "full_text": final_text,
-                })
-
-        self._publish(sess, {
-            "event": "done",
-            "dictation_id": dictation_id,
-            "text": final_text,
-            "bye": "done",
-        })
-        if err and not final_text:
-            raise DictationError(err)
+                    drained = sess.done_event.wait(timeout=drain_seconds)
+                except DictationError:
+                    raise
+                except Exception as exc:
+                    raise DictationError(f"Could not finish dictation ({type(exc).__name__}).") from None
+                finally:
+                    sess.done_event.set()
+                    adapter.close()
+                    reader.join(timeout=1.0)
+                if not drained:
+                    # Silence after the last finalized utterance may produce
+                    # no further frames. Only inspect it once the reader exits.
+                    if reader.is_alive() or not adapter.can_finish_draft:
+                        raise DictationError("Timed out finishing dictation. Review the draft.")
+                    sess.unconfirmed = True
+            else:
+                text = self._run_batch_transcription(sess)
+                if text:
+                    transcript.update("final", text)
+            words = transcript.result(live=mode == "live")
+            if sess.unconfirmed and not allow_draft:
+                raise DictationError("Final audio was not confirmed. Review the draft.")
+        except DictationError as exc:
+            end = transcript.finish(event="error", error=str(exc), bye="error")
+            raise DictationError(end["error"], draft=transcript.draft()) from None
+        result = {"draft": words} if sess.unconfirmed else {"text": words}
+        transcript.finish(event="done", bye="done", **result)
         return {
             "dictation_id": dictation_id,
-            "text": final_text,
+            **result,
             "service": sess.service.name,
             "mode": mode,
         }
@@ -506,17 +514,10 @@ class DictationManager:
             sess.cancelled = True
             sess.last_activity = time.monotonic()
             adapter = sess.live_adapter
+        sess.transcript.finish(event="done", text="", cancelled=True, reason=reason, bye="cancelled")
+        sess.done_event.set()
         if adapter is not None:
             adapter.close()
-        sess.done_event.set()
-        self._publish(sess, {
-            "event": "done",
-            "dictation_id": sess.dictation_id,
-            "text": "",
-            "cancelled": True,
-            "reason": reason,
-            "bye": "cancelled",
-        })
 
     def cancel(self, dictation_id, owner_key):
         """Abort an active dictation and discard any buffered audio."""
@@ -525,17 +526,5 @@ class DictationManager:
         return {"dictation_id": dictation_id, "cancelled": True}
 
     def subscribe(self, dictation_id, owner_key):
-        """Return `(history_events, live_queue, unsubscribe_fn)` for streaming."""
         sess = self._get_owned(dictation_id, owner_key, allow_closed=True)
-        box = queue.Queue(maxsize=EVENT_QUEUE_MAX)
-        with sess.lock:
-            history = list(sess.history)
-            if not any("bye" in ev for ev in history):
-                sess.subscribers.append(box)
-
-        def unsubscribe():
-            with sess.lock:
-                if box in sess.subscribers:
-                    sess.subscribers.remove(box)
-
-        return history, box, unsubscribe
+        return TranscriptReader(sess)

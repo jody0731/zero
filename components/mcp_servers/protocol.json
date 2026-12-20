@@ -1,7 +1,7 @@
 {
   "messages": {
     "mcp/list": {
-      "about": "The MCP servers whose tools ZERO's sessions use, as the user listed them, each with its state (starting, ready, failed, gone, stopped), its error and how many tools it offers; and what the list says that ZERO can't use. Values of env and headers are left out.",
+      "about": "The MCP servers whose tools ZERO's sessions use, as the user listed them, each with its state (idle, starting, ready, failed, gone, stopped), its error and how many tools it offers; and what the list says that ZERO can't use. Values of env and headers are left out.",
       "reply": {
         "servers": {
           "type": "array",
@@ -9,7 +9,7 @@
             "type": "object",
             "additionalProperties": true
           },
-          "description": "name, transport, command, args, env, cwd, url, headers, tools, start_seconds, call_seconds, state, error, protocol_version"
+          "description": "name, transport, command, args, env, cwd, url, headers, auth, stateful, tools, start_seconds, call_seconds, idle_seconds, state, cached, error, protocol_version, instructions, has_resources, has_prompts, session_copies"
         },
         "notes": {
           "type": "array",
@@ -37,7 +37,7 @@
       }
     },
     "mcp/add": {
-      "about": "An MCP server listed (a command ZERO starts, or a url), or copied from another agent's list (`from`: claude or codex; `tools` may narrow it); then started, the reply saying how its start went. One that fails stays listed.",
+      "about": "An MCP server listed (a command ZERO starts, or a url over http or sse), or copied from another agent's list (`from`: claude, codex, or opencode; optional `source_name`; `tools` may narrow it); then probed once to cache its tools, resources, prompts, and instructions and closed to idle, the reply saying how the probe went. One that fails stays listed.",
       "fields": {
         "name": {
           "type": "string"
@@ -63,11 +63,34 @@
         "url": {
           "type": "string"
         },
+        "transport": {
+          "enum": [
+            "http",
+            "sse"
+          ]
+        },
         "headers": {
           "type": "object",
           "additionalProperties": {
             "type": "string"
           }
+        },
+        "auth": {
+          "enum": [
+            "oauth"
+          ]
+        },
+        "oauth_scopes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "oauth_client_id": {
+          "type": "string"
+        },
+        "stateful": {
+          "type": "boolean"
         },
         "tools": {
           "type": "array",
@@ -81,14 +104,21 @@
         "call_seconds": {
           "type": "number"
         },
+        "idle_seconds": {
+          "type": "number"
+        },
         "outside_sandbox": {
           "type": "boolean"
         },
         "from": {
           "enum": [
             "claude",
-            "codex"
+            "codex",
+            "opencode"
           ]
+        },
+        "source_name": {
+          "type": "string"
         }
       },
       "required": [
@@ -122,6 +152,247 @@
       "reply": {
         "removed": {
           "type": "string"
+        }
+      },
+      "changes": true
+    },
+    "mcp/login_start": {
+      "about": "Start an OAuth 2.1 sign-in flow for an MCP server configured with auth=oauth.",
+      "fields": {
+        "name": {
+          "type": "string"
+        },
+        "registration_id": {
+          "type": "string"
+        },
+        "new_account": {
+          "type": "boolean"
+        },
+        "replace": {
+          "type": "boolean"
+        },
+        "device_name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "reply": {
+        "login_id": {
+          "type": "string"
+        },
+        "expires_at": {
+          "type": "string"
+        },
+        "flow": {
+          "type": "string"
+        },
+        "supports_manual_callback": {
+          "type": "boolean"
+        },
+        "auth_url": {
+          "type": "string"
+        },
+        "redirect_uri": {
+          "type": "string"
+        }
+      },
+      "changes": true
+    },
+    "mcp/login_status": {
+      "about": "Poll an in-progress MCP server OAuth sign-in attempt.",
+      "fields": {
+        "name": {
+          "type": "string"
+        },
+        "login_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "login_id"
+      ],
+      "reply": {
+        "login_id": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "login_error": {
+          "type": "string"
+        },
+        "account": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": true
+        },
+        "accounts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        }
+      }
+    },
+    "mcp/login_cancel": {
+      "about": "Cancel an in-progress MCP server OAuth sign-in attempt.",
+      "fields": {
+        "name": {
+          "type": "string"
+        },
+        "login_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "login_id"
+      ],
+      "reply": {
+        "login_id": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "account": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": true
+        },
+        "accounts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        }
+      },
+      "changes": true
+    },
+    "mcp/login_complete": {
+      "about": "Finish an MCP server OAuth sign-in by supplying the redirected callback URL.",
+      "fields": {
+        "name": {
+          "type": "string"
+        },
+        "login_id": {
+          "type": "string"
+        },
+        "callback_url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "login_id",
+        "callback_url"
+      ],
+      "reply": {
+        "login_id": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "login_error": {
+          "type": "string"
+        },
+        "account": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": true
+        },
+        "accounts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        }
+      },
+      "changes": true
+    },
+    "mcp/logout": {
+      "about": "Disconnect and revoke an OAuth account for an MCP server.",
+      "fields": {
+        "name": {
+          "type": "string"
+        },
+        "registration_id": {
+          "type": "string"
+        },
+        "force_local": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "reply": {
+        "revocation": {
+          "type": "string"
+        },
+        "account": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": true
+        },
+        "accounts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        }
+      },
+      "changes": true
+    },
+    "mcp/secret/set": {
+      "about": "Save one ${VAR} secret for a listed MCP server in Custody without storing it in config or logs.",
+      "fields": {
+        "name": {
+          "type": "string"
+        },
+        "var": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "var",
+        "value"
+      ],
+      "reply": {
+        "name": {
+          "type": "string"
+        },
+        "var": {
+          "type": "string"
+        },
+        "ref_id": {
+          "type": "string"
+        },
+        "parts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
       "changes": true

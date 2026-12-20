@@ -1,4 +1,4 @@
-"""`session_search`: ZERO's search of every session's log.
+"""`search_sessions`: ZERO's search of every session's log.
 
 The server hands each session its search (service.py), bound to the session
 that asks, which the reply marks; without a server there is none, and the
@@ -10,30 +10,11 @@ context as any result is (context/hooks.py).
 from datetime import datetime
 
 from core import attribution
+from components.session_search.prompts import PROMPTS
 from core.tools import tool
 from components.session_search.index import Unreadable
 from components.session_search.search import SearchError, limit
 
-DESCRIPTION = (
-    "Search what every session's log holds, running or done, this one "
-    "included (after the others): the user's messages, notices, your replies "
-    "(not your thinking), each call with its result as you saw it (not this "
-    "tool's own, whose results repeat other records), and compaction "
-    "handoffs. With query alone: the sessions whose records match, best "
-    "first, each with how many of its records match and its best one. With "
-    "query and session: that session's matching records. With session and "
-    "around: the records near one, whole; with session alone, its first "
-    "ones. A record matches when it holds every word of the query, each a "
-    "whole word, case and accents aside; when no record does, the records "
-    "holding any of them come instead, and the reply says so. OR between "
-    "words matches any of them, \"quotes\" make a phrase, and a word ending "
-    "in * matches the words that start with it. A session's log keeps the "
-    "parts a rewind left behind. Ordinary searches omit those records and "
-    "parent turns after this fork. When the user explicitly asks to recover "
-    "discarded conversation, recover_discarded includes it. A fork's copied records "
-    "are found in that session. It runs outside the sandbox, which hides "
-    "the logs from commands."
-)
 NOT_HERE = "Not searched: session search isn't available in this session."
 
 
@@ -66,9 +47,9 @@ def kind_text(record):
     return "a compaction's handoff"
 
 
-def when(time):
+def when(recorded_at):
     """A record's time, to the minute."""
-    return str(time or "")[:16].replace("T", " ")
+    return str(recorded_at or "")[:16].replace("T", " ")
 
 
 def state_text(session):
@@ -198,40 +179,29 @@ def summary(args):
     for name in ("session", "around", "count"):
         if args.get(name) is not None:
             words.append(f"{name} {args[name]}")
-    return "session_search " + " ".join(words)
+    return "search_sessions " + " ".join(words)
 
 
 @tool(
-    DESCRIPTION,
-    optional=("query", "session", "around", "count", "recover_discarded"),
+    PROMPTS,
+    injected=('search',),
+    values={
+        "match_count": lambda limits, context: limit(limits, "session_search_count"),
+        "side_count": lambda limits, context: limit(limits, "session_search_each_side"),
+    },
     summary=summary,
     ready=lambda context: context.get("search") is not None,
-    # Reads a log by record numbers, and a running session's log grows
     traits=("reads_records", "changing"),
-    # It reads ZERO's own records and changes nothing
     metadata={"permissions": {"needs_permission": lambda args: False}},
-    recover_discarded=("boolean", "Include discarded history for a recovery request."),
-    query=("string", "Words to find."),
-    session=("string", "A session's id, or its start: the session to search "
-             "in, or to read near a record in."),
-    around=("integer", "A record's number in that session (a result's #): the "
-            "records near it, whole; a number past the last record reads the "
-            "last ones."),
-    count=("integer", lambda limits, context: (
-        "How many sessions, or records, at most, "
-        f"{limit(limits, 'session_search_count')} when not given; with no "
-        "query, how many on each side, "
-        f"{limit(limits, 'session_search_each_side')} when not given."
-    )),
 )
-def session_search(query=None, session=None, around=None, count=None,
-                   recover_discarded=False, search=None):
+def search_sessions(
+    query: str = None, session: str = None, around: int = None, count: int = None, search=None,
+):
     """`search`: the session's own (service.py), never the model's."""
     if search is None:
         return NOT_HERE
     try:
-        reply = search.find(query=query, session=session, around=around,
-                            count=count, recover_discarded=recover_discarded)
+        reply = search.find(query=query, session=session, around=around, count=count)
     except SearchError as error:
         return f"Not searched: {error}"
     except Unreadable as error:
@@ -241,4 +211,4 @@ def session_search(query=None, session=None, around=None, count=None,
 
 # What this component offers the model, in the order it reads them; the
 # assembly adds them to core's registry (core/tools.py, add)
-TOOLS = (session_search,)
+TOOLS = (search_sessions,)

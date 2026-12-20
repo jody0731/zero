@@ -15,6 +15,7 @@ import json
 import os
 import secrets
 import sys
+from pathlib import Path
 
 
 def sha(data):
@@ -47,6 +48,13 @@ def load(request):
     path = write_target(request["path"])
     found = kind(path)
     answer = {"path": path, "kind": found}
+    if found == "directory" and request.get("list"):
+        start = request["offset"] - 1
+        count = min(request["limit"], 1000)
+        with os.scandir(path) as items:
+            names = sorted(item.name + ("/" if item.is_dir(follow_symlinks=False) else "")
+                           for item in items)
+        answer.update(names=names[start:start + count], total=len(names))
     if found != "file":
         return answer
     size = os.path.getsize(path)
@@ -80,7 +88,10 @@ def store(request):
             return {"path": path, "kind": found, "changed": True}
     data = base64.b64decode(request["data"])
     folder, name = os.path.split(path)
-    os.makedirs(folder, exist_ok=True)
+    # A command can have access to its workspace without being able to enumerate
+    # the parent tree. Start at the destination and create only missing directories.
+    if folder != os.getcwd() and not os.path.isdir(folder):
+        Path(folder).mkdir(parents=True, exist_ok=True)
     draft = os.path.join(folder, f".{name}.zero-{secrets.token_hex(4)}")
     try:
         with open(draft, "wb") as f:

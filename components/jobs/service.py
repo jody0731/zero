@@ -11,47 +11,18 @@ server's are killed by the next boot repair, by process group, if their pid
 still has the start time recorded for it (Codex's check).
 """
 
-import os
-import signal
+from dataclasses import replace
 import threading
 import time
 import traceback
 from pathlib import Path
 
+from operating_system import process_tree
 from server.services import Service, Refused
 from components.jobs import process
 from components.jobs import tool as jobtools
-from components.jobs.store import ADDED_COLUMNS, RENAMED_COLUMNS, SCHEMA, JobStore
-from protocol.messages import (
-    SESSION_ID_ENV, WORKFLOW_SOCKET_ENV, WORKFLOW_TOKEN_ENV,
-)
-
-# The sessions' commands kept for command_session before those whose leader
-# has gone are let go (design rule 12: nothing grows without a cap)
-KEPT_COMMANDS = 1000
-
-
-def pid_start(pid):
-    """When the process with this pid started (/proc's field 22, in clock
-    ticks since boot), or None if there is none."""
-    try:
-        stat = Path(f"/proc/{pid}/stat").read_text()
-    except OSError:
-        return None
-    # The command name, field 2, is in brackets and may hold spaces
-    return stat.rsplit(")", 1)[1].split()[19]
-
-
-def kill_leftover(row):
-    """Kill a lost job's process group, but only if its pid is still that job."""
-    if row["pid_start"] is None or pid_start(row["pid"]) != row["pid_start"]:
-        return False
-    try:
-        # Each job leads its own process group (process.py)
-        os.killpg(row["pid"], signal.SIGKILL)
-    except OSError:
-        return False
-    return True
+from components.jobs.store import SCHEMA, JobStore
+from protocol.messages import SESSION_ID_ENV
 
 
 class SessionJobs:
@@ -66,25 +37,11 @@ class SessionJobs:
         # started from (the call's), its newest
         self.log_of = log_of
 
-    def spawn(self, argv, **options):
-        """Start one of the session's commands, foreground or a job: its
-        environment carries the session's id (SESSION_ID_ENV), which a
-        workflow's zero names; one that leads a Unix session of its own is
-        kept as the session's command, so the server can tell whose a peer is
-        (command_session)."""
-        env = dict(options.get("env") or os.environ)
+    def spawn(self, start, spec):
+        """Start a command with its session's identifier in the environment."""
+        env = dict(spec.environment)
         env[SESSION_ID_ENV] = self.sid
-        access = getattr(getattr(self.service, "runtime", None),
-                         "command_access", None)
-        if access is not None:
-            credential = access(self.sid)
-            env[WORKFLOW_SOCKET_ENV] = str(credential.socket)
-            env[WORKFLOW_TOKEN_ENV] = credential.token
-        options["env"] = env
-        proc = process.SPAWNER.popen(argv, **options)
-        if options.get("start_new_session"):
-            self.service.command_started(proc.pid, self.sid)
-        return proc
+        return process.SPAWNER.spawn(start, replace(spec, environment=tuple(env.items())))
 
     @property
     def limit(self):
@@ -94,17 +51,19 @@ class SessionJobs:
 
     def has_room(self):
         """Whether one more job fits under the cap without asking."""
-        return len(self.service.store.jobs(self.sid, running=True)) < self.limit
+        limit = self.limit
+        if limit is None or limit <= 0:
+            return True
+        return len(self.service.store.jobs(self.sid, running=True)) < limit
 
     def count(self):
         return len(self.service.store.jobs(self.sid, running=True))
 
-    def start(self, proc, command, expect_minutes=None, ran=0.0,
-              output_transform=None):
+    def start(self, proc, command, ran=0.0):
         log = self.log_of() if self.log_of is not None else None
         started_from_seq = log.last_seq if log is not None else None
-        return self.service.start(self.sid, proc, command, expect_minutes, ran,
-                                  started_from_seq, output_transform)
+        return self.service.start(self.sid, proc, command, ran,
+                                  started_from_seq)
 
     def now(self):
         return self.service.clock()
@@ -119,45 +78,28 @@ class SessionJobs:
     def stop(self, id):
         return self.service.stop_job(id, by="model")
 
-    def set_estimate(self, id, minutes):
-        due_at = self.service.clock() + minutes * 60
-        self.service.store.update_job(id, due_at=due_at, next_checkin_at=due_at)
-
-    def look(self, id):
+    def look(self, row, *, claims=None):
         """Its output since the model's last look; a look that sees the end takes
         the place of the end's notice."""
-        row = self.service.store.job(id)
-        files = self.service.files(id)
-        text, dropped, through = files.read_through(row["read_bytes"])
-        self.service.store.update_job(id, read_bytes=through)
-        if row["state"] != "running":
-            self.service.store.withdraw(f"job:{id}:end")
+        files = self.service.files(row["id"])
+        text, dropped, through = files.read_through(row["read_bytes"], final=row["state"] != "running")
+        self.service.store.consume(row, through, claims)
         return text, dropped
 
 
 class JobsService(Service):
     name = "jobs"
-    looking_messages = ("job/list", "job/read")
     schema = SCHEMA
-    renamed_columns = RENAMED_COLUMNS
-    added_columns = ADDED_COLUMNS
     tables = ("jobs",)
 
-    def __init__(self, tick=2.0, clock=time.time, redact=None,
-                 output_filter=None):
+    def __init__(self, tick=2.0, clock=time.time):
         """`tick`: how often check-ins are looked for, in seconds."""
-        self.redact_output = redact
-        self.output_filter = output_filter
         self.tick = tick
         self.clock = clock
         # Jobs running in this process: id → process.Job
         self.live = {}
-        self.lock = threading.Lock()
-        # Every command a session started that leads a Unix session of its
-        # own (each command does, jobs or not): its pid → (its start, the
-        # session), for command_session
-        self.commands = {}
-        self.commands_lock = threading.Lock()
+        self.lock = threading.Condition(threading.Lock())
+        self.starting_count = 0
         self.stopping = threading.Event()
         self.ticker = None
 
@@ -172,33 +114,6 @@ class JobsService(Service):
     def messages(self):
         return {"job/list": self.list_message, "job/stop": self.stop_message,
                 "job/read": self.read_message}
-
-    def command_started(self, pid, sid):
-        """Keep a session's command, which leads Unix session `pid`; past
-        KEPT_COMMANDS, those whose leader has gone are let go."""
-        started = pid_start(pid)
-        with self.commands_lock:
-            kept = list(self.commands) if len(self.commands) >= KEPT_COMMANDS else []
-        gone = [old for old in kept if pid_start(old) is None]
-        with self.commands_lock:
-            for old in gone:
-                self.commands.pop(old, None)
-            self.commands[pid] = (started, sid)
-
-    def command_session(self, unix_session):
-        """The session whose command leads `unix_session`, or None. A leader
-        gone still names it: its pid stays taken while a process of its Unix
-        session lives, and the asking peer is one. A leader whose pid now
-        has another start is another process."""
-        with self.commands_lock:
-            found = self.commands.get(unix_session)
-        if found is None:
-            return None
-        started, sid = found
-        now = pid_start(unix_session)
-        if now is not None and now != started:
-            return None
-        return sid
 
     def list_message(self, request):
         """A session's jobs, ended ones too; or every running
@@ -216,7 +131,13 @@ class JobsService(Service):
         row = self.store.job(identifier)
         if row is None:
             raise Refused("no such job")
-        output, omitted_bytes = self.files(identifier).read(0)
+        if "tail_bytes" in request:
+            limit = request["tail_bytes"]
+            if type(limit) is not int or not 1 <= limit <= 262144:
+                raise Refused("tail_bytes must be between 1 and 262144.")
+            output, omitted_bytes = self.files(identifier).recent(limit)
+        else:
+            output, omitted_bytes = self.files(identifier).read(0)
         return {"ok": True, "job": listed_row(row, time.time()),
                 "output": output, "omitted_bytes": omitted_bytes}
 
@@ -237,6 +158,15 @@ class JobsService(Service):
     def session(self, sid, limits, log_of=None):
         return SessionJobs(self, sid, limits, log_of)
 
+    def wait_result(self, sid, job_id, *, elapsed, claims):
+        jobs = self.session(sid, None)
+        row = jobs.row(job_id)
+        if row is None:
+            return f"Unknown job {job_id}."
+        if not elapsed and row["state"] == "running":
+            return None
+        return jobtools.read_output(jobs, row, claims=claims)
+
     def fork_effects(self, sid, left):
         started = {record.seq for record in left}
         jobs = [row["id"] for row in self.store.jobs(sid, running=True)
@@ -248,11 +178,6 @@ class JobsService(Service):
     def session_built(self, sid, session):
         """The session's tools start jobs through the server, up to its limit
         as it stands."""
-        access = getattr(self.runtime, "command_access", None)
-        if access is not None:
-            box = session.tool_context.get("sandbox")
-            if hasattr(box, "shown"):
-                box.shown.append(lambda: access(sid).socket)
         session.tool_context["jobs"] = self.session(
             sid, session.tool_context["limits"], lambda: session.log)
 
@@ -272,16 +197,12 @@ class JobsService(Service):
         return found
 
     def annotate(self, rows):
-        """Each session's running jobs, counted."""
-        if not rows:
-            return
-        counts = {}
-        for job in self.store.jobs_for_sessions(
-            [row["id"] for row in rows], running=True,
-        ):
-            counts[job["session"]] = counts.get(job["session"], 0) + 1
-        for row in rows:
-            row["jobs"] = counts.get(row["id"], 0)
+        if rows:
+            counts = {item["session"]: item for item in self.store.counts([row["id"] for row in rows])}
+            for row in rows:
+                jobs = counts.get(row["id"])
+                row["jobs"] = jobs["running"] if jobs else 0
+                row["finished_jobs"] = jobs["finished"] if jobs else 0
 
     def settled(self, sid):
         return {"jobs": [row["id"] for row in self.store.jobs(sid, running=True)]}
@@ -293,43 +214,59 @@ class JobsService(Service):
         """The output the model hasn't looked at, for a notice."""
         return self.files(row["id"]).read(row["read_bytes"])[0]
 
-    def start(self, sid, proc, command, expect_minutes=None, ran=0.0,
-              started_from_seq=None, output_transform=None):
+    def start(self, sid, proc, command, ran=0.0,
+              started_from_seq=None):
         """Record a running process as a job and start its pump. `ran`: how
-        long it already ran in the foreground (a command moved at bash's
-        timeout), so its clock starts with the command; its estimate and first
-        check-in count from now, when it became a job."""
-        id = process.new_id()
-        now = self.clock()
-        due_at = now + expect_minutes * 60 if expect_minutes else None
-        next_checkin_at = (due_at if due_at is not None
-                           else now + jobtools.FIRST_CHECKIN)
-        redact = (self.redact_output if self.redact_output is not None
-                  else self.runtime.redact)
-        self.store.add_job(
-            id, sid, redact(command), proc.pid, now - ran, due_at,
-            next_checkin_at, pid_start(proc.pid), started_from_seq)
-        files = self.files(id)
-        if output_transform is not None:
-            files.transform = output_transform
-        elif self.output_filter is not None:
-            files.transform = self.output_filter()
-        else:
-            filters = self.runtime.stream_filters()
-            if len(filters) == 1:
-                files.transform = filters[0]
-            elif filters:
-                def feed(data, final=False):
-                    for fn in filters:
-                        data = fn(data, final=final)
-                    return data
-
-                files.transform = feed
-        job = process.Job(id, proc, files, self.ended)
+        long it already ran in the foreground (a command moved at the
+        foreground timeout). The first check-in counts from now."""
         with self.lock:
-            self.live[id] = job
-        job.start()
-        return id
+            accepting = not self.stopping.is_set()
+            if accepting:
+                self.starting_count += 1
+        if not accepting:
+            process.stop_and_close(proc)
+            raise Refused("The job service is stopping.")
+        try:
+            with self.runtime.tree_stop_gate.shared():
+                return self._start_job(sid, proc, command, ran, started_from_seq)
+        finally:
+            with self.lock:
+                self.starting_count -= 1
+                self.lock.notify_all()
+
+    def _start_job(self, sid, proc, command, ran, started_from_seq):
+        recorded = False
+        try:
+            id = process.new_id()
+            now = self.clock()
+            next_checkin_at = now + jobtools.FIRST_CHECKIN
+            if self.runtime.is_stopping_tree_locked(sid):
+                raise Refused("This session tree is stopping.")
+            if why := self.runtime.refuse_admit_reason(sid):
+                raise Refused(why)
+            self.store.add_job(
+                id, sid, command, proc.pid, now - ran,
+                next_checkin_at, process_tree.pid_start(proc.pid), started_from_seq,
+            )
+            recorded = True
+            job = process.Job(id, proc, self.files(id), self.ended)
+            with self.lock:
+                if self.stopping.is_set():
+                    raise Refused("The job service is stopping.")
+                if self.ticker is None:
+                    ticker = threading.Thread(target=self.run_ticker, name="jobs", daemon=True)
+                    ticker.start()
+                    self.ticker = ticker
+                job.start()
+                self.live[id] = job
+            return id
+        except BaseException:
+            process.stop_and_close(proc)
+            if recorded:
+                self.store.settle_job(
+                    id, state="lost", exit_code=proc.returncode, ended_at=self.clock(),
+                )
+            raise
 
     def ended(self, job, code):
         """Runs in the job's thread once its process is gone. Its end is
@@ -345,32 +282,58 @@ class JobsService(Service):
             except Exception:
                 # The store itself failed: the next start's repair reports it
                 traceback.print_exc()
+        finally:
+            with self.lock:
+                if self.live.get(job.id) is job:
+                    self.live.pop(job.id, None)
+                    if not self.live:
+                        self.lock.notify_all()
+
+    def _suppress_job_notice(self, sid):
+        """Whether job notices for `sid` must be suppressed under an active tree stop."""
+        if self.runtime.is_stopping_descendant(sid):
+            return True
+        if not self.runtime.is_stopping_tree(sid):
+            return False
+        info = self.runtime.store.session(sid)
+        return info is not None and info.get("started_by") == "zero"
 
     def settle_end(self, job, code):
-        with self.lock:
-            known = self.live.pop(job.id, None) is not None
-        # A clean stop wrote its loss before stopping it; a forgotten job is
-        # the boot repair's to report
-        if not known or job.stopped_by == "shutdown":
+        woke = False
+        # Shutdown owns the loss notice and any recovery at the next boot.
+        if job.stopped_by == "shutdown":
             return
         now = self.clock()
         row = self.store.job(job.id)
-        if job.stopped_by == "model":
-            # The model stopped it itself, so it already knows
+        if job.stopped_by in ("model", "ancestor_stop"):
+            # The model or an ancestor stop already settled it; emit no notice/wake
             self.store.settle_job(
                 job.id, state="stopped", exit_code=code, ended_at=now,
-                stopped_by="model",
+                stopped_by=job.stopped_by,
             )
             return
         state = "stopped" if job.stopped_by else "ended"
         settled = {**row, "state": state, "exit_code": code, "ended_at": now,
                    "stopped_by": job.stopped_by}
         text, summary = self.end_notice(settled, row, now)
-        self.store.settle_job(
-            job.id, notice=(f"job:{job.id}:end", text, summary), state=state,
-            exit_code=code, ended_at=now, stopped_by=job.stopped_by,
-        )
-        self.wake()
+        if job.output_error:
+            detail = f"Job output failed: {job.output_error}"
+            text, summary = f"{text}\n{detail}", f"{summary}\n{detail}"
+        with self.runtime.tree_stop_gate.shared():
+            if (self._suppress_job_notice(row["session"])
+                    or job.stopped_by in ("model", "ancestor_stop")):
+                self.store.settle_job(
+                    job.id, state=state, exit_code=code, ended_at=now,
+                    stopped_by=job.stopped_by,
+                )
+            else:
+                woke = self.store.settle_job(
+                    job.id, notice=(f"job:{job.id}:end", text, summary),
+                    state=state, exit_code=code, ended_at=now,
+                    stopped_by=job.stopped_by,
+                )
+        if woke:
+            self.wake()
 
     def end_notice(self, settled, row, now):
         """A job's end as its notice says it, (text, summary): with the
@@ -388,6 +351,42 @@ class JobsService(Service):
             job = self.live.get(id)
         return job is not None and job.stop(by)
 
+    def stop_session_work(self, sid, *, by="ancestor_stop"):
+        """Stop all live background jobs owned by `sid`, returning handles to await."""
+        if by == "root_stop":
+            return ()
+        rows = self.store.jobs(sid, running=True)
+        job_ids = {row["id"] for row in rows}
+        with self.lock:
+            targets = [self.live[jid] for jid in job_ids if jid in self.live]
+        stopped = []
+        for job in targets:
+            job.stop(by)
+            stopped.append(job)
+        return stopped
+
+    def wait_stopped_work(self, handles, deadline):
+        """Join stopped job threads up to monotonic `deadline` (ownership-based reap)."""
+        settled = True
+        for job in handles:
+            remaining = max(0.0, deadline - time.monotonic())
+            job.thread.join(timeout=remaining)
+            if (
+                job.thread.is_alive()
+                or job.proc.poll() is None
+                or process_tree.has_children(job.proc.pid)
+            ):
+                process_tree.stop_group(job.proc)
+                remaining = max(0.0, deadline - time.monotonic())
+                job.thread.join(timeout=remaining)
+            if (
+                job.thread.is_alive()
+                or job.proc.poll() is None
+                or process_tree.has_children(job.proc.pid)
+            ):
+                settled = False
+        return settled
+
     def running_jobs(self):
         return self.store.jobs(running=True)
 
@@ -404,15 +403,22 @@ class JobsService(Service):
                                                     now)
             notice = (f"job:{row['id']}:checkin:{count}", text, summary)
             following = now + (now - row["started_at"])
-            woke |= self.store.settle_job(
-                row["id"], notice=notice, checkin_count=count,
-                next_checkin_at=following,
-            )
+            with self.runtime.tree_stop_gate.shared():
+                if self._suppress_job_notice(row["session"]):
+                    continue
+                woke |= self.store.settle_job(
+                    row["id"], notice=notice, checkin_count=count,
+                    next_checkin_at=following,
+                )
         if woke:
             self.wake()
 
     def run_ticker(self):
-        while not self.stopping.wait(self.tick):
+        while True:
+            with self.lock:
+                if self.lock.wait_for(lambda: self.stopping.is_set() or not self.live, self.tick):
+                    self.ticker = None
+                    return
             try:
                 self.check_ins()
             except Exception:
@@ -420,12 +426,12 @@ class JobsService(Service):
                 traceback.print_exc()
 
     def begin(self):
-        """At boot: report jobs a crash cut off, then start looking for check-ins."""
+        """Report interrupted jobs. A new live job starts the check-in clock."""
         now = self.clock()
         for row in self.running_jobs():
             if row["id"] in self.live:
                 continue
-            kill_leftover(row)
+            process_tree.kill_leftover(row)
             text, summary = jobtools.lost_notice(row, self.last_output(row), now,
                                                  crashed=True)
             self.store.settle_job(
@@ -434,45 +440,54 @@ class JobsService(Service):
                 ended_at=now,
             )
         self.stopping.clear()
-        self.ticker = threading.Thread(target=self.run_ticker, name="jobs",
-                                       daemon=True)
-        self.ticker.start()
+
+    def _record_shutdown(self, job):
+        now = self.clock()
+        row = self.store.job(job.id)
+        try:
+            output = self.last_output(row)
+        except OSError:
+            traceback.print_exc()
+            output = ""
+        text, summary = jobtools.lost_notice(row, output, now, crashed=False)
+        self.store.settle_job(
+            job.id, notice=(f"job:{job.id}:lost", text, summary),
+            state="lost", ended_at=now,
+        )
 
     def shutdown(self):
-        """A clean stop: each job's loss is written first, then it is stopped."""
-        self.stopping.set()
-        now = self.clock()
+        """Close admission and reap every child even when a loss cannot be recorded."""
         with self.lock:
+            self.stopping.set()
+            self.lock.notify_all()
+            ticker = self.ticker
             live = list(self.live.values())
         for job in live:
-            row = self.store.job(job.id)
-            text, summary = jobtools.lost_notice(row, self.last_output(row), now,
-                                                 crashed=False)
-            self.store.settle_job(
-                job.id, notice=(f"job:{job.id}:lost", text, summary),
-                state="lost",
-                ended_at=now,
-            )
-            job.stopped_by = "shutdown"
-            job.stop_flag.set()
+            try:
+                job.stop("shutdown", before_signal=self._record_shutdown)
+            except Exception:
+                # A row still running on disk will be repaired at the next boot.
+                traceback.print_exc()
         for job in live:
             job.thread.join(timeout=5)
-            if job.proc.poll() is None:
-                process.stop_group(job.proc)
-
-    def forget(self):
-        """Drop this process's jobs without writing anything: what a crash does
-        (tests only)."""
-        self.stopping.set()
+            if not job.done.is_set():
+                process_tree.stop_group(job.proc)
+            # done covers the child. The worker still owns settlement and notification.
+            job.thread.join()
+        # A check-in already in progress still owns a read or write on the store.
+        if ticker is not None:
+            ticker.join()
+        # A registration overtaken by shutdown reaps its child and settles
+        # the row before the runtime can close the store.
         with self.lock:
-            self.live.clear()
+            self.lock.wait_for(lambda: self.starting_count == 0)
 
 
 # A job's row as job/list gives it (protocol/messages.py's row.job): its
 # fields by the jobs table's columns they come from, so a column renamed
 # there changes no reply
 JOB_COLUMNS = ("id", "session", "command", "pid", "state", "exit_code",
-               "started_at", "ended_at", "due_at", "stopped_by")
+               "started_at", "ended_at", "stopped_by")
 
 
 def listed_row(row, now):

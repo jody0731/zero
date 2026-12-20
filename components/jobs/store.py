@@ -14,15 +14,13 @@ CREATE TABLE IF NOT EXISTS jobs (
     session TEXT NOT NULL REFERENCES sessions(id),
     command TEXT NOT NULL,
     pid INTEGER NOT NULL,
-    -- The pid's start time (/proc), so a pid used again is never taken for it
+    -- The pid's start time, so a pid used again is never taken for it
     pid_start TEXT,
     -- running, ended, stopped, lost
     state TEXT NOT NULL,
     exit_code INTEGER,
     started_at REAL NOT NULL,
     ended_at REAL,
-    -- When the model's estimate runs out; NULL with none
-    due_at REAL,
     -- When it next checks in, while it runs
     next_checkin_at REAL NOT NULL,
     checkin_count INTEGER NOT NULL DEFAULT 0,
@@ -38,29 +36,19 @@ CREATE INDEX IF NOT EXISTS jobs_running ON jobs (state, session);
 """
 # Columns renamed since a database was made (0.6.2.8.1), renamed in place when
 # the server's store opens (server/store.py)
-RENAMED_COLUMNS = {
-    "jobs": {"code": "exit_code", "started": "started_at", "ended": "ended_at",
-             "due": "due_at", "checkin": "next_checkin_at",
-             "checkins": "checkin_count", "read": "read_bytes"},
-}
-# Columns added since a database was made (0.6.6), added when the server's
-# store opens
-ADDED_COLUMNS = {"jobs": {"started_from_seq": "INTEGER"}}
-
-
 class JobStore:
     """The jobs' rows, over the server's store."""
 
     def __init__(self, store):
         self.store = store
 
-    def add_job(self, id, session, command, pid, started_at, due_at,
+    def add_job(self, id, session, command, pid, started_at,
                 next_checkin_at, pid_start=None, started_from_seq=None):
         self.store.write(lambda db: db.execute(
             "INSERT INTO jobs (id, session, command, pid, pid_start, state, "
-            "started_at, due_at, next_checkin_at, started_from_seq) "
-            "VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?, ?)",
-            (id, session, command, pid, pid_start, started_at, due_at,
+            "started_at, next_checkin_at, started_from_seq) "
+            "VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?)",
+            (id, session, command, pid, pid_start, started_at,
              next_checkin_at, started_from_seq),
         ))
 
@@ -79,15 +67,13 @@ class JobStore:
             sql += " AND state = 'running'"
         return self.store.query(sql + " ORDER BY started_at", *args)
 
-    def jobs_for_sessions(self, sessions, running=False):
-        """Jobs belonging to the named session ids."""
-        sids = list(sessions)
-        if not sids:
-            return []
-        sql = "SELECT * FROM jobs WHERE session IN (SELECT value FROM json_each(?))"
-        if running:
-            sql += " AND state = 'running'"
-        return self.store.query(sql, json.dumps(sids))
+    def counts(self, sessions):
+        """A job may both start and finish between two list notifications."""
+        return self.store.query(
+            """SELECT session, SUM(state = 'running') AS running, SUM(state != 'running') AS finished
+               FROM jobs WHERE session IN (SELECT value FROM json_each(?)) GROUP BY session""",
+            json.dumps(sessions),
+        )
 
     def update_job(self, id, **fields):
         names = ", ".join(f"{name} = ?" for name in fields)
@@ -97,7 +83,7 @@ class JobStore:
     def settle_job(self, id, notice=None, **fields):
         """A running job's change of state and its notice in one transaction, so
         a crash can't leave one without the other. `notice`: (inbox id, text,
-        its summary without the output, which the judge reads).
+        its summary without the output).
         Returns False if the job had already settled."""
         names = ", ".join(f"{name} = ?" for name in fields)
 
@@ -123,6 +109,18 @@ class JobStore:
 
         return self.store.write(change)
 
-    def withdraw(self, msg_id):
-        """A notice the model no longer needs: done, if no turn took it yet."""
-        self.store.withdraw(msg_id)
+    def consume(self, row, through, claims):
+        """The same commit that delivers the observation retires its notice."""
+        def claim(db, session, payload):
+            if session != row["session"]:
+                raise ValueError("The job belongs to a different session.")
+            db.execute("UPDATE jobs SET read_bytes=max(read_bytes, ?) WHERE session=? AND id=?",
+                       (through, session, row["id"]))
+            if row["state"] != "running":
+                db.execute("UPDATE inbox SET status='done' WHERE session=? AND id=? AND status='queued'",
+                           (session, f"job:{row['id']}:end"))
+
+        if claims is None:
+            self.store.write(lambda db: claim(db, row["session"], None))
+        else:
+            claims.append(claim)

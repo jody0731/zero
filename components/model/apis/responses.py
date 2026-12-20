@@ -19,22 +19,27 @@ from collections.abc import Mapping
 from threading import Lock
 from types import SimpleNamespace
 
-import openai
-from openai import Stream
-from openai.types.responses import Response, ResponseStreamEvent
-
+from components.model.prompts import PROMPTS
+from components.model.apis.responses_request import request_fields, tool, user_message
 from core import entries
 from core.llm import (
     CutShort,
     ModelHTTPError,
     NoReply,
+    QuotaExhausted,
     StreamFailure,
+    UnsupportedExecutionCondition,
     UnsupportedModelRequest,
     complete,
-    tool_timeline,
+    error_body_fields,
+    is_quota_exhausted,
+    request_failure,
+    tool_batches,
 )
 from core.replay import tool_output
-from components.model.apis.chat_completions import list_models, make_client
+from components.model.auth_providers import PREVIEW_HEADER
+from components.model.apis.credentials import utility_api_key
+from components.model.apis.chat_completions import make_client
 from components.model.apis.conversation import (
     project_entries, provider_items, reasoning,
 )
@@ -48,15 +53,15 @@ from components.model.apis.multimodal import (
     request_hash,
     resolve_blob_path,
 )
+from components.model.apis.transport import client as http_client
 from components.model.apis.search import (
     SearchError,
     SearchResponse,
     Source,
-    client,
     http_error,
     is_http_url,
 )
-from components.model.usage import extract_detail_modality_tokens
+from components.model.usage import extract_detail_modality_tokens, optional_token_count
 
 # Its name in a server's entry (the line `api`), and in words
 NAME = "responses"
@@ -65,12 +70,11 @@ TITLE = "the Responses API"
 # What ZERO may ask of a model through this API's standard fields
 # (features.py): thinking off and on (reasoning.effort), strict JSON
 # (text.format json_schema) and JSON mode (text.format json_object)
-FEATURES = ("thinking_off", "thinking_on", "strict_json", "json_mode")
+FEATURES = ("strict_json", "json_mode")
 # The API refuses a smaller max_output_tokens
 MIN_OUTPUT_TOKENS = 16
 RETRY_V1_PREFIX = True
 # ZERO's thinking efforts as the API's reasoning.effort
-EFFORTS = {"off": "none", "low": "low", "high": "high", "max": "max"}
 # Why a response is incomplete, in ZERO's words (core/llm.py, Draft); any
 # other reason is a reply that didn't complete
 INCOMPLETE = {"max_output_tokens": "length", "content_filter": "content_filter"}
@@ -269,7 +273,27 @@ def _rehydrate_hosted_item(entry, node, thawed_item):
     return {**thawed_item, "result": encoded}
 
 
-def response_items(entry, route, content, calls):
+UNSENT_ID_TYPES = frozenset({"message", "reasoning", "function_call"})
+
+
+def _has_reasoning_text(value):
+    return entries.nonempty(value) or (
+        isinstance(value, (list, tuple)) and any(
+            isinstance(part, Mapping) and entries.nonempty(part.get("text")) for part in value
+        )
+    )
+
+
+def _sanitize_replay_item(item, *, encrypted_reasoning):
+    if item["type"] == "reasoning" and not entries.nonempty(item.get("encrypted_content")):
+        if encrypted_reasoning or not any(_has_reasoning_text(item.get(key)) for key in ("content", "summary")):
+            return None
+    if item["type"] in UNSENT_ID_TYPES:
+        item.pop("id", None)
+    return item
+
+
+def response_items(entry, route, content, calls, *, encrypted_reasoning=False):
     """Provider items still matching the public reply and its calls."""
     stored_nodes = [
         (node, item)
@@ -294,7 +318,9 @@ def response_items(entry, route, content, calls):
         if item["type"] in ("reasoning", "function_call") or (
             item["type"] == "message" and keep_text
         ):
-            replayed.append(entries.thaw(item))
+            sanitized = _sanitize_replay_item(entries.thaw(item), encrypted_reasoning=encrypted_reasoning)
+            if sanitized is not None:
+                replayed.append(sanitized)
         elif is_completed_hosted_item(item):
             hydrated = _rehydrate_hosted_item(entry, node, entries.thaw(item))
             if hydrated is not None:
@@ -303,7 +329,7 @@ def response_items(entry, route, content, calls):
 
 
 def assistant_items(entry, route, encrypted_reasoning, calls, content):
-    replayed = response_items(entry, route, content, calls)
+    replayed = response_items(entry, route, content, calls, encrypted_reasoning=encrypted_reasoning)
     yield from replayed
     kinds = {item["type"] for item in replayed}
     thought = reasoning(entry, route)
@@ -318,23 +344,32 @@ def assistant_items(entry, route, encrypted_reasoning, calls, content):
         call_id = entries.call_id(call)
         if call_id not in replayed_calls:
             yield {"type": "function_call", "call_id": call_id,
-                   "name": call.get("name"), "arguments": call.get("arguments")}
+                   "name": call.get("name"), "arguments": call.get("arguments"),
+                   **({"namespace": namespace} if (namespace := call.get("namespace"))
+                      is not None else {})}
 
 
 _INPUT_TOKENS_LOCK = Lock()
 _INPUT_TOKENS_CACHE = {}
-_NO_INPUT_TOKENS_ROUTES = set()
+_INPUT_TOKENS_ERRORS = {}
 _INPUT_TOKENS_CACHE_MAX = 512
 _COUNT_REQUEST_FIELDS = (
     "model", "input", "instructions", "tools", "tool_choice", "reasoning", "text",
 )
+NO_INPUT_TOKENS_STATUS = (400, 401, 403, 404, 405)
+SUBSCRIPTION_FIELDS_OMITTED = frozenset({
+    "background", "context_management", "conversation", "max_output_tokens",
+    "max_tool_calls", "metadata", "moderation", "multi_agent", "previous_response_id",
+    "prompt", "prompt_cache_retention", "safety_identifier", "temperature",
+    "top_logprobs", "top_p", "truncation", "user",
+})
 
 
 def clear_input_tokens_cache():
-    """Clear cached /responses/input_tokens counts and 404 memoization."""
+    """Clear cached /responses/input_tokens counts and unsupported routes."""
     with _INPUT_TOKENS_LOCK:
         _INPUT_TOKENS_CACHE.clear()
-        _NO_INPUT_TOKENS_ROUTES.clear()
+        _INPUT_TOKENS_ERRORS.clear()
 
 
 def _count_route_key(client, route):
@@ -344,12 +379,20 @@ def _count_route_key(client, route):
     return str(base) if base is not None else str(id(client))
 
 
+def input_tokens_status(client, *, route=None):
+    """The HTTP status cached when a route refused native counting."""
+    with _INPUT_TOKENS_LOCK:
+        return _INPUT_TOKENS_ERRORS.get(_count_route_key(client, route))
+
+
 def count_input_tokens(client, body, *, route=None):
     """Count exact input tokens via POST /v1/responses/input_tokens.
 
-    Cached by `(history_route, plan_hash)`. Memoizes 404/405 responses on
+    Cached by `(history_route, plan_hash)`. Memoizes unsupported responses on
     compatible servers so unsupported endpoints are not probed repeatedly.
     """
+    import openai
+
     count_body = {
         key: body[key] for key in _COUNT_REQUEST_FIELDS if key in body
     }
@@ -357,7 +400,7 @@ def count_input_tokens(client, body, *, route=None):
     digest = request_hash(count_body)
     cache_key = (route_key, digest)
     with _INPUT_TOKENS_LOCK:
-        if route_key in _NO_INPUT_TOKENS_ROUTES:
+        if route_key in _INPUT_TOKENS_ERRORS:
             return None
         cached = _INPUT_TOKENS_CACHE.get(cache_key)
         if cached is not None:
@@ -366,17 +409,15 @@ def count_input_tokens(client, body, *, route=None):
         raw = client.post(
             "/responses/input_tokens", body=count_body, cast_to=object,
         )
-    except openai.APIStatusError as error:
-        if error.status_code in (404, 405):
+    except (openai.APIError, ModelHTTPError, OSError, ValueError) as error:
+        if is_quota_exhausted(error):
+            raise QuotaExhausted(request_failure(
+                error, "generate_reply", NAME, title=TITLE,
+            )) from None
+        status = getattr(error, "status_code", None)
+        if status in NO_INPUT_TOKENS_STATUS:
             with _INPUT_TOKENS_LOCK:
-                _NO_INPUT_TOKENS_ROUTES.add(route_key)
-        return None
-    except ModelHTTPError as error:
-        if error.status_code in (404, 405):
-            with _INPUT_TOKENS_LOCK:
-                _NO_INPUT_TOKENS_ROUTES.add(route_key)
-        return None
-    except (openai.APIError, OSError, ValueError):
+                _INPUT_TOKENS_ERRORS[route_key] = status
         return None
     if isinstance(raw, Mapping):
         value = raw.get("input_tokens")
@@ -402,7 +443,7 @@ def _user_wire_items(text, decisions):
     """Build Responses message items with native images/PDFs or text references."""
     if not decisions:
         if text:
-            yield {"type": "message", "role": "user", "content": text}
+            yield user_message(text)
         return
     parts = []
     has_native_part = False
@@ -482,17 +523,21 @@ def _build_items(conversation, projections, plan, *, route=None,
                  encrypted_reasoning=False):
     instructions = None
     found = []
-    timeline = tool_timeline(conversation, lambda node: projections[id(node)].tools)
-    for index, (entry, calls, results, _) in enumerate(timeline):
+    call_namespaces = {}
+    timeline = tool_batches(conversation, lambda node: projections[id(node)].tools)
+    for index, (entry, calls, results) in enumerate(timeline):
         projected = projections[id(entry)]
         passages = projected.passages
         if (index == 0 and entry.origin == "system"
-                and entries.has(entry, "system_prompt")):
+                and entries.has(entry, "system_prompt")
+                and passages and passages[0][0] != "user"):
             instructions = entries.project(entry)
             if instructions:
                 passages = passages[1:]
         entry_decisions = list(plan.for_entry(entry))
         if projected.assistant or calls:
+            call_namespaces.update((entries.call_id(call), call.get("namespace"))
+                                   for call in calls)
             emitted = list(assistant_items(entry, route, encrypted_reasoning, calls,
                                            projected.content))
             if any(is_completed_hosted_item(item) for item in emitted):
@@ -519,25 +564,26 @@ def _build_items(conversation, projections, plan, *, route=None,
             passages = tuple(
                 (role, text) for role, text in passages if role != "assistant"
             )
-            # Emit cross-route assistant passages inside the assistant turn
-            # before function_call items and function_call_output results.
-            call_idx = next(
-                (i for i, item in enumerate(emitted)
-                 if item.get("type") == "function_call"),
-                len(emitted),
-            )
-            found.extend(emitted[:call_idx])
+            # Native continuations can interleave text and calls inside a
+            # single assistant entry. Keep the signed items intact and place
+            # the entire call group next to its results.
+            found.extend(item for item in emitted if item["type"] != "function_call")
             found.extend(assistant_passages)
-            found.extend(emitted[call_idx:])
+            found.extend(item for item in emitted if item["type"] == "function_call")
         for result, call_id in results:
             res_decisions = plan.for_tool(result)
             found.append({
                 "type": "function_call_output",
                 "call_id": call_id,
                 "output": _tool_output_wire(result, res_decisions),
+                **({"namespace": namespace} if (namespace := call_namespaces.pop(call_id, None))
+                   is not None else {}),
             })
         attached = False
         for role, content in passages:
+            if role == "system_instruction":
+                found.append({"type": "message", "role": "system", "content": content})
+                continue
             if not attached and entry_decisions and role == "user":
                 found.extend(_user_wire_items(content, entry_decisions))
                 attached = True
@@ -566,51 +612,45 @@ def items(conversation, *, route=None, encrypted_reasoning=False, project=None,
     )
 
 
-def tool(schema):
-    """A tool's schema (the Chat Completions API's shape, as ZERO's tools
-    declare it) as this API's function tool. Not strict: the API's default
-    is, and ZERO's schemas leave arguments optional."""
-    function = schema["function"]
-    return {
-        "type": "function", "name": function["name"],
-        "description": function.get("description", ""),
-        "parameters": function.get("parameters", {}),
-        "strict": False,
-    }
+def subscription_body(body, namespace, *, cache_session_id=None):
+    """Apply the SIWC wire requirements, including to prepared requests."""
+    updated = {key: value for key, value in body.items()
+               if key not in SUBSCRIPTION_FIELDS_OMITTED}
+    updated.update(store=False, stream=True)
+    if cache_session_id:
+        updated["prompt_cache_key"] = cache_session_id
+    inputs = []
+    for item in updated["input"]:
+        if item.get("role") == "system":
+            item = {**item, "role": "developer"}
+        if item.get("type") in ("function_call", "function_call_output"):
+            item_namespace = item.get("namespace")
+            if item_namespace is None:
+                item = {**item, "namespace": namespace}
+            elif item_namespace != namespace:
+                raise UnsupportedExecutionCondition("Unexpected tool namespace in Responses history.")
+        inputs.append(item)
+    updated["input"] = inputs
+    if tools := updated.get("tools"):
+        if len(tools) == 1 and tools[0].get("type") == "namespace":
+            if tools[0].get("name") != namespace:
+                raise UnsupportedExecutionCondition("Unexpected Responses tool namespace.")
+            tools = tools[0]["tools"]
+        if any(tool.get("type") != "function" for tool in tools):
+            raise UnsupportedExecutionCondition("This Responses route supports local function tools.")
+        updated["tools"] = [{"type": "namespace", "name": namespace,
+                             "description": PROMPTS.text("local_tools"), "tools": tools}]
+    return updated
 
 
-def _request_fields(model, instructions, found, *, tools=None, tool_choice=None,
-                    effort=None, json_schema=None, json_mode=False,
-                    temperature=None, max_output_tokens=None,
-                    encrypted_reasoning=False, reasoning_summary=False):
-    fields = {"model": model, "input": found, "stream": True, "store": False}
-    if instructions is not None:
-        fields["instructions"] = instructions
-    if tools:
-        fields["tools"] = [tool(schema) for schema in tools]
-        if tool_choice is not None:
-            fields["tool_choice"] = tool_choice
-    if encrypted_reasoning:
-        fields["include"] = ["reasoning.encrypted_content"]
-    if effort is not None:
-        wire_effort = EFFORTS.get(effort, effort)
-        fields["reasoning"] = {
-            "effort": wire_effort,
-            **({"summary": "auto"}
-               if reasoning_summary and wire_effort != "none" else {}),
-        }
-    if json_schema is not None:
-        fields["text"] = {"format": {
-            "type": "json_schema", "name": json_schema["name"],
-            "strict": True, "schema": json_schema["schema"],
-        }}
-    elif json_mode:
-        fields["text"] = {"format": {"type": "json_object"}}
-    if temperature is not None:
-        fields["temperature"] = temperature
-    if max_output_tokens is not None:
-        fields["max_output_tokens"] = max_output_tokens
-    return fields
+def _without_namespaces(body):
+    if any("namespace" in item for item in body["input"]):
+        return {**body, "input": [
+            {key: value for key, value in item.items() if key != "namespace"}
+            if item.get("type") in ("function_call", "function_call_output") else item
+            for item in body["input"]
+        ]}
+    return body
 
 
 def prepare_request(model, messages, *, tools=None, tool_choice=None, effort=None,
@@ -618,7 +658,7 @@ def prepare_request(model, messages, *, tools=None, tool_choice=None, effort=Non
                     max_output_tokens=None, encrypted_reasoning=False,
                     reasoning_summary=False, route=None, project=None,
                     capabilities=None, media_budget=None, total_budget=None,
-                    client=None):
+                    client=None, tool_namespace=None, cache_session_id=None):
     """Prepare the exact route-specific Responses body and accounting plan."""
     projections = (project or project_entries)(messages)
 
@@ -627,7 +667,7 @@ def prepare_request(model, messages, *, tools=None, tool_choice=None, effort=Non
             messages, projections, plan, route=route,
             encrypted_reasoning=encrypted_reasoning,
         )
-        return _request_fields(
+        body = request_fields(
             model, instructions, found,
             tools=tools, tool_choice=tool_choice, effort=effort,
             json_schema=json_schema, json_mode=json_mode,
@@ -635,10 +675,13 @@ def prepare_request(model, messages, *, tools=None, tool_choice=None, effort=Non
             encrypted_reasoning=encrypted_reasoning,
             reasoning_summary=reasoning_summary,
         )
+        if tool_namespace:
+            return subscription_body(body, tool_namespace, cache_session_id=cache_session_id)
+        return _without_namespaces(body)
 
     native_counter = (
         (lambda body, *, route=None: count_input_tokens(client, body, route=route))
-        if client is not None else None
+        if client is not None and not tool_namespace else None
     )
     return prepare_with_native_count(
         messages,
@@ -658,7 +701,7 @@ def request(model, messages, *, tools=None, tool_choice=None, effort=None,
             max_output_tokens=None, encrypted_reasoning=False,
             reasoning_summary=False, route=None, project=None,
             capabilities=None, media_budget=None, total_budget=None,
-            client=None):
+            client=None, tool_namespace=None, cache_session_id=None):
     """The request's fields. `json_schema`: {"name", "schema"}, strict JSON;
     `json_mode`: any JSON object."""
     return prepare_request(
@@ -670,16 +713,20 @@ def request(model, messages, *, tools=None, tool_choice=None, effort=None,
         reasoning_summary=reasoning_summary,
         route=route, project=project, capabilities=capabilities,
         media_budget=media_budget, total_budget=total_budget,
-        client=client,
+        client=client, tool_namespace=tool_namespace, cache_session_id=cache_session_id,
     ).body
 
 
-def request_options(server, *, encrypted=False, zero_temperature=False):
+def request_options(server, *, encrypted=False, zero_temperature=False, cache_session_id=None):
     """Adapter request kwargs implied by a server's declared capabilities."""
     options = {}
     if server is not None:
         if encrypted and server.replays_encrypted_reasoning:
             options["encrypted_reasoning"] = True
+        if namespace := getattr(server, "tool_namespace", None):
+            options["tool_namespace"] = namespace
+            if cache_session_id:
+                options["cache_session_id"] = cache_session_id
         if server.requests_reasoning_summary:
             options["reasoning_summary"] = True
     if zero_temperature and (server is None or server.accepts_zero_temperature):
@@ -695,15 +742,25 @@ def keeps_continuation(server):
 def open_stream(client, model, messages, **standard):
     """Send prepared JSON; the SDK handles HTTP and parses streamed events."""
     prepared_body = standard.pop("prepared_body", None)
-    if prepared_body is not None:
-        return stream_response(client, prepared_body)
-    return stream_response(client, request(model, messages, **standard))
+    body = prepared_body if prepared_body is not None else request(model, messages, **standard)
+    if namespace := standard.get("tool_namespace"):
+        cache_id = standard.get("cache_session_id")
+        body = subscription_body(body, namespace, cache_session_id=cache_id)
+        headers = {**PREVIEW_HEADER, **({"session_id": cache_id} if cache_id else {})}
+        return stream_response(client, body, extra_headers=headers)
+    return stream_response(client, body)
 
 
-def stream_response(client, body):
+def stream_response(client, body, *, extra_headers=None, **options):
+    from openai import Stream
+    from openai.types.responses import Response, ResponseStreamEvent
+
+    if extra_headers:
+        existing = options.get("options") or {}
+        options["options"] = {**existing, "headers": {**(existing.get("headers") or {}), **extra_headers}}
     return client.post(
         "/responses", body=body,
-        cast_to=Response, stream=True, stream_cls=Stream[ResponseStreamEvent],
+        cast_to=Response, stream=True, stream_cls=Stream[ResponseStreamEvent], **options,
     )
 
 
@@ -711,9 +768,10 @@ def usage(draft, response):
     used = getattr(response, "usage", None)
     if used is None:
         return
+    draft.reported_cost = getattr(used, "cost", None)
     details = getattr(used, "input_tokens_details", None)
-    cached = getattr(details, "cached_tokens", None) or 0
-    draft.tokens = (used.input_tokens or 0, cached, used.output_tokens or 0)
+    cached = optional_token_count(details, "cached_tokens")
+    draft.set_usage(getattr(used, "input_tokens", None), cached, getattr(used, "output_tokens", None))
     by_modality = extract_detail_modality_tokens(used, "input_tokens_details")
     if by_modality:
         draft.input_tokens_by_modality = by_modality
@@ -731,7 +789,9 @@ def _is_benign_call_default(key, value):
     return False
 
 
-def remember_call_fields(call, data, known):
+def remember_call_fields(call, data, known, namespace=None):
+    if namespace is not None and data.get("namespace") == namespace:
+        known = known | {"namespace"}
     extra = {
         key: value for key, value in data.items()
         if key not in known and not _is_benign_call_default(key, value)
@@ -751,6 +811,8 @@ def _dump_item(item, *, exclude_unset=False, exclude_none=False):
         if exclude_none:
             return {k: v for k, v in item.items() if v is not None}
         return dict(item)
+    if not hasattr(item, "model_dump"):
+        return vars(item).copy()
     return item.model_dump(
         mode="json", by_alias=True,
         exclude_unset=exclude_unset, exclude_none=exclude_none,
@@ -794,13 +856,19 @@ def remember_item(draft, index, item, *, done=True, ignored_kinds=()):
         arguments = _item_field(item, "arguments")
         if arguments:
             call["arguments"] = arguments
-        remember_call_fields(
-            call, _dump_item(item, exclude_unset=True), CALL_ITEM_FIELDS,
-        )
+        data = _dump_item(item, exclude_unset=True)
+        namespace = draft.stream_state.get("tool_namespace")
+        remember_call_fields(call, data, CALL_ITEM_FIELDS, namespace)
+        if done and namespace is not None:
+            # The finished call must declare its namespace even if a delta did.
+            if data.get("namespace") == namespace:
+                call["namespace"] = namespace
+            else:
+                call.pop("namespace", None)
     if not done:
         if kind == "reasoning":
             encrypted = _item_field(item, "encrypted_content")
-            if encrypted:
+            if entries.nonempty(encrypted):
                 draft.stream_state.setdefault("early_encrypted", {})[index] = (
                     encrypted
                 )
@@ -810,11 +878,12 @@ def remember_item(draft, index, item, *, done=True, ignored_kinds=()):
     data.pop("p", None)
     stored = draft.continuation_items.setdefault("response_item", {})
     previous = stored.get(index, {}).get("item", {})
-    early = draft.stream_state.get("early_encrypted", {}).get(index)
-    if kind == "reasoning":
-        inherited = previous.get("encrypted_content") or early
-        if inherited:
-            data.setdefault("encrypted_content", inherited)
+    if kind == "reasoning" and not entries.nonempty(data.get("encrypted_content")):
+        inherited = previous.get("encrypted_content")
+        if not entries.nonempty(inherited):
+            inherited = draft.stream_state.get("early_encrypted", {}).get(index)
+        if entries.nonempty(inherited):
+            data["encrypted_content"] = inherited
     stored[index] = {"item": data}
     return True
 
@@ -822,11 +891,11 @@ def remember_item(draft, index, item, *, done=True, ignored_kinds=()):
 def _fold(draft, event, *, ignored_kinds=()):
     kind = getattr(event, "type", None)
     if kind == "response.output_text.delta":
-        draft.content += event.delta
+        draft.add_content(event.delta)
         return bool(event.delta)
     if kind in ("response.reasoning_text.delta",
                 "response.reasoning_summary_text.delta"):
-        draft.reasoning += event.delta
+        draft.add_reasoning(event.delta)
         return bool(event.delta)
     if kind in ("response.output_item.added", "response.output_item.done"):
         return remember_item(draft, event.output_index, event.item,
@@ -838,6 +907,7 @@ def _fold(draft, event, *, ignored_kinds=()):
         remember_call_fields(
             call, event.model_dump(mode="json", exclude_unset=True),
             CALL_EVENT_FIELDS,
+            draft.stream_state.get("tool_namespace"),
         )
         if kind.endswith(".delta"):
             call["arguments"] += event.delta
@@ -861,11 +931,15 @@ def _fold(draft, event, *, ignored_kinds=()):
         return True
     if kind == "response.failed":
         error = getattr(event.response, "error", None)
-        raise StreamFailure(getattr(error, "code", None),
-                            getattr(error, "message", None))
+        payload = _dump_item(event.response, exclude_unset=True)
+        if error is not None and not isinstance(payload.get("error"), dict):
+            payload["error"] = _dump_item(error, exclude_unset=True)
+        code, message = error_body_fields(payload)
+        raise StreamFailure(code, message, body=payload)
     if kind == "error":
-        raise StreamFailure(getattr(event, "code", None),
-                            getattr(event, "message", None))
+        payload = _dump_item(event, exclude_unset=True)
+        code, message = error_body_fields(payload)
+        raise StreamFailure(code, message, body=payload)
     if isinstance(kind, str) and kind.startswith(HOSTED_PROGRESS_PREFIXES):
         return True
     return False
@@ -924,11 +998,13 @@ class ResponsesSearch:
 
     @classmethod
     def search(cls, service, query, count, seconds, transport, check):
+        import openai
+
         lookup = cls(query, count)
         try:
-            with client(seconds, transport) as http:
+            with http_client(service.url, timeout=seconds, transport=transport) as http:
                 sdk = openai.OpenAI(
-                    api_key=service.key,
+                    api_key=utility_api_key(service, SearchError),
                     base_url=service.url.removesuffix("/responses"),
                     http_client=http, max_retries=0, timeout=seconds,
                 )
@@ -940,7 +1016,7 @@ class ResponsesSearch:
             body = error.body
             if not isinstance(body, (dict, list)):
                 body = json_body(error.response)
-            raise http_error(error.status_code, body=body, key=service.key) from None
+            raise http_error(error.status_code, body=body) from None
         except (NoReply, openai.APITimeoutError):
             raise SearchError(
                 f"The search response gave no data for {seconds:g} s."

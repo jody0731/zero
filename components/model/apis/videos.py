@@ -1,8 +1,6 @@
 """Video generation utility API adapter: Google Gemini Omni via Interactions API.
 
-OpenAI Videos API (Sora) was permanently shut down on Sept 24, 2026 and stays
-undeclared in `catalog.toml`. Google Gemini Omni (`gemini-omni-1.2-flash`)
-runs over `/v1beta/interactions` with `response_format={"type": "video", ...}`
+The video adapter runs over `/v1beta/interactions` with `response_format={"type": "video", ...}`
 and `delivery="uri"` for >4 MiB clips. URI delivery stores the interaction
 for retrieval. POST has no transport retries. Files API reads and downloads
 share the interaction's deadline and keep credentials at the configured origin.
@@ -15,25 +13,24 @@ from dataclasses import dataclass
 import re
 import threading
 import time
-from urllib.parse import unquote, unquote_plus, urljoin, urlsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import httpx2
 
+from components.model.apis.transport import client as http_client
+from components.model.apis.credentials import utility_api_key
 from components.model.apis.http_errors import (
     error_detail,
     json_body,
     response_error_text,
 )
 from core.control import Stopped
-from core.llm import contains_key
 
 MIN_VIDEO_DURATION_SECONDS = 3
 MAX_VIDEO_DURATION_SECONDS = 15
 _DURATION_PATTERN = re.compile(r"^\s*(\d+)\s*s?\s*$", re.IGNORECASE)
 _FILE_PATH = re.compile(r"/files/([A-Za-z0-9_-]+)(?::download)?$")
-_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
-_MAX_REDIRECTS = 3
-_HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_INTERACTION_ID = re.compile(r"[A-Za-z0-9_-]+")
 
 
 class VideoError(Exception):
@@ -57,9 +54,9 @@ class VideoResponse:
     billed: bool | None = None
 
 
-def _http_error(reply, key):
+def _http_error(reply):
     text = response_error_text(
-        reply, "The video service redirected the request.", key=key,
+        reply, "The video service redirected the request.",
     )
     return VideoError(text, status_code=reply.status_code)
 
@@ -107,41 +104,6 @@ def _origin(uri):
     if port is None:
         port = 443 if parts.scheme == "https" else 80
     return parts.scheme, parts.hostname, port
-
-
-def _validate_download_uri(uri, configured_origin, previous_origin):
-    if not isinstance(uri, str) or any(
-        char.isspace() or ord(char) < 32 or char == "\\" for char in uri
-    ):
-        raise VideoError("Video download URI must be an absolute HTTP(S) URL.")
-    origin = _origin(uri)
-    if origin is None:
-        raise VideoError("Video download URI must be an absolute HTTP(S) URL.")
-    scheme, host, _ = origin
-    if previous_origin[0] == "https" and scheme == "http":
-        raise VideoError("Video download URI downgrades HTTPS to HTTP.")
-    if origin == configured_origin and origin == previous_origin:
-        return origin
-    if (
-        scheme == "https"
-        and _is_subdomain(configured_origin[1], "googleapis.com")
-        and any(_is_subdomain(host, domain) for domain in (
-            "googleapis.com", "googleusercontent.com",
-        ))
-    ):
-        return origin
-    raise VideoError(
-        "Video download URI origin is outside the configured video service "
-        "and its allowed media hosts."
-    )
-
-
-def _is_subdomain(host, domain):
-    host = host.removesuffix(".")
-    suffix = f".{domain}"
-    return host.endswith(suffix) and all(
-        _HOST_LABEL.fullmatch(label) for label in host.removesuffix(suffix).split(".")
-    )
 
 
 def _iter_video_containers(payload):
@@ -277,10 +239,10 @@ def _video_bytes(reply, mime):
     return reply.content, content_type if content_type.startswith("video/") else mime
 
 
-def _check_interaction(payload, key):
+def _check_interaction(payload):
     status = payload.get("status")
     if status in ("failed", "cancelled"):
-        detail = error_detail({"error": payload.get("error")}, key=key)
+        detail = error_detail({"error": payload.get("error")})
         raise VideoError(
             f"Video generation {status}." + (f" {detail}" if detail else "")
         )
@@ -296,15 +258,11 @@ class _VideoRequests:
         self.origin = _origin(self.interactions_url)
         if self.origin is None:
             raise VideoError("Configured video service URL is invalid.")
-        self.key = service.key
-        self.headers = {"x-goog-api-key": self.key}
+        self.service = service
         self.seconds = seconds
         self.stop = stop
         self.deadline = time.monotonic() + seconds
-        options = {"transport": transport} if transport is not None else {}
-        self.client = httpx2.Client(
-            timeout=seconds, follow_redirects=False, **options,
-        )
+        self.client = http_client(service.url, timeout=seconds, transport=transport)
         self.abandoned = False
 
     def __enter__(self):
@@ -320,8 +278,10 @@ class _VideoRequests:
         if isinstance(error, (httpx2.HTTPError, httpx2.InvalidURL)):
             raise VideoError("The connection to the video service failed.") from None
 
-    def request(self, method, url, *, with_key=True, on_late_result=None, **kwargs):
-        headers = self.headers if with_key else {}
+    def request(self, method, url, *, on_late_result=None, **kwargs):
+        if _origin(url) != self.origin:
+            raise VideoError("Video requests use the configured service origin.")
+        headers = {"x-goog-api-key": utility_api_key(self.service, VideoError)}
         streaming = method == "GET"
         stream_lock = threading.Lock()
         active_response = None
@@ -399,19 +359,30 @@ class _VideoRequests:
         remaining = _time_left(self.deadline, self.stop)
         _sleep_cancellable(self.stop, min(interval, remaining))
 
-    def _check_uri_key(self, uri):
-        if not isinstance(uri, str):
-            return
-        spellings = (uri, unquote(uri), unquote_plus(uri))
-        if any(contains_key(text, self.key) for text in spellings):
-            raise VideoError("Video download URI includes the video service API key.")
-
-    def validated_uri(self, uri):
-        self._check_uri_key(uri)
-        if isinstance(uri, str) and uri.startswith(("files/", "/v1beta/files/")):
+    def validated_uri(self, uri, *, download=False):
+        if not isinstance(uri, str) or any(
+            char.isspace() or ord(char) < 32 for char in uri
+        ):
+            raise VideoError("Video download URI is invalid.")
+        if "#" in uri or ("?" in uri and not (download and uri.endswith("?alt=media"))):
+            raise VideoError("Video download URI contains an unexpected query or fragment.")
+        if "\\" in uri:
+            raise VideoError("Video download URI is invalid.")
+        if uri.startswith(("files/", "/v1beta/files/")):
             uri = urljoin(f"{self.files_base}/", uri)
-            self._check_uri_key(uri)
-        _validate_download_uri(uri, self.origin, self.origin)
+        if _origin(uri) != self.origin:
+            raise VideoError("Video download URI origin is outside the configured video service.")
+        parsed = urlsplit(uri)
+        base_path = urlsplit(self.files_base).path.rstrip("/")
+        for prefix in (base_path, "/v1beta"):
+            if parsed.path.startswith(prefix + "/files/") and _FILE_PATH.fullmatch(
+                parsed.path.removeprefix(prefix),
+            ):
+                break
+        else:
+            raise VideoError("Video download URI is outside the service's Files API path.")
+        if parsed.query not in ("", "alt=media"):
+            raise VideoError("Video download URI contains an unexpected query or fragment.")
         return uri
 
     def submitted_uri(self, output, interaction_id, on_submitted):
@@ -419,34 +390,16 @@ class _VideoRequests:
         uri = None
         try:
             if candidate is not None:
-                uri = self.validated_uri(candidate)
+                uri = self.validated_uri(candidate, download=True)
         finally:
             if on_submitted is not None:
-                on_submitted(interaction_id=interaction_id, uri=uri)
+                on_submitted(interaction_id=interaction_id, uri=_public_uri(uri))
         return uri
 
-    def _get_media(self, uri):
-        previous = self.origin
-        for hop in range(_MAX_REDIRECTS + 1):
-            self._check_uri_key(uri)
-            origin = _validate_download_uri(uri, self.origin, previous)
-            reply = self.request("GET", uri, with_key=origin == previous == self.origin)
-            if reply.status_code not in _REDIRECT_STATUSES:
-                return reply
-            location = reply.headers.get("location")
-            if not location or hop == _MAX_REDIRECTS:
-                raise _http_error(reply, self.key)
-            self._check_uri_key(location)
-            try:
-                uri = urljoin(uri, location)
-            except ValueError:
-                raise VideoError("Video redirect URI is invalid.") from None
-            previous = origin
-
     def _download(self, uri, mime):
-        reply = self._get_media(uri)
+        reply = self.request("GET", uri)
         if not reply.is_success:
-            raise _http_error(reply, self.key)
+            raise _http_error(reply)
         return _video_bytes(reply, mime)
 
     def retrieve(self, uri, mime, poll_interval):
@@ -457,15 +410,18 @@ class _VideoRequests:
 
         metadata_url = f"{self.files_base}/files/{match.group(1)}"
         while True:
-            reply = self._get_media(metadata_url)
+            reply = self.request("GET", metadata_url)
             if reply.status_code == 404 and uri != metadata_url:
+                if uri.endswith(":download"):
+                    uri += "?alt=media"
                 return self._download(uri, mime)
             if not reply.is_success:
-                raise _http_error(reply, self.key)
+                raise _http_error(reply)
             content_type = _content_type(reply)
-            if reply.status_code == 200 and content_type.startswith("video/"):
-                if not _is_document(reply, content_type):
-                    return _video_bytes(reply, mime)
+            if reply.status_code == 200 and (
+                content_type.startswith("video/") or content_type == "application/octet-stream"
+            ):
+                return _video_bytes(reply, mime)
             payload = json_body(reply) if reply.status_code == 200 else None
             if not isinstance(payload, dict):
                 raise VideoError("Video file metadata did not contain a state.")
@@ -473,7 +429,7 @@ class _VideoRequests:
             if state in ("PROCESSING", "STATE_UNSPECIFIED"):
                 self.pause(poll_interval)
             elif state == "FAILED":
-                detail = error_detail(payload, key=self.key)
+                detail = error_detail(payload)
                 raise VideoError("Video file processing failed." + (
                     f" {detail}" if detail else ""
                 ))
@@ -481,27 +437,36 @@ class _VideoRequests:
                 download_uri = payload.get("downloadUri")
                 if download_uri is None:
                     download_uri = f"{metadata_url}:download?alt=media"
-                return self._download(self.validated_uri(download_uri), mime)
+                return self._download(self.validated_uri(download_uri, download=True), mime)
             else:
                 raise VideoError("Video file metadata returned an unknown state.")
 
 
 def _poll_interaction(requests, interaction_id, poll_interval, on_submitted):
+    if not isinstance(interaction_id, str) or not _INTERACTION_ID.fullmatch(interaction_id):
+        raise VideoError("Invalid video interaction id.")
     poll_url = f"{requests.interactions_url}/{interaction_id}"
 
     while True:
         requests.pause(poll_interval)
         reply = requests.request("GET", poll_url)
         if not reply.is_success:
-            raise _http_error(reply, requests.key)
+            raise _http_error(reply)
         payload = json_body(reply)
         if not isinstance(payload, dict):
             raise VideoError("Video poll response was not a JSON object.")
-        status = _check_interaction(payload, requests.key)
+        status = _check_interaction(payload)
         if status in (None, "completed", "succeeded", "done"):
             output = _video_output(payload)
             uri = requests.submitted_uri(output, interaction_id, on_submitted)
             return output, uri
+
+
+def _public_uri(uri):
+    if uri is None:
+        return None
+    parsed = urlsplit(uri)
+    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
 
 
 def _video_response(requests, service, output, uri, interaction_id, poll_interval):
@@ -524,7 +489,7 @@ def _video_response(requests, service, output, uri, interaction_id, poll_interva
         data=raw,
         media_type=mime,
         filename=f"generated-video{_ext_for_video_mime(mime)}",
-        uri=uri,
+        uri=_public_uri(uri),
         interaction_id=interaction_id,
         model=service.model,
         billed=True,
@@ -532,7 +497,7 @@ def _video_response(requests, service, output, uri, interaction_id, poll_interva
 
 
 class GoogleVideos:
-    """Google Gemini Omni (`gemini-omni-1.2-flash`) over Interactions API."""
+    """Google Gemini Omni over Interactions API."""
 
     NAME = "google_videos"
     REQUIRES_MODEL = True
@@ -559,7 +524,7 @@ class GoogleVideos:
         ) as requests:
             output = {}
             if uri:
-                uri = requests.validated_uri(uri)
+                uri = requests.validated_uri(uri, download=True)
             else:
                 if not interaction_id:
                     raise VideoError(
@@ -621,7 +586,7 @@ class GoogleVideos:
             payload = json_body(reply)
             if isinstance(payload, dict):
                 interaction_id = payload.get("id")
-                if not isinstance(interaction_id, str):
+                if not isinstance(interaction_id, str) or not _INTERACTION_ID.fullmatch(interaction_id):
                     interaction_id = None
                 output = _video_output(payload)
                 if interaction_id or _output_uri(output):
@@ -634,15 +599,16 @@ class GoogleVideos:
                 "POST", service.url, json=body, on_late_result=record_late_post,
             )
             if not reply.is_success:
-                raise _http_error(reply, service.key)
+                raise _http_error(reply)
             payload = json_body(reply)
             if not isinstance(payload, dict):
                 raise VideoError("The video service returned invalid JSON.")
             interaction_id = payload.get("id")
-            interaction_id = interaction_id if isinstance(interaction_id, str) else None
+            if not isinstance(interaction_id, str) or not _INTERACTION_ID.fullmatch(interaction_id):
+                interaction_id = None
             output = _video_output(payload)
             uri = requests.submitted_uri(output, interaction_id, on_submitted)
-            status = _check_interaction(payload, service.key)
+            status = _check_interaction(payload)
             if status in ("in_progress", "queued", "pending"):
                 if not interaction_id:
                     raise VideoError(

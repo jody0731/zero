@@ -1,8 +1,32 @@
-"""Plain text from Protocol 8 log records and ask events."""
+"""Plain text from timeline log records and ask events."""
 
 from datetime import datetime
+import json
 
+from client import session_list
 from protocol import entries
+
+
+def search_passages(records):
+    """The visible conversation, tool activity and archived events."""
+    for record in records:
+        if record.get("audience") == "model":
+            continue
+        kind = entries.entry_type(record)
+        fields = entries.fields_of(record)
+        if entries.is_turn_input(record) or kind == "sessions/answer":
+            yield interaction_label(record), entries.message_text(record)
+        elif kind == "chat/assistant_reply":
+            yield "ZERO", entries.assistant_text(record)
+            yield "Reasoning", entries.assistant_reasoning(record)
+            for call in entries.tool_calls(record):
+                yield "Tool call", call_line(call, record.get("call_summaries"))
+        elif kind == "tools/result":
+            yield fields.get("tool") or "Result", fields.get("result") or ""
+        elif kind in ("sessions/history", "sessions/history_end") and fields.get("text"):
+            yield "Orchestration", fields["text"]
+        for line in attachment_lines(record):
+            yield "Attachment", line
 
 
 def duration(record, started=None, restarts=0):
@@ -139,7 +163,7 @@ def model_failure_details(failure):
     if failure.get("http_status") is not None:
         lines.append(f"HTTP {failure['http_status']}")
     lines.extend(failure[field]
-                 for field in ("provider_code", "provider_message", "observation")
+                 for field in ("provider_code", "provider_message", "observation", "reset_hint")
                  if failure.get(field))
     return "\n".join(lines)
 
@@ -187,6 +211,19 @@ def who(source, mine=None):
     return source
 
 
+def speaker_of(record):
+    """Return `(kind, label)` from a record's structured `actor` field, if present."""
+    fields = entries.fields_of(record) if "entry" in record else record
+    actor = fields.get("actor")
+    if isinstance(actor, dict) and isinstance(actor.get("kind"), str):
+        kind = actor["kind"]
+        label = actor.get("label") or actor.get("id") or kind
+        if kind == "user":
+            return ("user", "User")
+        return (kind, str(label))
+    return None
+
+
 def interaction_label(record):
     """Human-readable actor/action/target label for a wire record or search hit."""
     if "entry" in record:
@@ -195,7 +232,11 @@ def interaction_label(record):
     else:
         event = record.get("interaction") or {}
         source = record.get("source")
-    sender = record.get("sender_name") or who(event.get("sender") or source)
+    speaker = speaker_of(record)
+    if speaker is not None:
+        sender = speaker[1]
+    else:
+        sender = record.get("sender_name") or who(event.get("sender") or source)
     verbs = {"approve": "approved", "decline": "declined", "answer": "answered",
              "ask": "asked", "queue": "queued", "steer": "steer"}
     action = verbs.get(event.get("action"), "")
@@ -217,25 +258,34 @@ def jobs_text(jobs, sessions=False):
     )
 
 
+def disconnect_text(revocation):
+    return {
+        "revoked": "Signed out. Disconnect complete.",
+        "pending_remote_confirmation": "Disconnect pending remote confirmation.",
+        "local_only_forced": "Cleared locally. The provider did not confirm revocation.",
+    }[revocation]
+
+
 def ask_line(ask):
-    """An ask on one line, for plain output: its command and the reason the
-    user reads (from either a `sessions/ask` wire record or a `row.ask`)."""
+    """Plain approval text, including the full details before the user answers."""
     data = entries.fields_of(ask) if "entry" in ask else ask
     if data.get("kind") == "secret":
         title = data.get("about") or "Private information needed"
-        return title + ": use the masked form or zero private-input SESSION."
+        return title + ". Use the masked form or zero credentials answer SESSION."
     if data.get("kind") == "question":
         return f"Question: {data['command']} (waiting for an answer)"
     reason = data.get("reason") or ""
-    return f"? {data['tool']}: {data['command']}" + (f" ({reason})" if reason else "")
+    about = data.get("about") or ""
+    line = f"? {data['tool']}: {data['command']}" + (f" ({reason})" if reason else "")
+    return line + "\n" + about if about and about != reason else line
 
 
 def call_line(call, summaries=None):
     """A call in a line, as the transcript shows it: the server's summary,
-    which names the call (`read notes.txt`, `web_fetch URL`), a command's
+    which names the call (`read notes.txt`, `fetch_url URL`), a command's
     after a prompt's `$`."""
     line = command_of(call, summaries)
-    if entries.call_name(call) == "bash":
+    if entries.call_name(call) == "run_command":
         return f"$ {line}"
     return line
 
@@ -256,33 +306,45 @@ def grants_text(grants):
         return "Nothing runs without asking here, beyond an approved plan's calls."
     lines = []
     for n, grant in enumerate(grants, 1):
-        who = "the judge" if grant["by"] == "judge" else "you"
         how = "in every session" if grant["scope"] == "saved" else (
             "in this session")
-        lines.append(f"{n}. {grant['description']}: allowed by {who}, {how}")
+        lines.append(f"{n}. {grant['description']}: allowed by you, {how}")
     lines.append("\n/permissions forget N takes one back.")
     return "\n".join(lines)
 
 
-# The judge's settings, as a switch line names them
-SWITCH_NAMES = {"judge_model": "judge", "judge_thinking_effort": "judge's thinking"}
+def effort_values(reply):
+    capability = reply.get("thinking_effort") or {}
+    toggle = ("off",) if capability.get("thinking_toggle") else ()
+    return tuple(dict.fromkeys(("default", *toggle, *capability.get("values", ()))))
+
+
+def effort_label(reply, value):
+    if value == "default":
+        return "Default"
+    if value == "off" and (reply.get("thinking_effort") or {}).get("thinking_toggle"):
+        return "Off"
+    return value
+
+
+def effort_support(reply, value):
+    capability = reply.get("thinking_effort") or {}
+    if value == "default":
+        return capability.get("default_supported", True)
+    if value in effort_values(reply):
+        return True
+    if capability.get("exhaustive") or capability.get("evidence", {}).get(value) is False:
+        return False
+    return None
 
 
 def switch_text(record):
-    """A switch as the transcript shows it: "mode: default → auto"; the
-    judge's too, which the model doesn't read."""
+    """A switch as the transcript shows it."""
     fields = entries.fields_of(record)
     before = fields.get("from") or {}
 
-    def said(name, value):
-        # The judge's model, unset, is the session's own
-        if name == "judge_model" and not value:
-            return "the session's model"
-        return value
-
     return " · ".join(
-        f"{SWITCH_NAMES.get(name, name)}: {said(name, before.get(name, '?'))} "
-        f"→ {said(name, value)}"
+        f"{name}: {before.get(name, '?')} → {value}"
         for name, value in (fields.get("to") or {}).items()
     )
 

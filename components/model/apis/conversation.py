@@ -7,6 +7,7 @@ from types import MappingProxyType
 
 from components.attachments.entries import attachment_nodes, project_attachment
 from core import entries, replay
+from core.prompts import is_notice_block
 from core.llm import tool_entries
 
 WIRE_ROLES = {"user": "user", "system": "system", "model": "assistant"}
@@ -121,9 +122,20 @@ def passages(entry, *, assistant=False):
         if text:
             if origin == "tool":
                 text = f"[Tool evidence]\n{text}"
-            role = WIRE_ROLES.get(origin, "user")
-            if handoff and node is entry:
+            is_declarative_skill = (
+                (entries.has(node, "system_passage") and node.get("loaded_by") == "declarative")
+                or (entries.has(node, "skill_loaded") and node.get("declarative") is True)
+            )
+            if is_notice_block(text):
                 role = "user"
+            elif is_declarative_skill:
+                role = "system_instruction"
+            elif entries.has(node, "system_passage"):
+                role = "system"
+            elif handoff:
+                role = "user"
+            else:
+                role = WIRE_ROLES.get(origin, "user")
             yield role, text
 
 
@@ -189,19 +201,6 @@ class ProjectionCache:
             return {key: saved[1] for key, saved in current.items()}
 
 
-def legacy_provider_items(state, kind):
-    if not isinstance(state, Mapping):
-        return
-    if kind in ("response_item", "reasoning_detail"):
-        key = "items" if kind == "response_item" else "reasoning_details"
-        for item in state.get(key) or ():
-            yield {"item": item}
-    if kind == "thought_signature":
-        for call_id, signature in (state.get("thought_signatures") or {}).items():
-            if isinstance(signature, Mapping) and "extra_content" in signature:
-                yield {**signature, "call_id": call_id}
-
-
 def provider_items(entry, route, kind):
     if route is None:
         return
@@ -210,8 +209,6 @@ def provider_items(entry, route, kind):
             continue
         if node.get("kind") == kind:
             yield node.fields
-        elif node.get("kind") == "legacy_provider_state":
-            yield from legacy_provider_items(node.get("item"), kind)
 
 
 def reasoning(entry, route):

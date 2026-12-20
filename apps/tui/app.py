@@ -1,24 +1,11 @@
-"""The CLI's app: full screen, the terminal is the whole interface (Textual).
-
-Each view takes the whole window: the session view (the transcript, which
-scrolls, and docked at the bottom the attention line, the input or the ask's
-box, and the status line), the sessions view, help and jobs. Who said what is
-drawn apart (Codex, OpenCode): your messages after a ›, ZERO's as markdown
-after a dim •, both plain; each command in a box of its own, one line with its
-outcome until clicked. ZERO's own themes (dark and light) follow the desktop's
-setting unless /settings picks one, or one of Textual's.
-
-What lines and keys mean is in controller.py, testable with no terminal; the
-views are their own files (session_view, session_list_view, settings_view,
-dialogs, widgets). The session in view is followed with `session/watch`, the
-list with `session/list` and `watch`, each in a thread whose events reach the
-screen as messages; what is shown is reported back with `session/mark_seen`, so any
-`zero` knows what is news.
+"""The terminal client. A server watch owns session updates and a second
+watch owns the index. Both deliver events to the Textual loop. Drafts and
+the current selection stay local to this window.
 """
 
 import base64
-import shutil
 import subprocess
+import sys
 import threading
 import time
 import traceback
@@ -31,26 +18,34 @@ from textual.binding import Binding
 from textual.content import Content
 from textual.message import Message
 from textual.screen import Screen
-from textual.theme import Theme
 from textual.widgets import Static, TextArea
 
+from operating_system import home_lock, logs
 import paths
 import settings
-from apps.tui import audio, clipboard, config, controller, keybindings
+from apps.tui import config, controller, keybindings
+from operating_system import audio, clipboard, native
+from apps.tui.accounts_view import AccountsView
+from apps.tui.auto_speak import AutoSpeak
 from apps.tui.connect_view import (
-    ServersView, connected_servers, pick_default, with_model_window,
+    ServersView, with_model_window,
 )
+from apps.tui.activity_view import ActivityView
+from apps.tui.orchestration_view import OrchestrationView
+from apps.tui.system_prompts import SystemPromptsView
 from apps.tui.controller import SessionInput
-from apps.tui.dialogs import KeyCaptureView, ChoiceView, PromptView, TextView
+from apps.tui.design import CSS, THEMES
+from apps.tui.dictation import Dictation
+from apps.tui.dialogs import ChoiceView, HelpView, KeyCaptureView, PromptView, TextView
 from apps.tui.requests import Requests
 from apps.tui.session_view import SessionView
 from apps.tui.session_list_view import SessionListView
-from apps.tui.settings_view import SettingsView
-from apps.tui.widgets import ERRORS, MessageBox, Plain, Transcript, placeholder
+from apps.tui.settings_view import SettingsView, status_view
+from apps.tui.updates_view import UpdatesView
+from apps.tui.widgets import ERRORS, MessageBox, Plain, Transcript, attention_line, placeholder
 from client import render, session_list
 from client.connection import ProtocolError
 from client.follower import Follower
-from client.render import jobs_text
 
 
 # Records a switch shows at most; a scroll to the top pages back by as many
@@ -59,79 +54,9 @@ MAX_RECORDS_SHOWN = 50
 # In /fork's list: all of the conversation, not one of the user's messages
 ALL_OF_IT = "all"
 
-# ZERO's themes: a blue-black ground; cyan is ZERO (its mark, the
-# input, what's new), amber only what needs you (an ask, a waiting command, the
-# attention line), violet the mode you set
-THEMES = {
-    "dark": Theme(
-        name="zero-dark", primary="#2DD4D4", secondary="#8B7CF6",
-        accent="#8B7CF6", warning="#F5B841", error="#F0566E", success="#4ADE80",
-        foreground="#D8E1E8", background="#0B0F14", surface="#111821",
-        panel="#16202B", dark=True,
-    ),
-    "light": Theme(
-        name="zero-light", primary="#007C83", secondary="#6A55D8",
-        accent="#6A55D8", warning="#B87800", error="#C8304A", success="#1E8A45",
-        foreground="#17212B", background="#F3F6F8", surface="#E9EEF2",
-        panel="#DDE4EA", dark=False,
-    ),
-}
-# Asks the desktop for its theme; tests set it to None
-GDBUS = shutil.which("gdbus")
+terminal = native("terminal")
 # The progress line's spinner, a frame per draw
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
-
-CSS = """
-Screen { background: $background; }
-#title { dock: top; height: 1; padding: 0 1; background: $panel; color: $text-muted; }
-#transcript { padding: 0 1; margin: 1 0 1 0; }
-.message { margin: 1 0 0 0; height: auto; }
-.message .mark { width: 2; }
-.message .body { height: auto; width: 1fr; }
-.you .mark { color: $text; text-style: bold; }
-.you .words { text-style: bold; }
-.zero .mark { color: $text-primary; }
-.zero Markdown { margin: 0; padding: 0; }
-.zero Markdown > *:last-child { margin-bottom: 0; }
-.tool { background: $panel; border-left: thick $foreground 25%; padding: 0 1;
-        margin: 1 0 0 2; }
-.tool.failed { border-left: thick $error; }
-.tool.waiting { border-left: thick $text-warning; }
-.note { color: $text-muted; text-style: italic; margin: 1 0 0 0; }
-.note.failed { color: $text-error; text-style: not italic; }
-#bottom { dock: bottom; height: auto; }
-#more { height: 1; color: $text-primary; padding: 0 1; display: none; }
-#attention { height: 1; color: $text-warning; padding: 0 1; display: none; }
-#progress { height: 1; padding: 0 1; color: $text-muted; display: none; }
-#commands { height: auto; padding: 0 2; display: none; color: $text-muted; }
-#attachments { height: auto; padding: 0 2; display: none; color: $text-muted; }
-#askbox { height: auto; border: round $text-warning; padding: 0 1; margin: 0 1;
-          display: none; }
-MessageBox { height: auto; max-height: 10; margin: 0 1; }
-/* Round, as the other boxes: Textual's tall border draws its left edge as a
-   reversed block, and a terminal that draws the block a pixel short shows a
-   second, faint line beside it */
-MessageBox, Input { border: round $border-blurred; }
-MessageBox:focus, Input:focus { border: round $border; }
-#status { height: 1; background: $panel; color: $text-muted; padding: 0 1;
-          margin: 1 0 0 0; }
-.view-title { dock: top; height: 1; padding: 0 1; background: $panel;
-               text-wrap: nowrap; text-overflow: ellipsis; }
-.view-keys { dock: bottom; height: 1; padding: 0 1; background: $panel;
-             color: $text-muted; }
-#rows { padding: 0 1; }
-#preview { height: auto; max-height: 8; padding: 0 1; color: $text-muted;
-           border-top: solid $foreground 25%; }
-#help { padding: 1 2; }
-PromptView, ChoiceView { align: center middle; background: $background 60%; }
-PromptView Vertical, ChoiceView Vertical { width: 70%; height: auto;
-    border: round $primary; padding: 1 2; background: $panel; }
-PromptView #prompt-instructions { height: auto; max-height: 50vh; }
-ChoiceView OptionList { height: auto; max-height: 12; margin: 1 0 0 0; }
-KeyCaptureView { align: center middle; background: $background 60%; }
-KeyCaptureView Static { width: 60%; height: auto; border: round $text-warning;
-    padding: 1 2; background: $panel; }
-"""
 
 
 class ListWatch:
@@ -158,12 +83,17 @@ class ListWatch:
             stream = None
             by_id = {}
             try:
-                stream = self.stream = self.connection.watch_list()
+                # Keep the selected run named and restorable when its branch
+                # leaves the active list. Both lists share this watch.
+                stream = self.stream = self.connection.watch_list(archived=None)
+                if self.leaving.is_set():
+                    return
                 for event in stream:
+                    if self.leaving.is_set():
+                        return
                     updated = session_list.apply_list_event(by_id, event)
                     if updated is not None:
-                        self.sessions = updated
-                        self.changed()
+                        self.changed(updated)
             except ERRORS + (ValueError,):
                 pass
             finally:
@@ -171,7 +101,7 @@ class ListWatch:
                 if stream is not None:
                     try:
                         stream.close()
-                    except OSError:
+                    except (OSError, ValueError):
                         pass
             if stream is not None and stream.bye == "stopped":
                 self.stopped = True
@@ -188,7 +118,7 @@ class ListWatch:
         if stream is not None:
             try:
                 stream.close()
-            except OSError:
+            except (OSError, ValueError):
                 pass
 
 
@@ -246,22 +176,28 @@ class ZeroApp(SafeClicks, App):
     ]
 
     def __init__(self, connection, cwd, mode=None, model=None, defaults=None,
-                 older=lambda: False, session=None, show_list=False, notice=None):
+                 older=lambda: False, session=None, show_list=False, notice=None,
+                 network=None, status_target=None):
         super().__init__()
         self.connection = connection
         self.cwd = cwd
         self.mode = mode
+        self.network = network
         self.model = model
         self.defaults = defaults or {}
         self.older = older
         self.first = session
+        self.status_target = status_target
         self.show_list = show_list
         # Why this view opened again (reopening): said once it's up
         self.notice = notice
-        self.client = SessionInput(connection, None, mode, model, workspace=cwd)
+        self.client = SessionInput(connection, None, mode, model, workspace=cwd,
+                                   network=network)
         self.follower = None
         self.thread = None
         self.back = []
+        # Only unsent editor contents live here, scoped to their destination.
+        self.drafts = {}
         self.oldest = None
         self.last_key = 0.0
         # The ask whose box is open: once open, it stays until the ask closes
@@ -270,18 +206,24 @@ class ZeroApp(SafeClicks, App):
         self.picked = 0
         # Which follower is current: a stopped one's late events are dropped
         self.generation = 0
-        self.lists = ListWatch(connection, lambda: self.run_on_screen(self.listed))
+        self.lists = ListWatch(connection, lambda rows: self.run_on_screen(self.publish_sessions, rows))
+        self.projects = []
+        self.mcp_pending_logins = {}
         # Every request to the server goes through it, off the drawing thread
         self.requests = Requests(self.run_on_screen)
         # The session an `open` was last asked for: an earlier one's answer
         # that comes in after is dropped
         self.opening = None
-        self.sending = None
         self.staged_attachments = []
+        self.skill_catalogs = {}
+        self.skill_request = None
         self.dictation_state = None
+        self.auto_speak = AutoSpeak(self)
         self.view = SessionView()
         # config.toml's settings (/settings); a broken file is said, not used
         self.config_error = None
+        self.update_available = False
+        self.update_check = 0
         # What this ZERO doesn't know of the file, said once it opens
         self.config_notes = []
         try:
@@ -305,34 +247,55 @@ class ZeroApp(SafeClicks, App):
         if self.notice:
             self.note(self.notice)
         self.lists.start()
+        self.refresh_projects()
         if self.first is not None:
             self.open(self.first, remember=False)
         else:
             self.new_session(self.client.workspace)
         if self.show_list:
             self.action_sessions()
-        if self.model is None:
+        if self.status_target:
+            if not self.opening:
+                self.open_status_target()
+        elif self.model is None:
             self.offer_connect()
+        if self.defaults.get("updates"):
+            self.update_status()
         self.set_interval(0.25, self.draw)
         self.focus_input()
 
+    def open_status_target(self):
+        target, self.status_target = self.status_target, None
+        self.push_screen(status_view(self, defaults=self.client.session is None, target=target))
+
+    def update_status(self, attempt=0):
+        serial = self.update_check
+
+        def settled(reply):
+            if serial != self.update_check:
+                return
+            self.update_available = reply["engine"]["available"] or reply["shell"]["available"]
+            if reply.get("checking") and attempt < 3:
+                self.set_timer(2 ** (attempt + 1), lambda: self.update_status(attempt + 1)
+                               if self.update_check == serial else None)
+
+        self.request(self.connection.updates, then=settled, failed=ignored, lane="lookup")
+
     def offer_connect(self):
-        """When new sessions' model can't start: with none set and a server
-        connected, a pick of the models known (pick_default); otherwise
-        "Connect a model" in front (nothing connected, its key missing, no
-        window). A server that can't say leaves it to the first message's
-        refusal."""
         self.request(self.connection.servers, then=self.connect_offered,
                      failed=ignored)
 
     def connect_offered(self, reply):
-        if not reply.get("not_ready_reason"):
+        # A delayed setup reply cannot take focus from a resumed session or an editor.
+        if self.screen is not self.view or self.first is not None or self.client.session:
             return
-        servers = connected_servers(reply.get("servers", ()))
-        if not reply.get("default") and servers:
-            pick_default(self)
-        else:
-            self.push_screen(ServersView(self, first=True))
+        state = reply.get("readiness")
+        if state in ("no_usable_route", "routes_without_default"):
+            self.push_screen(ServersView(self, first=True, listed=reply))
+        elif state == "default_needs_repair":
+            self.note("Check your default in /settings → Connections. " + reply["not_ready_reason"])
+        elif state == "temporarily_unverified":
+            self.note("Couldn’t verify your connection yet. /settings → Connections can check again.")
 
     def connected(self, model):
         """A model connected from "Connect a model": the session view is
@@ -353,12 +316,6 @@ class ZeroApp(SafeClicks, App):
         an error `failed`'s, said in the transcript by default."""
         self.requests.submit(work, then, failed or self.failed, lane=lane)
 
-    def wait_for_list(self, seconds=2):
-        """For a thread of its own: the session list, once it came."""
-        deadline = time.monotonic() + seconds
-        while not self.lists.sessions and time.monotonic() < deadline:
-            time.sleep(0.02)
-
     def action_leave(self):
         self.exit(self.client.eof())
 
@@ -375,12 +332,40 @@ class ZeroApp(SafeClicks, App):
     def transcript(self):
         return self.view.query_one(Transcript)
 
-    def open(self, sid, remember=True, restore_attachments=None):
+    def draft_key(self):
+        # At startup the composer already addresses the requested session,
+        # even while the first page of its history is still on the wire.
+        return self.client.session or self.first or (self.client.workspace, self.client.project_id)
+
+    def edit_draft(self, key, edit):
+        """Deliver delayed results to the original composer, including while it is away."""
+        if key != self.draft_key():
+            self.drafts[key] = edit(*self.drafts.get(key, ("", [])))
+            return False
+        field = self.view.query_one("#message", MessageBox)
+        text, self.staged_attachments = edit(field.value, self.staged_attachments)
+        if text != field.value:
+            field.value = text
+        self.draw()
+        return True
+
+    def switch_composer(self, session, *, workspace=None, project_id=None):
+        """Keep drafts in memory across session switches, never across recipients."""
+        before = self.draft_key()
+        self.first = None
+        after = session or (workspace, project_id)
+        if before == after:
+            return
+        self.stop_dictation_capture()
+        field = self.view.query_one("#message", MessageBox)
+        if field.value or self.staged_attachments:
+            self.drafts[before] = (field.value, self.staged_attachments)
+        field.value, self.staged_attachments = self.drafts.pop(after, ("", []))
+
+    def open(self, sid, remember=True, restore_attachments=None, *, restore_text=None):
         """Show a session: its last MAX_RECORDS_SHOWN records, a line for the earlier
         ones, which a scroll to the top brings in, then it goes live."""
-        if remember and self.client.session and self.client.session != sid:
-            self.back.append(self.client.session)
-        self.stop_following()
+        self.auto_speak.interrupt()
         self.opening = sid
         known = self.row(sid)
 
@@ -390,12 +375,24 @@ class ZeroApp(SafeClicks, App):
                                                    limit=MAX_RECORDS_SHOWN)
             return row, records, gap
 
-        self.request(
-            fetch,
-            then=lambda found: self.show(
-                sid, *found, restore_attachments=restore_attachments,
-            ),
-        )
+        def failed(error):
+            if self.opening == sid:
+                self.opening = None
+                if self.first is not None:
+                    self.switch_composer(None, workspace=self.client.workspace)
+                self.failed(error)
+
+        def opened(found):
+            if self.opening == sid:
+                if remember and self.client.session and self.client.session != sid:
+                    self.back.append(self.client.session)
+                self.show(sid, *found, restore_attachments=restore_attachments)
+                if self.status_target:
+                    self.open_status_target()
+                if restore_text is not None:
+                    self.fill_input(restore_text)
+
+        self.request(fetch, then=opened, failed=failed)
 
     def show(self, sid, row, records, gap, *, restore_attachments=None):
         """An opened session's records, fetched (open)."""
@@ -403,8 +400,8 @@ class ZeroApp(SafeClicks, App):
             return
         self.opening = None
         self.stop_following()
+        self.switch_composer(sid)
         self.client = SessionInput(self.connection, sid, workspace=row["workspace"])
-        self.staged_attachments = []
         transcript = self.transcript
         transcript.clear()
         if gap:
@@ -424,35 +421,204 @@ class ZeroApp(SafeClicks, App):
         self.boxed = None
         if restore_attachments:
             self.hydrate_attachments(restore_attachments, session=sid)
+        self.refresh_skill_completions()
+        self.offer_commands()
         self.draw()
         self.focus_input()
 
-    def new_session(self, workspace):
+    def refresh_projects(self):
+        """Fetch registered projects asynchronously off the drawing thread."""
+        if not hasattr(self.connection, "projects"):
+            return
+
+        def work():
+            reply = self.connection.projects()
+            if isinstance(reply, dict):
+                return list(reply.get("projects") or ())
+            return list(reply or ())
+
+        self.request(work, then=self._projects_came, failed=ignored)
+
+    def _projects_came(self, projects):
+        self.projects = list(projects or ())
+        if isinstance(self.screen, SessionListView) and self.screen.is_mounted:
+            self.screen.draw(preserve=True)
+
+    def prompt_add_project(self):
+        """Prompt for folder path and optional name, then add via project/add."""
+        def got_root(root_text):
+            if root_text is None or not root_text.strip():
+                return
+            root = controller.resolve_workspace(root_text, self.cwd)
+
+            def got_name(name_text):
+                name = (name_text or "").strip() or None
+                self.request(
+                    lambda: self.connection.add_project(root, name=name),
+                    then=lambda reply: (
+                        self.notify(
+                            f"Added project {(reply.get('project') or reply)['name']}."
+                        ),
+                        self.refresh_projects(),
+                    ),
+                )
+
+            self.ask_line("Project name (optional)", Path(root).name, got_name)
+
+        self.ask_line("Project folder path", self.cwd, got_root)
+
+    def handle_project_command(self, rest):
+        """Handle `/project [add|rename|remove|new ...]` slash command."""
+        import shlex
+
+        try:
+            parts = shlex.split(rest) if rest else []
+        except ValueError:
+            parts = rest.split()
+        if not parts:
+            choices = ["Add project…"]
+            values = [("add", None)]
+            for proj in self.projects:
+                choices.append(f"+ New session in {proj['name']} ({proj['root']})")
+                values.append(("new", proj))
+                choices.append(f"Rename project: {proj['name']}")
+                values.append(("rename", proj))
+                choices.append(f"Remove project: {proj['name']}")
+                values.append(("remove", proj))
+
+            def picked(choice):
+                if choice is None:
+                    return
+                action, proj = choice
+                if action == "add":
+                    self.prompt_add_project()
+                elif action == "new":
+                    self.new_session(proj["root"], project_id=proj["project_id"])
+                elif action == "rename":
+                    self.ask_line(
+                        f"New name for project {proj['name']}",
+                        proj["name"],
+                        lambda text: self.request(
+                            lambda: self.connection.rename_project(proj["project_id"], text),
+                            then=lambda _: self.refresh_projects(),
+                        ),
+                    )
+                elif action == "remove":
+                    self.request(
+                        lambda: self.connection.remove_project(proj["project_id"]),
+                        then=lambda _: self.refresh_projects(),
+                    )
+
+            self.push_screen(ChoiceView("Projects", choices, values=values), picked)
+            return
+
+        sub = parts[0].lower()
+        if sub == "add":
+            if len(parts) < 2:
+                self.prompt_add_project()
+                return
+            root = controller.resolve_workspace(parts[1], self.cwd)
+            name = " ".join(parts[2:]).strip() or None
+            self.request(
+                lambda: self.connection.add_project(root, name=name),
+                then=lambda reply: (
+                    self.note(
+                        f"Added project {(reply.get('project') or reply)['name']}."
+                    ),
+                    self.refresh_projects(),
+                ),
+            )
+            return
+
+        def find_project(token):
+            for proj in self.projects:
+                if proj["project_id"] == token or proj["name"].lower() == token.lower():
+                    return proj
+            return None
+
+        if sub == "new" and len(parts) >= 2:
+            proj = find_project(parts[1])
+            if proj is None:
+                self.note(f"ZERO: no project {parts[1]!r}.")
+                return
+            self.new_session(proj["root"], project_id=proj["project_id"])
+            return
+        if sub == "rename" and len(parts) >= 3:
+            proj = find_project(parts[1])
+            if proj is None:
+                self.note(f"ZERO: no project {parts[1]!r}.")
+                return
+            new_name = " ".join(parts[2:]).strip()
+            self.request(
+                lambda: self.connection.rename_project(proj["project_id"], new_name),
+                then=lambda _: (
+                    self.note(f"Renamed project to {new_name}."),
+                    self.refresh_projects(),
+                ),
+            )
+            return
+        if sub == "remove" and len(parts) >= 2:
+            proj = find_project(parts[1])
+            if proj is None:
+                self.note(f"ZERO: no project {parts[1]!r}.")
+                return
+            self.request(
+                lambda: self.connection.remove_project(proj["project_id"]),
+                then=lambda _: (
+                    self.note(f"Removed project {proj['name']}."),
+                    self.refresh_projects(),
+                ),
+            )
+            return
+        self.note("Use /project, /project add PATH [NAME], /project new NAME, /project rename NAME NEW, or /project remove NAME.")
+
+    def new_session(self, workspace, project_id=None):
         if self.client.session:
             self.back.append(self.client.session)
         self.stop_following()
         self.opening = None
+        self.switch_composer(None, workspace=workspace, project_id=project_id)
         self.client = SessionInput(
-            self.connection, None, self.mode, self.model, workspace=workspace
+            self.connection, None, self.mode, self.model, workspace=workspace,
+            network=self.network, project_id=project_id,
         )
-        self.staged_attachments = []
         self.oldest = None
         self.transcript.clear()
+        self.refresh_skill_completions()
+        self.offer_commands()
         self.draw()
+
+    def publish_sessions(self, rows):
+        # Publish and redraw together on Textual's loop. A title and its
+        # archive action must always describe the same list revision.
+        self.lists.sessions = rows
+        self.listed()
 
     def listed(self):
         """A new session list from the server: every view that shows it is
         drawn again, the list itself too when it is the one showing."""
+        if (sid := self.client.session) and (row := self.row(sid)):
+            listed_workspace = row.get("workspace")
+            if listed_workspace and listed_workspace != self.client.workspace:
+                self.client.workspace = listed_workspace
+                self.skill_request = None
+                self.refresh_skill_completions()
+                if self.is_running and self.screen is self.view:
+                    self.offer_commands()
         self.draw()
         if isinstance(self.screen, SessionListView) and self.screen.is_mounted:
-            self.screen.draw()
+            self.screen.draw(preserve=True)
+        if isinstance(self.screen, ActivityView) and self.screen.is_mounted:
+            self.screen.listed()
 
     def run_on_screen(self, work, *args):
         """Run `work(*args)` on the screen's loop; safe from any thread."""
         self.post_message(WorkFromThread(work, *args))
 
     def on_work_from_thread(self, message):
-        message.work(*message.args)
+        # Textual can deliver a final watch event after removing all screens.
+        if self.is_running and self.screen_stack and self.view.is_attached:
+            message.work(*message.args)
 
     def follow(self, after):
         self.generation += 1
@@ -470,6 +636,8 @@ class ZeroApp(SafeClicks, App):
         """The follower is told to stop and ends on its own thread, never
         waited for here: what it hands on late carries an old generation
         and is dropped."""
+        self.auto_speak.interrupt()
+        self.auto_speak = AutoSpeak(self)
         self.generation += 1
         if self.follower is not None:
             self.follower.stop()
@@ -482,20 +650,19 @@ class ZeroApp(SafeClicks, App):
     def followed(self, event, generation=None):
         if generation is not None and generation != self.generation:
             return
+        if event.get("auto_speak"):
+            self.auto_speak.event(event["auto_speak"])
+            return
         record = event.get("record")
+        if record and render.entries.is_turn_start(record):
+            self.auto_speak.interrupt()
+            self.auto_speak.turn = record["seq"]
         kind = render.entries.entry_type(record) if record is not None else None
         if kind == "sessions/rewind_note":
             # The conversation went back: its view is the branch it left
             self.open(self.client.session, remember=False)
             return
         if kind == "media/speech_cache":
-            fields = render.entries.fields_of(record)
-            if fields.get("auto_speak") and fields.get("attachment_id"):
-                self.play_speech_attachment(
-                    fields["attachment_id"],
-                    session=self.client.session,
-                    media_type=fields.get("media_type", "audio/wav"),
-                )
             return
         if record is not None:
             self.transcript.add(record, self.connection.source)
@@ -503,20 +670,34 @@ class ZeroApp(SafeClicks, App):
                 self.mark_seen(record["seq"])
         if "draft" in event:
             self.transcript.draft(event["draft"])
+        elif "draft_delta" in event:
+            self.transcript.draft_delta(event["draft_delta"])
         elif "settled" in event:
             self.transcript.undraft()
-        for message in event.get("withdrawn", []):
+        if "withdrawn" in event:
+            self.restore_withdrawn(self.client)
+        self.draw()
+
+    def stopped(self, client, receipt):
+        if client is self.client:
+            client.event({"withdrawn": receipt.get("withdrawn", [])})
+            self.restore_withdrawn(client)
+            self.draw()
+
+    def restore_withdrawn(self, client):
+        messages = client.take_withdrawn()
+        if not messages:
+            return
+        for message in messages:
             self.transcript.unsend(message["id"])
-        lines = self.client.take_withdrawn()
+        attachments = [
+            aid for message in messages for aid in message.get("attachments") or ()
+        ]
+        self.hydrate_attachments(attachments, session=client.session)
+        lines = [message["text"] for message in messages if message.get("text")]
         if lines:
             field = self.view.query_one("#message", MessageBox)
-            field.value = " ".join(lines + ([field.value] if field.value else []))
-        withdrawn_attachments = self.client.take_withdrawn_attachments()
-        if withdrawn_attachments:
-            self.hydrate_attachments(
-                withdrawn_attachments, session=self.client.session,
-            )
-        self.draw()
+            field.value = "\n\n".join(filter(None, [*lines, field.value]))
 
     def mark_seen(self, seq):
         sid = self.client.session
@@ -529,28 +710,65 @@ class ZeroApp(SafeClicks, App):
 
     # Lines and commands
 
+    def skill_catalog_key(self):
+        return self.client.session, str(self.client.workspace or self.cwd)
+
+    def refresh_skill_completions(self):
+        key = self.skill_catalog_key()
+        if self.skill_request is not None and self.skill_request[0] == key:
+            return
+        pending = (key, object())
+        self.skill_request = pending
+        sid, workspace = key
+        request = {"message": "skills/list"}
+        if sid:
+            request["session"] = sid
+        else:
+            request["workspace"] = workspace
+
+        def loaded(skills):
+            if self.skill_request != pending:
+                return
+            self.skill_request = None
+            if key != self.skill_catalog_key():
+                return
+            self.skill_catalogs[key] = skills
+            if self.is_running and self.screen is self.view:
+                self.offer_commands()
+
+        self.request(lambda: self.connection.call(request)["skills"],
+                     then=loaded, failed=lambda error: loaded(()))
+
+    def offer_commands(self):
+        field = self.view.query_one("#message", MessageBox)
+        skills = self.skill_catalogs.get(self.skill_catalog_key(), ())
+        self.view.offer([] if self.box_showing() else controller.completions(field.text, skills))
+
     def on_text_area_changed(self, event):
-        if event.text_area.id == "message":
+        if self.is_running and event.text_area.id == "message" and event.text_area.is_attached:
             self.last_key = time.monotonic()
-            self.view.offer(controller.completions(event.text_area.text))
+            text = event.text_area.text
+            if text.startswith("/") and (text == "/" or self.skill_catalog_key() not in self.skill_catalogs):
+                self.refresh_skill_completions()
+            self.offer_commands()
 
     def on_message_box_submitted(self, event):
+        if not self.is_running or not event.input.is_attached:
+            return
         if event.input.id == "message":
             chosen = self.view.chosen()
             if chosen is not None:
                 event.input.value = chosen
             self.submit(event.input)
         elif event.input.id == "reply":
-            if render.entries.field(self.client.ask, "kind") == "secret":
-                event.input.value = ""
-                self.vault_input()
-                return
-            text = event.value
+            kind = render.entries.field(self.client.ask, "kind")
             event.input.value = ""
-            if text.strip():
-                self.send(text, reply=True)
-            else:
+            if kind == "secret":
+                self.credential_input()
+            elif kind == "sign_in" or not event.value.strip():
                 self.choose(self.picked)
+            else:
+                self.send(event.value, reply=True)
 
     def pick_key(self, key):
         """↑/↓ move among the box's choices, a number picks one; True when the
@@ -558,6 +776,8 @@ class ZeroApp(SafeClicks, App):
         if not self.box_showing():
             return False
         offered = controller.choices(self.client.ask)
+        if not offered:
+            return False
         if key in ("up", "down"):
             step = -1 if key == "up" else 1
             self.picked = (self.picked + step) % len(offered)
@@ -569,18 +789,29 @@ class ZeroApp(SafeClicks, App):
         return False
 
     def choose(self, index):
-        """Send one of the box's choices: its label as the line, its id as
-        the choice, so no consent check reads it."""
-        if render.entries.field(self.client.ask, "kind") == "secret":
-            self.vault_input()
+        """Send the selected choice through the protocol for its ask."""
+        ask = self.client.ask or {}
+        kind = render.entries.field(ask, "kind")
+        if kind == "secret":
+            self.credential_input()
             return
-        offered = controller.choices(self.client.ask or {})
+        offered = controller.choices(ask)
         if not 0 <= index < len(offered):
             return
         choice, label = offered[index]
-        self.send(label, reply=True, choice=choice)
+        if kind == "sign_in":
+            self.sign_in_done(cancel=choice == "cancel")
+        else:
+            self.send(label, reply=True, choice=choice)
 
-    def vault_input(self):
+    def sign_in_done(self, *, cancel):
+        payload = {
+            "message": "computer/sign_in_done", "session": self.client.session,
+            "ask": render.entries.ask_id(self.client.ask), "cancel": cancel,
+        }
+        self.request(lambda: self.connection.call(payload))
+
+    def credential_input(self):
         ask = self.client.ask or {}
         ask_fields = render.entries.fields_of(ask)
         ask_identifier = render.entries.ask_id(ask)
@@ -589,16 +820,11 @@ class ZeroApp(SafeClicks, App):
         values = {}
 
         def submit(cancel=False):
-            payload = {"message": "vault/answer", "session": sid,
-                       "ask": ask_identifier}
-            payload.update({"cancel": True} if cancel else {"values": values})
-
             def work():
                 try:
-                    return self.connection.call(payload)
+                    return self.connection.credentials_answer(sid, ask_identifier, values=values, cancel=cancel)
                 finally:
                     values.clear()
-                    payload.pop("values", None)
 
             self.request(work)
 
@@ -623,8 +849,7 @@ class ZeroApp(SafeClicks, App):
             instructions = ask_fields.get("why", "") if ask_fields.get("about") else ""
             field = (ask_fields.get("choice_labels") or {}).get(part, part)
             text = "\n\n".join(filter(None, (title, instructions, field,
-                "Saved encrypted on this device until you delete it. "
-                "The value stays outside the conversation.")))
+                ask_fields.get("storage_notice"), "The value stays outside the conversation.")))
             self.push_screen(PromptView(text, secret=True), supplied)
 
         next_part()
@@ -637,6 +862,13 @@ class ZeroApp(SafeClicks, App):
     def submit(self, field, follow_up=False):
         text = field.value
         found = controller.command(text)
+        follow_up = follow_up or bool(self.defaults.get("queue_messages"))
+        capture = self.dictation_state
+        if capture and not (found and found[0] == "/dictate"):
+            if capture.submission is None:
+                capture.submission = text, self.staged_attachments.copy(), follow_up
+                capture.stop()
+            return
         if found is not None:
             field.value = ""
             self.command(*found)
@@ -648,6 +880,8 @@ class ZeroApp(SafeClicks, App):
         self.send(text, follow_up, composer=field)
 
     def send(self, text, follow_up=False, reply=False, choice=None, *, composer=None):
+        self.auto_speak.interrupt()
+        recipient = self.draft_key()
         staged = [] if reply else list(self.staged_attachments)
         if not text.strip() and not staged:
             return
@@ -658,58 +892,80 @@ class ZeroApp(SafeClicks, App):
         if not reply and self.opening is not None:
             self.notify("Opening the session. Your message is in the composer.")
             return
-        if composer is not None and self.sending and self.sending[0] is client:
-            return
-        pending = (client, composer) if composer is not None else None
         attachment_ids = [item["attachment_id"] for item in staged]
-
-        def submitting():
-            if self.sending is pending:
-                self.sending = None
-            if client is self.client:
-                if composer is not None and composer.value == text:
-                    composer.value = ""
-                if attachment_ids:
-                    sent_set = set(attachment_ids)
-                    self.staged_attachments = [
-                        item for item in self.staged_attachments
-                        if item["attachment_id"] not in sent_set
-                    ]
-                    self.draw()
+        sends = None
+        number = None
+        if not reply:
+            if client.composer_sends is None:
+                client.composer_sends = controller.ComposerSends()
+            sends = client.composer_sends
+            number = sends.add(owns_text=composer is not None)
+            if composer is not None:
+                composer.value = ""
+            if attachment_ids:
+                submitted_ids = set(attachment_ids)
+                self.staged_attachments = [
+                    item for item in self.staged_attachments
+                    if item["attachment_id"] not in submitted_ids
+                ]
+            self.draw()
 
         def check(options):
             if not reply and not client.running:
                 self.check_effort(client, options)
-            if pending is not None or attachment_ids:
-                self.run_on_screen(submitting)
 
         def work():
+            if sends is not None and sends.creation_failed:
+                return False, None
             # Asked here, in turn: a line before it may have made the session
             made = client.session is None
-            answer = client.line(
-                text, follow_up=follow_up, choice=choice,
-                reply_to=target, check=check,
-                attachments=attachment_ids or None,
-            )
+            try:
+                answer = client.line(
+                    text, follow_up=follow_up, choice=choice,
+                    reply_to=target, check=check,
+                    attachments=attachment_ids or None,
+                )
+            except Exception:
+                if made and sends is not None:
+                    sends.creation_failed = True
+                raise
             return made, answer
+
+        def complete():
+            if sends is not None:
+                sends.pending_count -= 1
+                if not sends.pending_count:
+                    client.composer_sends = None
+
+        def rejected(error=None):
+            complete()
+            restored = sends is not None and (composer is not None or bool(staged))
+            if restored:
+                def restore(draft, attachments):
+                    return sends.restore(
+                        number, text if composer is not None else "", staged, draft, attachments,
+                    )
+
+                if not self.edit_draft(client.session or recipient, restore):
+                    self.notify("Send failed. Draft restored in its original session.", severity="warning")
+                    return
+            if error is not None and client is self.client:
+                self.failed(error, draft_restored=restored)
 
         def finished(result):
             made, answer = result
+            if answer is None:
+                rejected()
+                return
+            complete()
             self.sent(client, text, made, answer, attachments=staged)
 
-        def failed(error):
-            if self.sending is pending:
-                self.sending = None
-            if client is self.client:
-                self.failed(error)
-
-        if pending is not None:
-            self.sending = pending
-        self.request(work, then=finished, failed=failed)
+        self.request(work, then=finished, failed=rejected, lane="normal")
 
     def check_effort(self, client, options):
         """Check the route of a first message or the session's next turn."""
         session = options["session"]
+        reset = None
         if session is None:
             model = options["model"] or self.session_value("model")
             effort = options.get("thinking_effort")
@@ -723,12 +979,21 @@ class ZeroApp(SafeClicks, App):
         if model:
             capabilities = self.connection.features(model, cached_only=True, tools=True)
             problem = controller.thinking_problem(
-                capabilities, effort or "model_default",
+                capabilities, effort or "default",
             )
+            if (session is None and options["model"] and "thinking_effort" not in options
+                    and effort not in (None, "default")
+                    and render.effort_support(capabilities, effort) is False
+                    and not controller.thinking_problem(capabilities, "default")):
+                options["thinking_effort"] = "default"
+                problem = None
+                reset = f"Thinking effort reset from {effort} to Default for {model}."
             if problem:
                 raise ProtocolError(problem)
         if client is not self.client or self.opening is not None:
             raise ProtocolError("The session changed while checking the model.")
+        if reset is not None:
+            self.run_on_screen(self.note, reset)
 
     def sent(self, client, text, made, answer, *, attachments=()):
         """A line the server took: shown as said, and followed."""
@@ -736,18 +1001,22 @@ class ZeroApp(SafeClicks, App):
             return
         handled_as = answer.get("handled_as")
         mark = {"steered": "steer", "queued": "queued"}.get(handled_as)
-        if handled_as != "reply":
+        identifier = answer.get("id")
+        if handled_as != "reply" and not client.was_withdrawn(identifier):
             self.transcript.sent(
-                text, answer.get("id"), mark, attachments=attachments,
+                text, identifier, mark, attachments=attachments,
             )
-        if made or self.follower is None or self.follower.stopped:
-            # A new session, or the server was stopped by hand and starts again
+        self.resume_following(made=made)
+
+    def resume_following(self, *, made=False):
+        if made or self.follower is None or not self.follower.is_running():
+            # A new session starts at the beginning; an old one has a cursor.
             after = self.follower.after if self.follower and not made else 0
             self.follow(after)
         self.lists.resume()
         self.draw()
 
-    def failed(self, error):
+    def failed(self, error, *, draft_restored=False):
         """A request that went wrong, said in the transcript and popped up
         (a dim line among a turn's output goes unseen): the client stays
         up whatever a command or a line runs into."""
@@ -755,6 +1024,8 @@ class ZeroApp(SafeClicks, App):
             said = f"ZERO: {error}"
         else:
             said = f"ZERO: {type(error).__name__}: {error}"
+        if draft_restored:
+            said += " Draft restored."
         self.note(said)
         self.notify(said, severity="warning")
 
@@ -764,14 +1035,23 @@ class ZeroApp(SafeClicks, App):
             if name in ("/quit", "/bye"):
                 self.action_leave()
             elif name == "/help":
-                body = controller.help_text(self.config["keys"])
-                self.push_screen(TextView("Help", body))
+                self.push_screen(HelpView())
+            elif name == "/system-prompts":
+                self.push_screen(SystemPromptsView(self))
             elif name == "/settings":
                 self.push_screen(SettingsView(self))
+            elif name == "/update":
+                self.push_screen(UpdatesView(self, check=True))
+            elif name == "/accounts":
+                self.push_screen(AccountsView(self))
+            elif name == "/project":
+                self.handle_project_command(rest)
+            elif name == "/orchestration":
+                self.push_screen(OrchestrationView(self))
             elif name == "/init":
                 self.send(controller.INIT)
             elif name == "/new":
-                self.ask_line("Workspace for the new session (empty: /)", self.cwd,
+                self.ask_line(f"New workspace (empty for {session_list.workspace_root(self.cwd)})", self.cwd,
                               lambda text: self.new_session(
                                   controller.resolve_workspace(text, self.cwd)))
             elif name == "/sessions":
@@ -780,16 +1060,17 @@ class ZeroApp(SafeClicks, App):
                 if rest:
                     self.switch(mode=rest)
                 else:
-                    rows = self.mode_rows()
-                    shown = [controller.mode_line(row) for row in rows]
-                    now = self.session_value("mode")
-                    current = next((line for line, row in zip(shown, rows)
-                                    if row["name"] == now), None)
-                    self.push_screen(
-                        ChoiceView("Mode, from the next turn", shown, current,
-                                   values=[row["name"] for row in rows]),
+                    self.pick_permission(
+                        "mode", "Mode, from the next turn",
                         lambda mode: mode and self.switch(mode=mode),
+                        self.session_value("mode"),
                     )
+            elif name == "/network":
+                if rest:
+                    networks = [row["name"] for row in self.network_rows()]
+                    self.switch(network=controller.network_named(rest, networks))
+                else:
+                    self.push_screen(SettingsView(self, focus_setting="network"))
             elif name == "/model":
                 if rest:
                     with_model_window(self, rest, lambda: self.switch(model=rest))
@@ -815,8 +1096,9 @@ class ZeroApp(SafeClicks, App):
             elif sid is None:
                 self.note("This session isn't made yet: send a message first.")
             elif name == "/continue":
+                client = self.client
                 self.request(lambda: self.connection.continue_session(sid),
-                             then=self.continued)
+                             then=lambda reply: self.continued(client, reply))
             elif name == "/rename":
                 if rest:
                     self.request(lambda: self.connection.rename(sid, rest))
@@ -857,15 +1139,19 @@ class ZeroApp(SafeClicks, App):
                     return
                 self.request(lambda: self.connection.grants(sid),
                              then=lambda grants: self.granted(sid, grants, rest))
+            elif name in ("/agents", "/boards"):
+                self.push_screen(ActivityView(self, name[1:].capitalize()))
             elif name == "/jobs":
-                self.request(lambda: self.connection.jobs(sid), then=self.listed_jobs)
+                self.request(lambda: self.connection.jobs(sid),
+                             then=lambda jobs: self.listed_jobs(sid, jobs))
         except Exception as error:
             self.failed(error)
 
-    def continued(self, reply):
+    def continued(self, client, reply):
+        if client is not self.client:
+            return
         self.transcript.sent("/continue", reply.get("id"))
-        self.client.running = True
-        self.client.doing("thinking")
+        self.resume_following()
 
     def granted(self, sid, grants, rest):
         """/permissions: the session's grants shown, or one taken back."""
@@ -882,9 +1168,9 @@ class ZeroApp(SafeClicks, App):
             return
         self.push_screen(TextView("Permissions", render.grants_text(grants)))
 
-    def listed_jobs(self, jobs):
-        body = jobs_text(jobs) if jobs else "No jobs in this session."
-        self.push_screen(TextView("Jobs", body))
+    def listed_jobs(self, sid, jobs):
+        if sid == self.client.session and self.screen is self.view:
+            self.push_screen(ActivityView(self, "Tasks", jobs=jobs))
 
     def pick_message(self, sid, label, then, whole=False):
         """A list of the user's messages on the conversation's current branch,
@@ -938,19 +1224,19 @@ class ZeroApp(SafeClicks, App):
     def stage_file(self, resolved, *, force=False):
         """Stage `resolved` on the non-blocking upload lane with soft-cap dialog."""
         client = self.client
+        recipient = self.draft_key()
 
         def staged(attachment):
-            if client is not self.client:
-                return
-            aid = attachment.get("attachment_id")
-            if aid and not any(
-                item.get("attachment_id") == aid
-                for item in self.staged_attachments
-            ):
-                self.staged_attachments.append(attachment)
-            self.draw()
+            if attachment.get("attachment_id"):
+                self.edit_draft(
+                    client.session or recipient,
+                    lambda text, items: (text, controller.merge_attachments(items, [attachment])),
+                )
 
         def failed(error):
+            if (client.session or recipient) != self.draft_key():
+                self.notify(f"Attachment failed in the previous session. {error}", severity="warning")
+                return
             if isinstance(error, ProtocolError) and error.over_limit and not force:
                 name = Path(resolved).name
                 self.push_screen(
@@ -960,6 +1246,7 @@ class ZeroApp(SafeClicks, App):
                     ),
                     lambda choice: (
                         choice == "Attach anyway"
+                        and (client.session or recipient) == self.draft_key()
                         and self.stage_file(resolved, force=True)
                     ),
                 )
@@ -976,82 +1263,76 @@ class ZeroApp(SafeClicks, App):
         )
 
     def hydrate_attachments(self, ids, session=None):
-        """Load metadata for restored attachment ids onto the composer chip bar."""
+        """Stage restored IDs now, then fill in metadata for their chips."""
         client = self.client
-        wanted = [aid for aid in ids if isinstance(aid, str) and aid]
+        wanted = list(dict.fromkeys(aid for aid in ids if isinstance(aid, str) and aid))
         if not wanted:
+            return
+        staged = {item["attachment_id"]: item for item in self.staged_attachments}
+        placeholders = {
+            aid: {"attachment_id": aid, "name": aid, "size_bytes": 0}
+            for aid in wanted if aid not in staged
+        }
+        restored = [staged[aid] if aid in staged else placeholders[aid] for aid in wanted]
+        self.staged_attachments = controller.merge_attachments(restored, self.staged_attachments)
+        if not placeholders:
             return
 
         def work():
-            loaded = []
-            for aid in wanted:
+            loaded = {}
+            for aid in placeholders:
                 try:
-                    loaded.append(
-                        self.connection.get_attachment(aid, session=session)
-                    )
+                    loaded[aid] = self.connection.get_attachment(aid, session=session)
                 except ERRORS:
-                    loaded.append({
-                        "attachment_id": aid, "name": aid, "size_bytes": 0,
-                    })
+                    continue
             return loaded
 
-        def done(items):
+        def done(loaded):
             if client is not self.client:
                 return
-            seen = {item.get("attachment_id") for item in self.staged_attachments}
-            for item in items:
-                aid = item.get("attachment_id")
-                if aid and aid not in seen:
-                    seen.add(aid)
-                    self.staged_attachments.append(item)
+            for index, item in enumerate(self.staged_attachments):
+                aid = item["attachment_id"]
+                if placeholders.get(aid) is item and aid in loaded:
+                    self.staged_attachments[index] = loaded[aid]
             self.draw()
 
         self.request(work, then=done, failed=ignored, lane="upload")
 
-    def _apply_dictation_text(self, prefix, transcript):
-        clean = (transcript or "").strip()
-        joiner = " " if (prefix and clean and not prefix[-1].isspace()) else ""
-        field = self.view.query_one("#message", MessageBox)
-        field.value = prefix + joiner + clean
-        self.focus_input()
+    def dictation_writer(self):
+        """Replace only our own interim text, preserving edits made while listening."""
+        client = self.client
+        recipient = self.draft_key()
+        prior = prefix = ""
+
+        def write(transcript):
+            clean = transcript.strip()
+            if not clean:
+                return
+
+            def append(text, items):
+                nonlocal prior, prefix
+                if prior and text.startswith(prior):
+                    suffix = text[len(prior):]
+                else:
+                    prefix = text + (" " if text and not text[-1].isspace() else "")
+                    suffix = ""
+                prior = prefix + clean
+                return prior + suffix, items
+
+            self.edit_draft(client.session or recipient, append)
+
+        return write
 
     def stop_dictation_capture(self, *, cancel=False):
         state = self.dictation_state
         if state is None:
             return
         self.dictation_state = None
-        mic = state.get("mic")
-        if mic is not None:
-            mic.stop()
-        watch = state.get("watch")
-        if watch is not None:
-            try:
-                watch.close()
-            except OSError:
-                pass
-        did = state.get("id")
-        prefix = state.get("prefix", "")
-        if not did:
-            return
-
-        def finish():
-            if cancel:
-                return self.connection.cancel_dictation(did)
-            return self.connection.stop_dictation(did)
-
-        def finished(reply):
-            if cancel:
-                self.notify("Dictation cancelled.")
-                return
-            text = reply.get("text", "")
-            if text.strip():
-                self._apply_dictation_text(prefix, text)
-            self.notify("Dictation stopped.")
-
-        self.request(finish, then=finished, failed=self.failed, lane="upload")
+        state.stop(cancel=cancel)
 
     def handle_dictate(self, rest):
         """Live mic dictation or file-path fallback into the editable input."""
+        self.auto_speak.interrupt()
         arg = (rest or "").strip()
         if arg.lower() == "cancel":
             if self.dictation_state is None:
@@ -1063,14 +1344,14 @@ class ZeroApp(SafeClicks, App):
             if self.dictation_state is None:
                 self.notify("No active dictation.")
                 return
-            self.stop_dictation_capture(cancel=False)
+            self.dictation_state.stop()
             return
         if arg:
             base = self.session_value("workspace") or self.cwd
             resolved = controller.resolve_workspace(arg, base)
             sid = self.client.session
             model = self.session_value("model")
-            prefix = self.view.query_one("#message", MessageBox).value
+            write = self.dictation_writer()
 
             def transcribe_file():
                 return self.connection.transcribe_audio(
@@ -1080,7 +1361,7 @@ class ZeroApp(SafeClicks, App):
             def done(reply):
                 text = reply.get("text", "")
                 if text.strip():
-                    self._apply_dictation_text(prefix, text)
+                    write(text)
                 else:
                     self.notify("No speech detected.")
 
@@ -1092,95 +1373,62 @@ class ZeroApp(SafeClicks, App):
         cap_kind, _ = audio.capture_binary()
         if not cap_kind:
             self.note(
-                "No local mic recorder (pw-record/arecord) found; "
-                "use /dictate PATH to transcribe an audio file."
+                "No local mic recorder found. "
+                "Use /dictate PATH to transcribe an audio file."
             )
             return
 
         sid = self.client.session
         model = self.session_value("model")
-        stt_service = getattr(self.client, "stt_service", None)
-        prefix = self.view.query_one("#message", MessageBox).value
+        options = {"session": sid}
+        if sid is None:
+            options.update(model=model, stt_service=getattr(self.client, "stt_service", None))
+        write = self.dictation_writer()
+        capture = Dictation(self.connection)
+        self.dictation_state = capture
 
-        def start_work():
-            return self.connection.start_dictation(
-                session=sid,
-                model=model if sid is None else None,
-                stt_service=stt_service if sid is None else None,
+        def started():
+            if self.dictation_state is capture:
+                self.notify("Dictating… run /dictate again to stop.")
+
+        def preview(text):
+            if self.dictation_state is capture and not capture.stopped.is_set():
+                write(text)
+
+        def record():
+            return capture.record(
+                options, lambda: self.run_on_screen(started),
+                lambda text: self.run_on_screen(preview, text),
             )
 
-        def started(reply):
-            did = reply["dictation_id"]
-            rate = int(reply.get("sample_rate") or 16000)
-            seq_box = {"seq": 0}
-            mic = audio.MicCapture(sample_rate=rate)
-            state = {"id": did, "mic": mic, "prefix": prefix, "watch": None}
-            self.dictation_state = state
+        def failed(error):
+            if self.dictation_state is capture:
+                self.dictation_state = None
+            if isinstance(error, ProtocolError) and error.draft:
+                write(error.draft)
+            self.failed(error)
 
-            def watch_loop():
-                try:
-                    watch = self.connection.watch_dictation(did)
-                    state["watch"] = watch
-                    for event in watch:
-                        if self.dictation_state is not state:
-                            break
-                        shown = event.get("full_text") or event.get("text") or ""
-                        if shown and event.get("event") in ("interim", "final"):
-                            self.run_on_screen(
-                                self._apply_dictation_text, prefix, shown,
-                            )
-                except Exception:
-                    pass
-
-            threading.Thread(
-                target=watch_loop, name=f"tui-dict-watch-{did}", daemon=True,
-            ).start()
-
-            def on_chunk(pcm_bytes):
-                if self.dictation_state is not state:
-                    return
-                seq = seq_box["seq"]
-                seq_box["seq"] += 1
-                self.request(
-                    lambda s=seq, b=pcm_bytes: self.connection.send_dictation_chunk(
-                        did, s, b, sample_rate=rate,
-                    ),
-                    failed=ignored,
-                    lane="upload",
-                )
-
-            used = mic.start(on_chunk)
-            if not used:
-                self.stop_dictation_capture(cancel=True)
-                self.note("Could not start local mic recorder; use /dictate PATH.")
+        def finished(reply):
+            pending = None
+            if self.dictation_state is capture:
+                self.dictation_state = None
+                pending = capture.submission
+            if not reply or capture.cancelled.is_set():
                 return
-            self.notify("Dictating… run /dictate again to stop.")
+            field = self.view.query_one("#message", MessageBox)
+            unchanged = pending and pending[:2] == (field.value, self.staged_attachments)
+            write(reply.get("draft") or reply.get("text") or "")
+            if pending:
+                if unchanged and reply.get("text", "").strip() and not reply.get("draft"):
+                    self.send(field.value, pending[2], composer=field)
+                else:
+                    self.notify("Check the draft, then send again.")
 
-        self.request(start_work, then=started, failed=self.failed, lane="upload")
-
-    def play_speech_attachment(
-        self, attachment_id, *, session=None, media_type="audio/wav",
-    ):
-        """Fetch and play a speech attachment on the non-blocking upload lane."""
-        suffix = ".wav" if "wav" in (media_type or "") else ".mp3"
-
-        def work():
-            raw = self.connection.read_attachment(attachment_id, session=session)
-            player = audio.play_audio_bytes(raw, suffix=suffix)
-            return player, len(raw)
-
-        def done(result):
-            player, size = result
-            if not player:
-                self.note(
-                    f"Speech ready (attachment {attachment_id}, {size:,} bytes); "
-                    "no local audio player found."
-                )
-
-        self.request(work, then=done, failed=ignored, lane="upload")
+        self.request(record, then=finished, failed=failed, lane="dictation")
 
     def handle_speak(self, rest):
         """Speak the session's latest assistant reply or explicit text."""
+        self.auto_speak.interrupt()
         text = (rest or "").strip() or None
         sid = self.client.session
         if sid is None and not text:
@@ -1231,8 +1479,8 @@ class ZeroApp(SafeClicks, App):
             self.open(
                 sid, remember=False,
                 restore_attachments=reply.get("attachments") or None,
+                restore_text=reply["text"],
             )
-            self.fill_input(reply["text"])
 
         self.request(lambda: self.connection.rewind(sid, seq), then=rewound)
 
@@ -1243,8 +1491,8 @@ class ZeroApp(SafeClicks, App):
             self.open(
                 reply["session"]["id"],
                 restore_attachments=reply.get("attachments") or None,
+                restore_text=reply["text"],
             )
-            self.fill_input(reply["text"])
 
         seq = None if value == ALL_OF_IT else value
         self.request(lambda: self.connection.fork(sid, seq), then=forked)
@@ -1255,8 +1503,7 @@ class ZeroApp(SafeClicks, App):
         self.focus_input()
 
     def session_value(self, name):
-        """The session's mode, model or workspace as it stands (the next
-        turn's, after a switch)."""
+        """What the session's next turn runs with for this setting."""
         row = self.row() or {}
         own = getattr(self.client, name)
         if self.client.session is None:
@@ -1266,34 +1513,80 @@ class ZeroApp(SafeClicks, App):
     def switch(self, **values):
         """Set what the session runs with: the server keeps it for the next
         turn; a session not made yet is made with it."""
+        if values.get("auto_speak") == "off":
+            self.auto_speak.interrupt()
         sid = self.client.session
         try:
             if sid is None:
-                if "mode" in values:
-                    values["mode"] = controller.mode_named(values["mode"], self.modes())
-                for name, value in values.items():
-                    setattr(self.client, name, value)
-                said = controller.switched_text(values)
-                self.notify(f"This session will start with {said[:1].lower()}"
-                            f"{said[1:]}.")
+                model = values.get("model")
+                if (model and model != self.session_value("model")
+                        and "thinking_effort" not in values):
+                    self.switch_draft_model(model, values)
+                else:
+                    self.switch_draft(self.client, values)
             else:
                 self.request(lambda: self.connection.set(sid, **values),
-                             then=self.switched)
+                             then=lambda reply: self.switched(sid, reply))
         except Exception as error:
             self.failed(error)
         self.draw()
 
-    def switched(self, reply):
+    def switch_draft_model(self, model, values):
+        client = self.client
+        selected = client.thinking_effort
+
+        def check():
+            effort = selected
+            if effort is None:
+                listed, _ = self.connection.settings()
+                effort = next((row["value"] for row in listed
+                               if row["name"] == "thinking_effort"), "default")
+            capability = self.connection.features(model, tools=True)
+            return effort if render.effort_support(capability, effort) is False else None
+
+        def apply(reset):
+            feedback = ""
+            if reset is not None and client.thinking_effort == selected:
+                values["thinking_effort"] = "default"
+                feedback = f" Thinking effort reset from {reset} to Default for {model}."
+            self.switch_draft(client, values, feedback)
+
+        self.request(check, then=apply)
+
+    def switch_draft(self, client, values, feedback=""):
+        if client is not self.client or client.session is not None:
+            return
+        if "mode" in values:
+            values["mode"] = controller.mode_named(values["mode"], self.modes())
+        for name, value in values.items():
+            setattr(client, name, value)
+        if "workspace" in values:
+            self.refresh_skill_completions()
+            self.offer_commands()
+        said = controller.switched_text(values)
+        self.notify(f"This session will start with {said[:1].lower()}{said[1:]}.{feedback}")
+        self.draw()
+
+    def switched(self, sid, reply):
         said = controller.switched_text(reply["set"])
         when = "from the next turn" if reply["next_turn"] else "from now"
-        self.notify(f"{said}, {when}.")
+        feedback = " ".join(reply.get("feedback") or ())
+        self.notify(f"{said}, {when}." + (f" {feedback}" if feedback else ""))
+        if sid == self.client.session and "workspace" in reply["set"]:
+            self.client.workspace = reply["set"]["workspace"]
+            self.skill_request = None
+            self.refresh_skill_completions()
+            if self.screen is self.view:
+                self.offer_commands()
         self.lists.resume()
         self.draw()
 
     def action_cycle_mode(self):
         if self.screen is self.view:
-            self.switch(mode=controller.next_mode(self.session_value("mode"),
-                                                  self.mode_rows()))
+            current = self.session_value("mode")
+            mode = controller.next_mode(current, self.mode_rows())
+            if mode != current:
+                self.switch(mode=mode)
 
     def on_transcript_at_top(self, message):
         self.load_earlier()
@@ -1390,13 +1683,25 @@ class ZeroApp(SafeClicks, App):
         return [row for row in self.defaults.get("modes") or ()
                 if isinstance(row, dict)]
 
-    def served_models(self):
-        """The models every server lists, asked of the server; none when it
-        can't say, since they are only suggestions."""
+    def network_rows(self):
+        """The server's network choices as its hello gives them."""
+        return self.defaults.get("networks") or ()
+
+    def pick_permission(self, name, title, chosen, current=None):
+        rows, show = ((self.mode_rows(), controller.mode_line) if name == "mode"
+                      else (self.network_rows(), controller.network_line))
+        values = [row["name"] for row in rows]
+        lines = [show(row) for row in rows]
+        selected = lines[values.index(current)] if current in values else None
+        self.push_screen(ChoiceView(title, lines, selected, values=values), chosen)
+
+    def model_lists(self):
+        """One directory snapshot for both the shortlist and full model search."""
         try:
-            return controller.served_models(self.connection.models(cached=True))
-        except Exception:
-            return []
+            reply = self.connection.models(cached=True)
+        except ERRORS:
+            return [], []
+        return controller.served_models(reply), controller.served_models(reply, all_models=True)
 
     def default_model(self):
         """The server's own model, where config.toml names none."""
@@ -1409,17 +1714,12 @@ class ZeroApp(SafeClicks, App):
         if self.client.session is not None:
             return self.connection.runs_with(self.client.session)
         chosen = {
-            "mode": self.client.mode or self.defaults.get("mode"),
+            "mode": self.session_value("mode"),
+            "network": self.session_value("network"),
             "model": (self.client.model or self.defaults.get("model")
                       or self.default_model()),
-            "thinking_effort": self.client.thinking_effort,
-            "search_service": self.client.search_service,
-            "stt_service": self.client.stt_service,
-            "tts_service": self.client.tts_service,
-            "image_service": self.client.image_service,
-            "video_service": self.client.video_service,
         }
-        return {name: value for name, value in chosen.items() if value}
+        return {name: value for name, value in chosen.items() if value} | self.client.draft_settings()
 
     def first_key(self, id):
         """The first of an action's keys, as the views' hints name it."""
@@ -1436,14 +1736,28 @@ class ZeroApp(SafeClicks, App):
             field = self.view.query_one("#message", MessageBox)
             field.placeholder = placeholder(self.keys)
 
-    def save_settings(self, **changes):
-        """Write a change to the full screen's own settings ([tui]) and show it
-        at once."""
-        values = {**self.config, **changes}
-        config.save(values)
-        self.config = values
-        self.apply_settings()
-        self.draw()
+    def save_settings(self, *, then=None, **changes):
+        """Apply an edit only after its atomic save, even if the panel closed."""
+        owner = self.screen
+
+        def saved(values):
+            self.config = values
+            self.apply_settings()
+            self.draw()
+            if then and owner in self.screen_stack and owner.is_attached:
+                then()
+
+        def failed(error):
+            if isinstance(error, home_lock.HomeLockBusy):
+                self.notify("Home is busy. Settings unchanged. Try again shortly.", severity="warning")
+            else:
+                self.notify(f"Settings unchanged. {error}", severity="error")
+
+        previous_keys = self.config["keys"]
+        self.request(
+            lambda: config.save(changes, previous_keys=previous_keys, wait_seconds=0),
+            then=saved, failed=failed,
+        )
 
     def set_setting(self, name, value, then=None):
         """Change one of ZERO's settings through the server, which reads it for
@@ -1451,8 +1765,8 @@ class ZeroApp(SafeClicks, App):
 
         def done(_):
             # What a session not made yet starts with
-            if name == "mode":
-                self.defaults["mode"] = value
+            if name in ("mode", "network", "queue_messages"):
+                self.defaults[name] = value
             if name == "model":
                 self.defaults["model"] = value or self.default_model()
             # The status line shows a new session's mode and model
@@ -1517,14 +1831,25 @@ class ZeroApp(SafeClicks, App):
             self.pop_screen()
             return
         field = self.view.query_one("#message", MessageBox)
+        if self.auto_speak.progress:
+            self.auto_speak.interrupt()
+            self.draw()
+            return
         empty = not field.value
-        field.value = ""
+        client = self.client
+        stopping = False
 
         def stop(sid):
-            self.request(lambda: self.connection.stop(sid), lane="urgent")
+            nonlocal stopping
+            stopping = True
+            self.request(lambda: self.connection.stop(sid),
+                         then=lambda receipt: self.stopped(client, receipt),
+                         lane="urgent")
 
-        if self.client.ctrl_c(empty, stop=stop):
+        if client.ctrl_c(empty, stop=stop):
             self.action_leave()
+        if not stopping:
+            field.value = ""
         if self.client.notice:
             self.notify(self.client.notice)
             self.client.notice = None
@@ -1543,6 +1868,7 @@ class ZeroApp(SafeClicks, App):
             return False
         identifier = render.entries.ask_id(ask)
         if self.boxed != identifier and self.client.box_open(self.last_key):
+            self.view.query_one("#reply", MessageBox).value = ""
             self.boxed = identifier
             self.picked = 0
         return self.boxed == identifier
@@ -1560,27 +1886,46 @@ class ZeroApp(SafeClicks, App):
             return
         row = self.row()
         if self.client.session is None:
-            where = session_list.tilde_path(self.client.workspace or "/")
+            where = session_list.tilde_path(self.client.workspace or self.cwd)
             title = f"new session · {where}"
         else:
-            title = (f"{(row or {}).get('title', self.client.session)} · "
-                     f"{session_list.tilde_path((row or {}).get('workspace', '/'))}")
+            title = (f"{session_list.agent_kind(row or {})} · "
+                     f"{(row or {}).get('title', self.client.session)} · "
+                     f"{session_list.tilde_path((row or {}).get('workspace') or self.cwd)}")
+            badges = session_list.via_badges(row) if row else []
+            if badges:
+                title += " · " + " · ".join(badges)
+        if row and row.get("archived"):
+            title = "Archived · " + title
         view.query_one("#title", Static).update(title)
         transcript = self.transcript
         if transcript.max_scroll_y - transcript.scroll_y <= 1:
             transcript.unread = 0
+        status = controller.state_text(self.client, row)
+        view.navigation(status, not transcript.children and not self.client.ask
+                        and not self.client.running and not self.opening)
         more = view.query_one("#more", Static)
         more.display = transcript.unread > 0
         more.update(f"↓ {transcript.unread} new below · PgDn")
-        line = session_list.attention_line(self.lists.sessions, self.client.session)
+        line = attention_line(self.lists.sessions, self.client.session, view.conversation_width - 4,
+                              self.first_key("next_needing_you"))
         attention = view.query_one("#attention", Static)
-        attention.display = bool(line)
-        attention.update(line)
+        attention.display = bool(line) and not self.client.ask and not view.offered
+        if line:
+            accent = "$warning" if line.startswith("?") else "$accent"
+            attention.update(Content.assemble((line[0], accent), line[1:]))
+        else:
+            attention.update("")
         box = view.query_one("#askbox")
         showing = self.box_showing()
         was = box.display
         box.display = showing
-        view.query_one("#message", MessageBox).display = not showing
+        view.query_one("#reply").display = showing
+        field = view.query_one("#message", MessageBox)
+        field.display = not showing
+        hint = placeholder(self.keys, view.conversation_width)
+        if field.placeholder != hint:
+            field.placeholder = hint
         chips = view.query_one("#attachments", Static)
         chips.display = bool(self.staged_attachments) and not showing
         if self.staged_attachments:
@@ -1592,59 +1937,70 @@ class ZeroApp(SafeClicks, App):
             chips.update("📎 " + " · ".join(parts) + "  · /attach clear")
         if showing:
             view.offer([])
-            private = render.entries.field(self.client.ask, "kind") == "secret"
-            view.query_one("#reply", MessageBox).read_only = private
-            if private:
+            kind = render.entries.field(self.client.ask, "kind")
+            reply = view.query_one("#reply", MessageBox)
+            reply.read_only = kind in ("secret", "sign_in")
+            reply.placeholder = "" if kind == "sign_in" else "your answer"
+            if kind == "sign_in" and reply.value:
+                reply.value = ""
+            if kind == "secret":
                 identifier = render.entries.ask_id(self.client.ask)
                 if getattr(self, "private_input_shown", None) != identifier:
                     self.private_input_shown = identifier
-                    self.call_after_refresh(self.vault_input)
+                    self.call_after_refresh(self.credential_input)
+        decision = view.query_one("#decision", Static)
+        decision.display = showing and box.max_scroll_y > 0
         if showing:
             box.query_one(".head", Static).update(self.ask_text())
+            if not was:
+                box.scroll_home(animate=False)
+            if decision.display:
+                choices = controller.choices(self.client.ask)
+                selected = choices[self.picked][1] if self.picked < len(choices) else "Reply"
+                decision.update(Content.assemble(("PgUp/Dn review   ↑↓ choose   Enter ", "$text-muted"),
+                                                 (selected, "bold $warning")))
         if showing != was:
             self.focus_input()
-        doing = controller.progress(self.client, row)
+        doing = self.auto_speak.progress or controller.progress(self.client, row)
         progress = view.query_one("#progress", Static)
         progress.display = bool(doing) and not showing
         if doing:
             frame = SPINNER[int(time.monotonic() * 4) % len(SPINNER)]
-            width = max(10, self.size.width - 4)
+            width = max(10, view.conversation_width - 6)
             progress.update(f"{frame} {controller.fit(doing, width)}")
-        pieces = controller.status_pieces(self.client, row, self.defaults,
-                                     older=self.older())
-        line = controller.fit(pieces, max(10, self.size.width - 2))
-        mode, _, rest = line.partition(" · ")
-        parts = [(mode, "bold $text-accent")]
-        if rest:
-            parts.append(" · " + rest)
-        view.query_one("#status", Static).update(Content.assemble(*parts))
+        view.show_status(controller.status_pieces(self.client, row, self.defaults,
+                                                  older=self.older(), split_header=True))
 
     def ask_text(self):
         ask = self.client.ask or {}
         fields = render.entries.fields_of(ask)
-        if fields.get("kind") == "secret":
+        kind = fields.get("kind")
+        if kind == "secret":
             title = fields.get("about") or "Private information needed"
             return Content(title + ": press Enter for masked fields. "
                            "Escape in a field cancels. Values stay out of chat.")
-        # The command, the agent's reason, what the ask is about, then the one
-        # permission question, where applicable
-        prefix = "Question: " if fields.get("kind") == "question" else "$ "
-        parts = [(f"{prefix}{fields.get('command', '')}", "bold")]
-        reason = fields.get("reason")
-        if reason:
-            parts.append((f"\n{reason}", "dim"))
-        if fields.get("about"):
-            parts.append((f"\n{fields['about']}", ""))
-        if fields.get("kind") != "question":
-            parts += [("\n? ", "bold $text-warning"),
-                      (controller.PROCEED, "bold")]
-        # The choices: the picked one marked; words typed below go to
-        # the consent check only for permission asks
+        if kind == "sign_in":
+            parts = [(fields.get("about") or "Private sign-in", "bold")]
+            if instructions := fields.get("why"):
+                parts.append((f"\n{instructions}", ""))
+            parts.append(("\nScreen capture and automated input are paused while you sign in.", "dim"))
+            hint = "↑/↓ and Enter, or 1/2"
+        else:
+            prefix = "Question: " if kind == "question" else "$ "
+            parts = [(f"{prefix}{fields.get('command', '')}", "bold")]
+            if reason := fields.get("reason"):
+                parts.append((f"\n{reason}", "dim"))
+            if fields.get("about"):
+                parts.append((f"\n{fields['about']}", ""))
+            if kind != "question":
+                parts += [("\n? ", "bold $text-warning"),
+                          (controller.PROCEED, "bold")]
+            hint = "↑/↓ and Enter, a number, or type an answer"
         for n, (_, label) in enumerate(controller.choices(ask), 1):
             mark = "›" if n - 1 == self.picked else " "
             style = "bold $text-accent" if n - 1 == self.picked else ""
             parts.append((f"\n{mark} {n}. {label}", style))
-        parts.append(("\n  ↑/↓ and Enter, a number, or type an answer", "dim"))
+        parts.append((f"\n  {hint}", "dim"))
         return Content.assemble(*parts)
 
 
@@ -1672,24 +2028,11 @@ def theme_for(name):
 
 
 def desktop_theme(run=subprocess.run):
-    """ZERO's dark or light theme, as the desktop's appearance setting has it
-    (the freedesktop portal: 1 dark, 2 light); dark when nothing says."""
-    if GDBUS is None:
-        return THEMES["dark"].name
     try:
-        done = run(
-            [GDBUS, "call", "--session",
-             "--dest", "org.freedesktop.portal.Desktop",
-             "--object-path", "/org/freedesktop/portal/desktop",
-             "--method", "org.freedesktop.portal.Settings.Read",
-             "org.freedesktop.appearance", "color-scheme"],
-            capture_output=True, text=True, timeout=1,
-        )
+        light = terminal.light_theme(run)
     except (OSError, subprocess.TimeoutExpired):
-        return THEMES["dark"].name
-    if done.returncode == 0 and "uint32 2" in done.stdout:
-        return THEMES["light"].name
-    return THEMES["dark"].name
+        light = False
+    return THEMES["light" if light else "dark"].name
 
 
 class KeyName:
@@ -1716,14 +2059,15 @@ def find(sessions, sid):
 
 
 def run_full_screen(connection, cwd, session=None, mode=None, model=None,
-                    defaults=None, show_list=False, older=lambda: False):
+                    defaults=None, show_list=False, older=lambda: False, network=None, status_target=None):
     konsole_shift_enter()
 
     def make(sid, notice):
         first = sid if sid is not None else session
         return ZeroApp(connection, cwd, mode=mode, model=model, defaults=defaults,
                        older=older, session=first,
-                       show_list=show_list and notice is None, notice=notice)
+                       show_list=show_list and notice is None, notice=notice, network=network,
+                       status_target=status_target if notice is None else None)
 
     return reopening(make, paths.Paths().crash_log)
 
@@ -1750,16 +2094,21 @@ def reopening(make, log, now=time.monotonic):
                 print(message)
             return 0
         what = f"{type(error).__name__}: {error}"
-        log.parent.mkdir(parents=True, exist_ok=True)
-        with open(log, "a", encoding="utf-8") as f:
-            f.write(f"--- {datetime.now().isoformat(timespec='seconds')}\n")
-            f.write("".join(traceback.format_exception(error)))
+        trace = (f"--- {datetime.now().isoformat(timespec='seconds')}\n"
+                 + "".join(traceback.format_exception(error)))
+        where = f"in {log}"
+        try:
+            with home_lock.acquire_app_write_lock(log.parent.parent, wait_seconds=0):
+                logs.append(log, trace.encode("utf-8", "backslashreplace"))
+        except (home_lock.HomeLockBusy, OSError):
+            sys.stderr.write(trace)
+            where = "on stderr"
         crashes = [t for t in crashes if now() - t < CRASH_SECONDS] + [now()]
         if len(crashes) >= MAX_CRASHES:
             print(f"ZERO's view crashed {MAX_CRASHES} times within a minute, the last "
-                  f"with {what}; the tracebacks are in {log}. The sessions go on "
+                  f"with {what}; the latest traceback is {where}. The sessions go on "
                   "in the server, and the next zero opens them.")
             return 1
         sid = app.client.session or sid
         notice = (f"ZERO: the view crashed ({what}) and opened again; the "
-                  f"session went on in the server. The traceback is in {log}.")
+                  f"session went on in the server. The traceback is {where}.")

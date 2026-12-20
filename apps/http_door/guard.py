@@ -6,14 +6,8 @@
 2. **Origin**, where a browser sends one, is the door's own page, and a
    browser's `Sec-Fetch-Site` says same-origin or none (the user's own
    navigation): another site's page reaches nothing.
-3. **Who sends it.** A browser (it sends an Origin or `Sec-Fetch-*`) runs
-   other sites' pages too, so it shows the cookie the door set when the user
-   signed in with the one-use link `zero web` opened. Any other client is
-   proven as the server's socket proves its own: the kernel names the
-   connection's owner and process (tcp_peer.py), which must be the user's;
-   where the kernel can't say, the app token as `Authorization: Bearer`. The
-   process found goes on to the server (relayed_for_pid), which holds ZERO's
-   own commands to what they may do there, as on the socket.
+3. Each control request carries the signed cookie issued at pairing. A
+   browser can restore it with its pairing key after the cookie expires.
 
 The cookie and the sign-in link are values derived from the app token (an
 HMAC of it), never the token itself, so the browser's store and its history
@@ -23,13 +17,15 @@ every sign-in.
 
 import hashlib
 import hmac
-import os
+import json
 import secrets
 import time
-from dataclasses import dataclass
+from typing import NamedTuple
 
-from apps.http_door import tcp_peer
+import paths
+
 from client.connection import read_token
+from operating_system import home_lock
 
 # The names the door answers to; the port is the door's own
 LOOPBACK_NAMES = ("127.0.0.1", "localhost", "zero.localhost")
@@ -53,16 +49,6 @@ class Refused(Exception):
     def __init__(self, status, why):
         super().__init__(why)
         self.status = status
-
-
-@dataclass(frozen=True)
-class Proof:
-    """Who a request is from: `pid` the client's process where the kernel
-    named it (None: proven by the cookie or the token alone); `browser`:
-    a browser sent it."""
-
-    pid: int | None
-    browser: bool
 
 
 def derived(token, purpose, text=""):
@@ -90,29 +76,31 @@ def cookie_name(port):
     return f"zero_web_{port}"
 
 
+class Pairing(NamedTuple):
+    cookie: str
+    key: str
+
+
 class Guard:
     """The checks, for the door on `port`. `token_file`: the app token's
     path; `make_token()` starts ZERO's server, which writes it, when a
-    request needs it and it isn't there yet. `peer_of(conn)`: the kernel's
-    word on a connection (tests give their own)."""
+    request needs it and it isn't there yet."""
 
-    def __init__(self, port, token_file, make_token=None,
-                 peer_of=tcp_peer.peer_of):
+    def __init__(self, port, token_file, make_token=None):
         self.port = port
         self.token_file = token_file
         self.make_token = make_token
-        self.peer_of = peer_of
         self.hosts = {f"{name}:{port}" for name in LOOPBACK_NAMES}
         if port == 80:
             self.hosts.update(LOOPBACK_NAMES)
         self.origins = {f"http://{host}" for host in self.hosts}
-        # Each sign-in code's nonce, kept until its code ends: used once
-        self.used = {}
+        # The door also pairs during maintenance, when the home is read-only.
+        self.redeemed = home_lock.http_door_log_path(token_file.parent).with_suffix(".redeemed")
 
-    def token(self):
-        """The app token's text; made by the server when there is none."""
+    def token(self, *, wake=True):
+        """The app token's text. Wake the server to make it if requested."""
         found = read_token(self.token_file)
-        if found is None and self.make_token is not None:
+        if found is None and wake and self.make_token is not None:
             self.make_token()
             found = read_token(self.token_file)
         if found is None:
@@ -120,64 +108,36 @@ class Guard:
         return found
 
     def place(self, headers):
-        """Steps 1 and 2: the Host, and a browser's Origin and fetch site.
-        Returns whether a browser sent it."""
+        """Check each browser boundary before reading credentials."""
+        for name in ("Host", "Origin", "Sec-Fetch-Site"):
+            if len(headers.get_all(name, [])) > 1:
+                raise Refused(400, f"duplicate {name} header")
         host = headers.get("Host")
         if host not in self.hosts:
             raise Refused(421, f"this is ZERO's door on 127.0.0.1:{self.port}"
                           f"; Host {host!r} isn't it")
         origin = headers.get("Origin")
-        if origin is not None and origin not in self.origins:
+        if origin is not None and origin != f"http://{host}":
             raise Refused(403, f"requests from {origin} aren't taken here")
         site = headers.get("Sec-Fetch-Site")
         if site is not None and site not in FETCH_SITES:
             raise Refused(403, f"a {site} request isn't taken here")
-        return origin is not None or any(
-            name.lower().startswith("sec-fetch-") for name in headers.keys())
 
-    def who(self, conn, headers, peer=None):
-        """Step 3: the request's Proof, or Refused. `peer`: the kernel's
-        word on this connection, if already asked."""
-        browser = self.place(headers)
-        if peer is None:
-            peer = self.peer_of(conn)
-        if peer is not None and peer.uid != os.getuid():
-            raise Refused(403, "this door is another user's")
-        pid = peer.pid if peer is not None else None
-        if browser:
-            if self.signed_in(headers):
-                return Proof(pid, True)
-            raise Refused(401, "not signed in: open the page with zero web")
-        bearer = bearer_of(headers)
-        if bearer is not None:
-            if not same(bearer, self.token()):
-                raise Refused(401, "wrong token: it isn't the text of the "
-                              f"token file ({self.token_file})")
-            return Proof(pid, False)
-        if peer is not None:
-            return Proof(pid, False)
-        raise Refused(401, "the kernel doesn't say who connects here, so a "
-                      "request proves the user with Authorization: Bearer "
-                      f"and the token file's text ({self.token_file})")
-
-    def signed_in(self, headers):
-        """Whether the browser shows the door's cookie (or the token)."""
-        bearer = bearer_of(headers)
-        if bearer is not None:
-            return same(bearer, self.token())
+    def authorize(self, headers, *, wake=True):
+        self.place(headers)
+        if headers.get("Authorization") is not None:
+            raise Refused(403, "This browser needs a pairing cookie.")
         given = cookies(headers).get(cookie_name(self.port))
-        return same(given, derived(self.token(), COOKIE_PURPOSE))
+        if not given or not same(given, derived(self.token(wake=wake), COOKIE_PURPOSE)):
+            raise Refused(401, "Open the page with zero web to sign in.")
 
     def sign_in(self, code, now=None):
-        """The cookie's value for a good sign-in code, used now; Refused for
-        one that is wrong, used or old."""
+        """Issue both browser values from the generation that verified this link."""
         now = time.time() if now is None else now
-        self.used = {nonce: ends for nonce, ends in self.used.items()
-                     if ends >= now}
         try:
             ends_text, nonce, mac = code.split(".", 2)
             ends = int(ends_text)
-        except (AttributeError, ValueError):
+        except (AttributeError, TypeError, ValueError):
             raise Refused(400, "that sign-in link is broken") from None
         token = self.token()
         if not same(mac, derived(token, SIGN_IN_PURPOSE, f"{ends}.{nonce}")):
@@ -185,36 +145,40 @@ class Guard:
         if ends < now or ends > now + SIGN_IN_SECONDS + 5:
             raise Refused(403, "that sign-in link is old: open the page "
                           "again with zero web")
-        if nonce in self.used:
-            raise Refused(403, "that sign-in link was used: open the page "
-                          "again with zero web")
-        self.used[nonce] = ends
-        return derived(token, COOKIE_PURPOSE)
+        self.redeem(hashlib.sha256(mac.encode()).hexdigest(), ends, now)
+        return Pairing(derived(token, COOKIE_PURPOSE), derived(token, BROWSER_PURPOSE))
 
-    def browser_key(self):
-        """A browser-only credential, valid until the app token changes."""
-        return derived(self.token(), BROWSER_PURPOSE)
+    def redeem(self, fingerprint, ends, now):
+        """Serialize redemption across door processes, pruning expired hashes."""
+        file = self.redeemed
+        try:
+            with paths.changing(file):
+                try:
+                    seen = json.loads(file.read_text(encoding="utf-8"))
+                except FileNotFoundError:
+                    seen = {}
+                if not isinstance(seen, dict) or any(type(v) is not int for v in seen.values()):
+                    raise ValueError(file.name)
+                used = {key: until for key, until in seen.items() if until >= now}
+                if fingerprint in used:
+                    raise Refused(403, "that sign-in link was used: open the page again with zero web")
+                used[fingerprint] = ends
+                paths.write_whole_inside(file.parent, file.name, json.dumps(used), mode=0o600)
+        except (OSError, ValueError) as error:
+            raise Refused(503, "Could not record the sign-in. Please retry.") from error
 
     def restore_browser(self, key):
         """Exchange a paired browser's credential for its HttpOnly cookie."""
-        if not same(key, self.browser_key()):
+        token = self.token()
+        if not same(key, derived(token, BROWSER_PURPOSE)):
             raise Refused(401, "This browser is not paired. Run zero web once.")
-        return derived(self.token(), COOKIE_PURPOSE)
+        return derived(token, COOKIE_PURPOSE)
 
     def set_cookie(self, value):
         """The Set-Cookie header's value: the page's alone, never sent by
         another site's request, unreadable by script."""
         return (f"{cookie_name(self.port)}={value}; Path=/; HttpOnly; "
                 f"SameSite=Strict; Max-Age={COOKIE_SECONDS}")
-
-
-def bearer_of(headers):
-    value = headers.get("Authorization")
-    if not value:
-        return None
-    kind, _, given = value.partition(" ")
-    # Another scheme's header isn't the door's to read
-    return given.strip() if kind.lower() == "bearer" else None
 
 
 def cookies(headers):

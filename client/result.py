@@ -1,5 +1,5 @@
 """What a session's work came to, as one object: `zero session send --json`'s
-and `zero mcp serve`'s zero_wait's.
+and CLI watch follow receipts.
 
 A Result follows one submitted message to the end of the turn that took it.
 Without a message id it follows the whole session until it settles. It reports
@@ -19,15 +19,18 @@ class Result:
         self.ask = None
         self.settled = False
         # What the services leave running once it settles, by kind: the
-        # jobs' ids, the rounds' summary, the subagents' ids at work
+        # jobs' ids, the subagents' ids at work
         self.still_running = {}
         self.tokens = {"prompt": 0, "cached": 0, "completion": 0}
         self.seconds = 0.0
         # Deliverables and produced attachments from tools/assistant replies.
         self.attachments = []
         self._seen_attachments = set()
-        # Provider search suggestion queries/links from web_search tool results.
+        # Provider search suggestion queries/links from search_web tool results.
         self.search_suggestions = []
+        # Wire records observed for this turn and latest observed seq.
+        self.events = []
+        self.seq = 0
 
     def _collect_attachments(self, record):
         for item in entries.attachments_of(record):
@@ -63,6 +66,12 @@ class Result:
             self.attachments.clear()
             self._seen_attachments.clear()
             self.search_suggestions.clear()
+            self.events.clear()
+        if record:
+            self.events.append(record)
+            seq_val = record.get("seq")
+            if isinstance(seq_val, int) and seq_val > self.seq:
+                self.seq = seq_val
         if kind == "chat/assistant_reply":
             for name in self.tokens:
                 self.tokens[name] += fields.get(f"{name}_tokens") or 0
@@ -103,17 +112,62 @@ class Result:
         outcome = self.outcome()
         return 0 if outcome == "answered" else 2 if outcome == "waiting" else 1
 
-    def as_json(self):
+    def as_json(self, *, extra=None):
         answer = None
+        outcome = self.outcome()
         last = self._last_fields()
-        if self.outcome() not in ("waiting", "running") and last:
+        if outcome not in ("waiting", "running") and last:
             answer = last.get("answer")
+        extra = extra if isinstance(extra, dict) else {}
+        git_state = last.get("git_state")
+        if git_state is None and last.get("git_state_error") is None:
+            git_state = extra.get("git_state")
+        usage = last.get("usage")
+        if usage is None:
+            usage = extra.get("usage")
+        if outcome == "waiting":
+            status = "waiting_for_approval"
+        elif outcome == "crashed":
+            status = "failed"
+        elif outcome in ("interrupted", "cancelled"):
+            status = "stopped"
+        elif outcome is None:
+            status = "idle"
+        else:
+            status = outcome
+        pending_ask = (
+            self.ask
+            if self.ask is not None
+            else (
+                last.get("pending_ask")
+                if outcome == "blocked_on_approval"
+                else extra.get("pending_ask")
+            )
+        )
+        reply_obj = None
+        if answer is not None:
+            if isinstance(last.get("reply"), dict):
+                reply_obj = last["reply"]
+            else:
+                reply_obj = {"answer": answer, "why": "", "next": ""}
         return {
-            "ok": True, "session": self.session, "outcome": self.outcome(),
-            "answer": answer, "ask": self.ask,
-            **({"reply": last["reply"]} if answer is not None
-               and "reply" in last else {}),
+            "ok": True,
+            "session": self.session,
+            "session_id": self.session,
+            "project_id": extra.get("project_id"),
+            "outcome": outcome,
+            "status": status,
+            "answer": answer,
+            "ask": self.ask,
+            "pending_ask": pending_ask,
+            "seq": self.seq,
+            "effective_pins": extra.get("effective_pins"),
+            "git_state": git_state,
+            "usage": usage,
+            "events": list(self.events),
+            **({"reply": reply_obj} if reply_obj is not None else {}),
             **({"attachments": list(self.attachments)} if self.attachments else {}),
+            **{field: last[field] for field in ("detail", "model_failure") if last.get(field)},
             "still_running": dict(self.still_running),
             "tokens": dict(self.tokens),
             "seconds": round(self.seconds, 1),
@@ -132,8 +186,6 @@ def still_running_line(still_running):
         parts.append(f"{len(subagents)} subagent"
                      f"{'s' if len(subagents) > 1 else ''} "
                      f"({', '.join(subagents)})")
-    if still_running.get("rounds"):
-        parts.append(f"work in rounds ({still_running['rounds']})")
     return f"Still running: {'; '.join(parts)}" if parts else ""
 
 

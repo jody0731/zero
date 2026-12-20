@@ -1,5 +1,4 @@
-"""ZERO's HTTP door: one small process on 127.0.0.1 that serves the web UI and
-ZERO over MCP, each request whole through ZERO's server's socket.
+"""The local browser's HTTP door.
 
     GET  /                 the web UI's page (signed in; /?sign_in=CODE signs in)
     GET  /ui/NAME          its files (apps/web_ui/)
@@ -7,29 +6,25 @@ ZERO over MCP, each request whole through ZERO's server's socket.
                            reply as it came
     GET  /api/events       the page's one stream (Server-Sent Events): the
                            session list, and one session's events after a seq
-    POST /mcp              MCP (apps/mcp/server.py), stateless; a tool call
-                           answered on a stream with pings where the client
-                           takes one
-    GET, DELETE /mcp       405: no stream of the server's own, no sessions
 
-Every request passes the guard first (guard.py). Each goes to ZERO's server
-as one whole request, which starts the server where none answers, so the
-server still leaves when idle; the page's watches are sent with
-keeps_server_up false, so an open page doesn't hold it up: when it leaves,
-the page is told it is asleep, and the door looks now and then for a server
-again (any client's request starts one) to wake the page.
+Every request passes the guard first (guard.py). Active requests start
+ZERO's server if none answers. The page's watches are sent with
+keeps_server_up false. A page that connects while the server is asleep or
+stays open through its idle exit hears `asleep`. The door looks now and
+then for a server again and sends `awake` when one answers.
 
 The system holds the door's port: systemd's socket unit hands the listening
 socket over at the first knock (LISTEN_FDS); else the door binds it itself.
-The door leaves after its idle seconds with no request in flight, no page's
-stream open and no MCP call running; systemd starts it again at the next.
+The door leaves after its idle seconds with no request in flight
+and no open page stream. Systemd starts it again at the next request.
 """
 
 import base64
+from concurrent.futures import Future
 import json
-import os
 import queue
 import re
+import secrets
 import socket
 import sys
 import threading
@@ -39,10 +34,13 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 
 from apps.http_door.guard import Guard, Refused
-from apps.mcp.server import McpServer, ZeroTools, answer_text
 from client import launcher
-from client.connection import Connection, NotRunning, ProtocolError
-from protocol.messages import MESSAGES, SESSION_ID_ENV, request as build
+from client.connection import (
+    AuthorizationRefused, Connection, NoAnswer, NotRunning, ProtocolError, RelayPool, ServerAsleep,
+)
+from operating_system.terminal import launch_host
+from protocol import version
+from protocol.messages import MESSAGES, request as build
 
 # The web UI's files, served as they are
 WEB_UI = Path(__file__).resolve().parents[1] / "web_ui"
@@ -74,6 +72,7 @@ SVG_HEADER_BYTES = 65_536
 RANGE_RE = re.compile(r"^(\d*)-(\d*)$")
 # A stream's keepalive, under every client's idle read timeout
 PING_SECONDS = 15
+SSE_QUEUE_MAX = 256
 # While the server is asleep, how often an open page's stream looks for one
 WAKE_LOOK_SECONDS = 2.0
 # What every response carries: the page loads only its own files, runs no
@@ -88,10 +87,13 @@ SECURITY_HEADERS = (
     ("Cross-Origin-Resource-Policy", "same-origin"),
 )
 # Systemd's socket handover: the first socket passed is fd 3
-LISTEN_FDS_START = 3
 # Names in the session list a source takes
 WEB_SOURCE = "web"
-MCP_SOURCE = "mcp"
+CONTROL_PATHS = frozenset({
+    "/api/request", "/api/events", "/api/attachments", "/api/dictation",
+    "/api/speech", "/api/terminals",
+})
+CONTROL_PREFIXES = ("/api/attachments/", "/api/dictation/")
 
 _MIME_TOKEN_RE = re.compile(
     r"^[a-z0-9!#$%&'*+\-.^_`|~]{1,127}/[a-z0-9!#$%&'*+\-.^_`|~]{1,127}$"
@@ -250,35 +252,6 @@ def parse_byte_range(header_value, total_size):
     return start, min(end, total_size - 1)
 
 
-def handed_socket(environ=os.environ):
-    """The listening socket systemd handed over (LISTEN_FDS), or None."""
-    if environ.get("LISTEN_PID") != str(os.getpid()):
-        return None
-    try:
-        count = int(environ.get("LISTEN_FDS", "0"))
-    except ValueError:
-        return None
-    if count < 1:
-        return None
-    for name in ("LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES"):
-        os.environ.pop(name, None)
-    return socket.socket(fileno=LISTEN_FDS_START)
-
-
-def environ_session(pid):
-    """The ZERO session a process is a command of, as ZERO set it in its
-    environment ($ZERO_SESSION_ID), or None."""
-    try:
-        data = Path(f"/proc/{pid}/environ").read_bytes()
-    except OSError:
-        return None
-    for entry in data.split(b"\0"):
-        name, _, value = entry.partition(b"=")
-        if name.decode(errors="replace") == SESSION_ID_ENV and value:
-            return value.decode(errors="replace")
-    return None
-
-
 def component_ui_roots(root=None):
     """Return {name: web_ui_dir} for every component with web_ui/ui.js."""
     parent = (Path(root) if root is not None else COMPONENTS_ROOT) / "components"
@@ -312,7 +285,6 @@ class Door(ThreadingHTTPServer):
     how it reaches ZERO's server."""
 
     daemon_threads = True
-    # Many clients at once: Claude Code's sessions, a page's requests
     request_queue_size = 64
 
     def __init__(self, paths, port, listener=None, idle_seconds=IDLE_SECONDS,
@@ -323,8 +295,10 @@ class Door(ThreadingHTTPServer):
             Path(components_root) if components_root is not None
             else COMPONENTS_ROOT
         )
-        self.ensure = ensure or (lambda: launcher.ensure_server(paths))
-        self.mcp = McpServer(self.mcp_tools)
+        self._ensure = ensure or (lambda: launcher.ensure_server(paths))
+        self.starting = None
+        self.sleeping_streams = set()
+        self.pool = RelayPool(paths.socket)
         self.busy_lock = threading.Lock()
         # Requests in flight and streams open: each keeps the door up
         self.busy = 0
@@ -337,8 +311,7 @@ class Door(ThreadingHTTPServer):
             self.socket = listener
         # The port it listens on (a test's 0 is the one the system picked)
         self.port = self.socket.getsockname()[1]
-        self.guard = guard or Guard(self.port, paths.app_token,
-                                    make_token=self.ensure)
+        self.guard = guard or Guard(self.port, paths.app_token, make_token=self.ensure)
 
     def handle_error(self, request, client_address):
         # A client that went mid-reply is no error of the door's
@@ -352,23 +325,54 @@ class Door(ThreadingHTTPServer):
         self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         super().server_bind()
 
-    def mcp_tools(self, headers):
-        """The ZeroTools one MCP request is answered with: its client's
-        process named to ZERO's server, a workflow's session read from it."""
-        pid = getattr(headers, "client_pid", None)
-        connection = Connection(
-            self.paths, ensure=self.ensure, source=MCP_SOURCE,
-            relayed_for_pid=pid, relayed=True,
-        )
-        return ZeroTools(connection, working_for=(
-            (lambda: environ_session(pid)) if pid is not None
-            else (lambda: None)))
+    def ensure(self):
+        """All requests that meet the same cold server share one launch."""
+        with self.busy_lock:
+            first = self.starting is None
+            if first:
+                self.starting = Future()
+            launch = self.starting
+        if first:
+            try:
+                launch.set_result(self._ensure())
+            except BaseException as error:
+                launch.set_exception(error)
+            finally:
+                with self.busy_lock:
+                    self.starting = None
+        return launch.result()
 
-    def connection(self, pid, source=WEB_SOURCE):
-        return Connection(
-            self.paths, ensure=self.ensure, source=source,
-            relayed_for_pid=pid, relayed=True,
+    def connection(self, *, wake=True):
+        connection = Connection(
+            self.paths, ensure=self.ensure if wake else None, source=WEB_SOURCE, relayed=True,
+            pool=self.pool,
         )
+        # The authorization request already proved a live listener. Retry
+        # through ensure_server only if this server has since exited.
+        connection.checked = self.pool.authorized.is_set()
+        return connection
+
+    def server_close(self):
+        self.pool.close()
+        super().server_close()
+
+    def authorize(self, *, wake=True):
+        """Check control access and start an absent server if requested."""
+        request = build("server/authorize")
+        try:
+            self.connection(wake=False).call(request)
+        except NoAnswer:
+            raise
+        except NotRunning:
+            if not wake:
+                raise
+            self.connection().call(request)
+        self.pool.authorized.set()
+        # Wake all tabs, including those that did not originate this request.
+        if wake:
+            with self.busy_lock:
+                for signal in self.sleeping_streams:
+                    signal.set()
 
     def hold(self):
         with self.busy_lock:
@@ -379,20 +383,23 @@ class Door(ThreadingHTTPServer):
             self.busy -= 1
             self.last_busy = time.monotonic()
 
-    def watch_idle(self):
+    def watch_idle(self, retire):
         """Leave once nothing has kept the door busy for its idle seconds."""
         while not self.leaving.wait(IDLE_LOOK_SECONDS):
+            if retire is not None and retire():
+                self.leaving.set()
+                break
             with self.busy_lock:
                 quiet = time.monotonic() - self.last_busy
                 if self.busy == 0 and quiet >= self.idle_seconds:
                     self.leaving.set()
-        print(f"ZERO's HTTP door: idle for {self.idle_seconds:g} s, "
-              "leaving.", flush=True)
+                    print(f"ZERO's HTTP door: idle for {self.idle_seconds:g} s, "
+                          "leaving.", flush=True)
         self.shutdown()
 
-    def serve(self):
-        """Serve until idle (or stopped)."""
-        threading.Thread(target=self.watch_idle, daemon=True).start()
+    def serve(self, retire=None):
+        """Serve until idle or asked to hand the port to another generation."""
+        threading.Thread(target=self.watch_idle, args=(retire,), daemon=True).start()
         try:
             self.serve_forever(poll_interval=0.2)
         finally:
@@ -404,22 +411,12 @@ class Door(ThreadingHTTPServer):
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    # Small local replies and stream frames should not wait for a delayed ACK.
+    disable_nagle_algorithm = True
     server_version = "ZERO"
     sys_version = ""
     # A keep-alive connection's own quiet time
     timeout = 120
-
-    def setup(self):
-        super().setup()
-        # The kernel's word on this connection, asked once, when needed
-        self.peer_found = None
-        self.peer_asked = False
-
-    def peer(self):
-        if not self.peer_asked:
-            self.peer_found = self.server.guard.peer_of(self.connection)
-            self.peer_asked = True
-        return self.peer_found
 
     def log_message(self, format, *args):
         # Each request a line on stderr (the unit's journal), its query left
@@ -452,6 +449,8 @@ class Handler(BaseHTTPRequestHandler):
             self.routed(method)
         except Refused as refusal:
             self.refuse(refusal.status, str(refusal))
+        except AuthorizationRefused as refusal:
+            self.refuse(403, str(refusal))
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
         finally:
@@ -460,6 +459,7 @@ class Handler(BaseHTTPRequestHandler):
     def routed(self, method):
         url = urlsplit(self.path)
         path = url.path
+        self.body_length = self.content_length(method, path)
         guard = self.server.guard
         if path == "/" and method == "GET":
             return self.page(parse_qs(url.query))
@@ -474,13 +474,6 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/ui/") and method == "GET":
             guard.place(self.headers)
             return self.file(path[len("/ui/"):])
-        if path == "/mcp":
-            if method != "POST":
-                guard.place(self.headers)
-                return self.refuse(405, "MCP here is POST only: no stream "
-                                   "of the server's own, no sessions",
-                                   allow="POST")
-            return self.mcp_post(self.prove())
         if path == "/api/browser" and method == "POST":
             guard.place(self.headers)
             if self.headers.get("Origin") not in guard.origins:
@@ -488,6 +481,18 @@ class Handler(BaseHTTPRequestHandler):
             payload = self.json_body()
             if not isinstance(payload, dict):
                 raise Refused(400, "browser pairing is a JSON object")
+            if "sign_in" in payload:
+                value, key = guard.sign_in(payload["sign_in"])
+                body = json.dumps({"key": key}).encode()
+                self.send_response(200)
+                self.send_header("Set-Cookie", guard.set_cookie(value))
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.security_headers()
+                self.end_headers()
+                self.wfile.write(body)
+                return
             value = guard.restore_browser(payload.get("key"))
             self.send_response(204)
             self.send_header("Set-Cookie", guard.set_cookie(value))
@@ -495,27 +500,40 @@ class Handler(BaseHTTPRequestHandler):
             self.security_headers()
             self.end_headers()
             return
+        if path not in CONTROL_PATHS and not path.startswith(CONTROL_PREFIXES):
+            guard.place(self.headers)
+            return self.refuse(404, "nothing here")
+        is_session_stream = method == "GET" and path == "/api/events"
+        guard.authorize(self.headers, wake=not is_session_stream)
+        try:
+            self.server.authorize(wake=not is_session_stream)
+        except NotRunning as error:
+            if not (is_session_stream and isinstance(error, ServerAsleep)):
+                raise Refused(503, str(error)) from None
+        except (ProtocolError, launcher.Hung) as error:
+            raise Refused(503, str(error)) from None
+        if path == "/api/terminals" and method == "POST":
+            return self.terminal_events()
         if path == "/api/request" and method == "POST":
-            return self.api_request(self.prove())
+            return self.api_request()
         if path == "/api/attachments" and method == "POST":
-            return self.upload_attachment(self.prove(), parse_qs(url.query))
+            return self.upload_attachment(parse_qs(url.query))
         if path.startswith("/api/attachments/") and method in ("GET", "HEAD"):
             aid = unquote(path[len("/api/attachments/"):])
             return self.get_attachment(
-                self.prove(), aid, parse_qs(url.query), head_only=method == "HEAD",
+                aid, parse_qs(url.query), head_only=method == "HEAD",
             )
         if path == "/api/dictation" and method == "POST":
-            return self.dictation_start(self.prove())
+            return self.dictation_start()
         if path.startswith("/api/dictation/"):
             tail = path[len("/api/dictation/"):]
             return self.dictation_route(
-                self.prove(), method, tail, parse_qs(url.query),
+                method, tail, parse_qs(url.query),
             )
         if path == "/api/speech" and method == "POST":
-            return self.speech_synthesize(self.prove())
-        if path == "/api/events" and method == "GET":
-            return self.events(self.prove(), parse_qs(url.query))
-        guard.place(self.headers)
+            return self.speech_synthesize()
+        if is_session_stream:
+            return self.events(parse_qs(url.query))
         if path in (
             "/api/request", "/api/events", "/api/attachments",
             "/api/dictation", "/api/speech",
@@ -526,10 +544,6 @@ class Handler(BaseHTTPRequestHandler):
             return self.refuse(405, f"{path} takes GET", allow="GET, HEAD")
         return self.refuse(404, "nothing here")
 
-    def prove(self):
-        return self.server.guard.who(self.connection, self.headers,
-                                     self.peer())
-
     # The page
 
     def page(self, query):
@@ -537,25 +551,19 @@ class Handler(BaseHTTPRequestHandler):
         guard.place(self.headers)
         code = (query.get("sign_in") or [None])[0]
         if code is not None:
-            value = guard.sign_in(code)
+            value, key = guard.sign_in(code)
             self.send_response(303)
             launch = {name: values[0] for name, values in query.items()
-                      if name in ("workspace", "session", "model", "mode",
+                      if name in ("workspace", "session", "model", "mode", "network",
                                   "thinking_effort", "view") and values}
-            launch["pair"] = guard.browser_key()
+            launch["pair"] = key
             self.send_header("Location", "/#" + urlencode(launch))
             self.send_header("Set-Cookie", guard.set_cookie(value))
             self.send_header("Content-Length", "0")
             self.security_headers()
             self.end_headers()
             return
-        try:
-            self.prove()
-        except Refused as refusal:
-            if refusal.status != 401:
-                raise
-            # The public shell restores an already-paired browser. No
-            # session data is returned before the cookie has been restored.
+        # The public shell restores paired browsers. It contains no session data.
         return self.file("index.html")
 
     def file(self, name):
@@ -564,8 +572,14 @@ class Handler(BaseHTTPRequestHandler):
         if (not found.is_relative_to(root) or found.suffix not in FILE_TYPES
                 or not found.is_file()):
             return self.refuse(404, "nothing here")
-        self.send_body(200, found.read_bytes(), FILE_TYPES[found.suffix],
-                       cache="no-cache")
+        body = found.read_bytes()
+        if found == root / "index.html":
+            # Only the terminal renderer needs per-instance glyph measurements.
+            # Authorize its styles for this document alone, keeping scripts static.
+            nonce = secrets.token_urlsafe(24)
+            body = body.replace(b'<link rel="stylesheet"', f'<link nonce="{nonce}" rel="stylesheet"'.encode())
+            return self.send_body(200, body, FILE_TYPES[found.suffix], style_nonce=nonce)
+        self.send_body(200, body, FILE_TYPES[found.suffix], cache="no-cache")
 
     def component_file(self, tail):
         name, sep, relpath = tail.partition("/")
@@ -586,14 +600,32 @@ class Handler(BaseHTTPRequestHandler):
 
     # One message, whole
 
-    def body(self):
-        try:
-            length = int(self.headers.get("Content-Length", "0"))
-        except ValueError:
-            raise Refused(400, "Content-Length is a number") from None
-        if length > MAX_BODY:
+    def content_length(self, method, path):
+        lengths = self.headers.get_all("Content-Length", [])
+        transfer = self.headers.get_all("Transfer-Encoding", [])
+        upload = method == "POST" and path == "/api/attachments"
+        if transfer:
+            if lengths or not upload or len(transfer) != 1 or transfer[0].strip().lower() != "chunked":
+                raise Refused(400, "Unexpected transfer encoding")
+            return None
+        if not lengths:
+            return None
+        raw = lengths[0].strip(" \t")
+        if len(lengths) != 1 or len(raw) > 20 or not raw.isascii() or not raw.isdecimal():
+            raise Refused(400, "Expected one decimal Content-Length")
+        length = int(raw)
+        if length and method not in ("POST", "PUT"):
+            raise Refused(400, "Unexpected request body")
+        if not upload and length > MAX_BODY:
             raise Refused(413, f"a request is at most {MAX_BODY} bytes")
-        return self.rfile.read(length)
+        return length
+
+    def body(self):
+        length = self.body_length or 0
+        data = self.rfile.read(length)
+        if len(data) != length:
+            raise Refused(400, "Body ended before Content-Length")
+        return data
 
     def json_body(self):
         kind = (self.headers.get("Content-Type") or "").split(";")[0].strip()
@@ -605,15 +637,25 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             raise Refused(400, "the body isn't JSON") from None
 
-    def api_request(self, proof):
+    def api_request(self):
         payload = self.json_body()
-        if not isinstance(payload, dict) or payload.get("message") not in MESSAGES:
+        if not isinstance(payload, dict):
+            raise Refused(400, "a request is a JSON object")
+        protocol = payload.get("protocol", version.PROTOCOL)
+        if type(protocol) is not int:
+            raise Refused(400, "protocol is a whole number")
+        if protocol < version.OLDEST:
+            raise Refused(400, f"Update the client to protocol {version.PROTOCOL}.")
+        name = payload.get("message")
+        if not isinstance(name, str) or name not in MESSAGES:
             raise Refused(400, "a request is one of the protocol's messages: "
                           "{\"message\": NAME, ...}")
-        name = payload["message"]
+        payload["message"] = name
         if name == "session/watch" or (name == "session/list"
                                        and payload.get("watch")):
             raise Refused(400, "a watch goes through /api/events")
+        if name in ("terminal/host", "terminal/watch"):
+            raise Refused(400, "Terminal output goes through /api/terminals.")
         if name == "dictation/watch":
             raise Refused(
                 400, "dictation streams go through /api/dictation/<id>/events",
@@ -629,22 +671,39 @@ class Handler(BaseHTTPRequestHandler):
                 403,
                 "media/transcribe with a local host path is not permitted over HTTP",
             )
-        # The token proves the door's client to the door; ZERO's server
-        # takes the door's own word (its socket) and its client's process
+        # The door supplies the transport and user identity.
         payload.pop("token", None)
         payload.pop("relayed_for_pid", None)
         payload.pop("relayed", None)
-        connection = self.server.connection(proof.pid)
+        payload.pop("actor", None)
+        payload.pop("ceiling", None)
+        # routed() already admitted this request. A keypress must never
+        # rediscover the launcher or reissue an input against a new server.
+        connection = self.server.connection(wake=False) if name.startswith("terminal/") else self.server.connection()
         if "source" in MESSAGES[name]["fields"]:
             payload["source"] = WEB_SOURCE
         try:
             reply = connection.reply_to(
                 payload, MESSAGES[name].get("timeout_seconds", 30))
+            if name == "terminal/open" and (ticket := reply.pop("ticket", None)):
+                admission = dict(document=payload["document"], terminal=payload["terminal"],
+                                 epoch=reply["epoch"], ticket=ticket)
+                try:
+                    launch_host(Path(__file__).with_name("terminal_host.py"), self.server.paths.home, admission)
+                except OSError:
+                    admission.pop("ticket")
+                    connection.reply_to(build("terminal/close", **admission, id=secrets.token_hex(16)))
+                    reply = {"ok": False, "error": "Could not launch the interactive shell."}
         except NotRunning as error:
             reply = {"ok": False, "error": str(error)}
         except ProtocolError as error:
             reply = {"ok": False, "error": str(error)}
-        self.send_json(200, reply)
+        status = (
+            403
+            if reply.get("ok") is False and reply.get("code") == "requires_user"
+            else 200
+        )
+        self.send_json(status, reply)
 
     # Streaming attachment relay
 
@@ -658,6 +717,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise Refused(400, "unexpected end of chunked upload")
                 size_text = line.split(b";", 1)[0].strip()
                 try:
+                    if len(size_text) > 16 or size_text.translate(None, b"0123456789abcdefABCDEF"):
+                        raise ValueError
                     chunk_size = int(size_text, 16)
                 except ValueError:
                     raise Refused(400, "invalid chunked encoding") from None
@@ -677,15 +738,9 @@ class Handler(BaseHTTPRequestHandler):
                 crlf = self.rfile.read(2)
                 if crlf != b"\r\n":
                     raise Refused(400, "invalid chunk terminator")
-        raw_len = self.headers.get("Content-Length")
-        if raw_len is None:
+        remaining = self.body_length
+        if remaining is None:
             raise Refused(411, "Content-Length is required for attachment upload")
-        try:
-            remaining = int(raw_len)
-        except ValueError:
-            raise Refused(400, "Content-Length is a number") from None
-        if remaining < 0:
-            raise Refused(400, "Content-Length must be nonnegative")
         while remaining > 0:
             piece = self.rfile.read(min(ATTACHMENT_CHUNK_BYTES, remaining))
             if not piece:
@@ -693,7 +748,7 @@ class Handler(BaseHTTPRequestHandler):
             remaining -= len(piece)
             yield piece
 
-    def upload_attachment(self, proof, query):
+    def upload_attachment(self, query):
         """POST /api/attachments: stream file bytes in <= 512 KiB chunks."""
         name = (
             (query.get("name") or [None])[0]
@@ -711,15 +766,8 @@ class Handler(BaseHTTPRequestHandler):
             or ""
         ).strip().lower()
         allow_over_limit = raw_override in ("1", "true", "yes")
-        expected_size = None
-        if "Content-Length" in self.headers:
-            try:
-                expected_size = int(self.headers["Content-Length"])
-            except ValueError:
-                raise Refused(400, "Content-Length is a number") from None
-            if expected_size < 0:
-                raise Refused(400, "Content-Length must be nonnegative")
-        connection = self.server.connection(proof.pid)
+        expected_size = self.body_length
+        connection = self.server.connection()
         try:
             attachment = connection.upload_attachment_chunks(
                 name,
@@ -749,7 +797,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.refuse(503, str(error))
         self.send_json(200, {"ok": True, "attachment": attachment})
 
-    def get_attachment(self, proof, attachment_id, query, *, head_only=False):
+    def get_attachment(self, attachment_id, query, *, head_only=False):
         """GET/HEAD /api/attachments/<id>: stream with Range 206 & XSS hygiene."""
         if not attachment_id or "/" in attachment_id:
             return self.refuse(404, "nothing here")
@@ -758,7 +806,7 @@ class Handler(BaseHTTPRequestHandler):
             (query.get("download") or [""])[0].strip().lower()
             in ("1", "true", "yes")
         )
-        connection = self.server.connection(proof.pid)
+        connection = self.server.connection()
         try:
             meta = connection.get_attachment(attachment_id, session=session)
             media_type = _attachment_media_type(
@@ -825,8 +873,8 @@ class Handler(BaseHTTPRequestHandler):
 
     # Dictation and speech relays
 
-    def _relay_media(self, proof, message_name, fields):
-        connection = self.server.connection(proof.pid)
+    def _relay_media(self, message_name, fields):
+        connection = self.server.connection()
         payload = build(message_name, **fields)
         if "source" in MESSAGES[message_name]["fields"]:
             payload["source"] = WEB_SOURCE
@@ -839,10 +887,8 @@ class Handler(BaseHTTPRequestHandler):
         status = 200 if reply.get("ok") else 400
         self.send_json(status, reply)
 
-    def dictation_start(self, proof):
-        payload = self.json_body() if int(
-            self.headers.get("Content-Length", "0") or "0"
-        ) > 0 else {}
+    def dictation_start(self):
+        payload = self.json_body() if self.body_length else {}
         if not isinstance(payload, dict):
             raise Refused(400, "dictation start expects a JSON object")
         allowed = ("session", "model", "stt_service", "language", "mode")
@@ -851,9 +897,9 @@ class Handler(BaseHTTPRequestHandler):
             for k in allowed
             if k in payload and payload[k] is not None
         }
-        self._relay_media(proof, "dictation/start", fields)
+        self._relay_media("dictation/start", fields)
 
-    def dictation_route(self, proof, method, tail, query):
+    def dictation_route(self, method, tail, query):
         parts = tail.split("/")
         if len(parts) != 2 or not parts[0]:
             return self.refuse(404, "nothing here")
@@ -891,48 +937,56 @@ class Handler(BaseHTTPRequestHandler):
                         fields["sample_rate"] = int(raw_rate)
                     except ValueError:
                         raise Refused(400, "sample_rate must be an integer") from None
-            return self._relay_media(proof, "dictation/chunk", fields)
+            return self._relay_media("dictation/chunk", fields)
         if action == "stop":
             if method != "POST":
                 return self.refuse(405, "stop takes POST", allow="POST")
-            return self._relay_media(proof, "dictation/stop", {"dictation_id": did})
+            payload = self.json_body() if self.body_length else {}
+            if not isinstance(payload, dict):
+                raise Refused(400, "dictation stop expects a JSON object")
+            return self._relay_media("dictation/stop", {
+                "dictation_id": did, "allow_draft": payload.get("allow_draft", False),
+            })
         if action == "cancel":
             if method != "POST":
                 return self.refuse(405, "cancel takes POST", allow="POST")
-            return self._relay_media(proof, "dictation/cancel", {"dictation_id": did})
+            return self._relay_media("dictation/cancel", {"dictation_id": did})
         if action == "events":
             if method != "GET":
                 return self.refuse(405, "events takes GET", allow="GET")
-            return self.dictation_events(proof, did)
+            return self.dictation_events(did)
         return self.refuse(404, "nothing here")
 
-    def dictation_events(self, proof, dictation_id):
-        connection = self.server.connection(proof.pid)
+    def dictation_events(self, dictation_id):
+        connection = self.server.connection()
         try:
             watch = connection.watch_dictation(dictation_id, keeps_server_up=False)
         except (NotRunning, ProtocolError) as error:
             return self.refuse(400, str(error))
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Accel-Buffering", "no")
-        self.security_headers()
-        self.end_headers()
-        self.close_connection = True
-        events_box = queue.Queue()
+        events_box = queue.Queue(maxsize=SSE_QUEUE_MAX)
+        closed = threading.Event()
 
         def reader():
             try:
-                for ev in watch:
-                    events_box.put(ev)
-                events_box.put({"event": "done", "bye": watch.bye or "done"})
-            except ProtocolError as error:
-                events_box.put({"event": "error", "error": str(error), "bye": "error"})
+                for event in watch:
+                    if not put_until_closed(events_box, event, closed):
+                        return
+                end = {"event": "done", "bye": watch.bye or "done"}
+            except (AuthorizationRefused, ProtocolError) as error:
+                end = {"event": "error", "error": str(error), "bye": "error"}
             except (OSError, ValueError):
-                events_box.put({"event": "done", "bye": "lost"})
+                end = {"event": "done", "bye": "lost"}
+            put_until_closed(events_box, end, closed)
 
-        threading.Thread(target=reader, daemon=True).start()
         try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Accel-Buffering", "no")
+            self.security_headers()
+            self.end_headers()
+            self.close_connection = True
+            threading.Thread(target=reader, daemon=True).start()
             while True:
                 try:
                     ev = events_box.get(timeout=PING_SECONDS)
@@ -946,9 +1000,10 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             return
         finally:
+            closed.set()
             watch.close()
 
-    def speech_synthesize(self, proof):
+    def speech_synthesize(self):
         payload = self.json_body()
         if not isinstance(payload, dict):
             raise Refused(400, "speech request expects a JSON object")
@@ -958,16 +1013,45 @@ class Handler(BaseHTTPRequestHandler):
             for k in allowed
             if k in payload and payload[k] is not None
         }
-        self._relay_media(proof, "speech/synthesize", fields)
+        self._relay_media("speech/synthesize", fields)
 
     # The page's stream
 
-    def events(self, proof, query):
+    def terminal_events(self):
+        payload = self.json_body()
+        if not isinstance(payload, dict) or set(payload) != {"document", "positions"}:
+            raise Refused(400, "A terminal stream needs its document and positions.")
+        connection = self.server.connection(wake=False)
+        with connection.stream(build("terminal/watch", **payload, keeps_server_up=False)) as channel:
+            self.event_headers()
+            try:
+                for event in channel:
+                    self.write_event("terminal", event)
+            except ProtocolError:
+                self.write_event("error", {"error": "The terminal subscription ended."})
+
+    def events(self, query):
         session = (query.get("session") or [None])[0]
         try:
             after = int((query.get("after") or ["0"])[0])
         except ValueError:
             raise Refused(400, "after is a record's seq") from None
+        self.event_headers()
+        stream = Stream(self, session, after)
+        if session:
+            # A closed EventSource need not fail the next write. Relay the
+            # reader's departure to the server even during a silent turn.
+            threading.Thread(target=stream.watch_disconnect, args=(self.connection,), daemon=True).start()
+        try:
+            stream.run()
+        finally:
+            if session:
+                try:
+                    self.connection.shutdown(socket.SHUT_RD)
+                except OSError:
+                    pass
+
+    def event_headers(self):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-store")
@@ -975,7 +1059,6 @@ class Handler(BaseHTTPRequestHandler):
         self.security_headers()
         self.end_headers()
         self.close_connection = True
-        Stream(self, proof.pid, session, after).run()
 
     def write_event(self, kind, data):
         text = json.dumps(data, ensure_ascii=False)
@@ -986,75 +1069,20 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(b": ping\n\n")
         self.wfile.flush()
 
-    # MCP
-
-    def mcp_post(self, proof):
-        text = self.body_for_mcp()
-        headers = McpHeaders({name.lower(): value
-                              for name, value in self.headers.items()},
-                             proof.pid)
-        streamed = "text/event-stream" in (headers.get("accept") or "")
-        try:
-            message = json.loads(text)
-        except ValueError:
-            message = None
-        calls_a_tool = isinstance(message, dict) and (
-            message.get("method") == "tools/call")
-        if streamed and calls_a_tool:
-            return self.mcp_streamed(text, headers)
-        reply = answer_text(self.server.mcp, text, headers)
-        if reply is None:
-            # Notifications (and responses) only
-            self.send_response(202)
-            self.send_header("Content-Length", "0")
-            self.security_headers()
-            self.end_headers()
-            return
-        self.send_json(200, reply)
-
-    def body_for_mcp(self):
-        kind = (self.headers.get("Content-Type") or "").split(";")[0].strip()
-        if kind.lower() != "application/json":
-            raise Refused(415, "MCP's body is JSON (Content-Type: "
-                          "application/json)")
-        return self.body().decode("utf-8", errors="replace")
-
-    def mcp_streamed(self, text, headers):
-        """A tool call (zero_wait waits minutes) answered on a stream: its
-        headers at once, a ping while it runs, then its reply."""
-        replies = queue.Queue()
-        threading.Thread(target=lambda: replies.put(answer_text(
-            self.server.mcp, text, headers)), daemon=True).start()
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Cache-Control", "no-store")
-        self.security_headers()
-        self.end_headers()
-        self.close_connection = True
-        while True:
-            try:
-                reply = replies.get(timeout=PING_SECONDS)
-            except queue.Empty:
-                self.write_ping()
-                continue
-            self.wfile.write(f"event: message\ndata: "
-                             f"{json.dumps(reply, ensure_ascii=False)}\n\n"
-                             .encode())
-            self.wfile.flush()
-            return
-
     # Replies
 
-    def security_headers(self):
+    def security_headers(self, *, style_nonce=None):
         for name, value in SECURITY_HEADERS:
+            if style_nonce and name == "Content-Security-Policy":
+                value = value.replace("style-src 'self'", f"style-src 'self' 'nonce-{style_nonce}'")
             self.send_header(name, value)
 
-    def send_body(self, status, body, kind, cache="no-store"):
+    def send_body(self, status, body, kind, cache="no-store", *, style_nonce=None):
         self.send_response(status)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", cache)
-        self.security_headers()
+        self.security_headers(style_nonce=style_nonce)
         self.end_headers()
         self.wfile.write(body)
 
@@ -1075,16 +1103,18 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Allow", allow)
         self.security_headers()
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != "HEAD":
+            self.wfile.write(body)
 
 
-class McpHeaders(dict):
-    """An MCP request's headers by lowercase name, and its client's process
-    (None where the kernel didn't say)."""
-
-    def __init__(self, lower, client_pid):
-        super().__init__(lower)
-        self.client_pid = client_pid
+def put_until_closed(events, item, closed):
+    while not closed.is_set():
+        try:
+            events.put(item, timeout=0.1)
+        except queue.Full:
+            continue
+        return not closed.is_set()
+    return False
 
 
 class Stream:
@@ -1092,17 +1122,34 @@ class Stream:
     session's events after the seq it holds, each from a watch on ZERO's
     server that doesn't keep the server up. When the server leaves idle the
     page hears `asleep`; the stream then looks for a server now and then and
-    says `awake` when one answers (any client's request starts one). Ends
-    when the page goes."""
+    says `awake` when one answers. Ends when the page goes."""
 
-    def __init__(self, handler, pid, session, after):
+    def __init__(self, handler, session, after):
         self.handler = handler
-        self.paths = handler.server.paths
-        self.connection = handler.server.connection(pid)
+        self.connection = handler.server.connection(wake=False)
         self.session = session
         self.after = after
-        self.events = queue.Queue()
+        self.events = queue.Queue(maxsize=SSE_QUEUE_MAX)
+        self.stop_event = threading.Event()
         self.watches = []
+        self.departed = threading.Event()
+        self.retry = threading.Event()
+
+    def watch_disconnect(self, connection):
+        # The response owns this connection through EOF (no keep-alive).
+        while not self.departed.is_set():
+            try:
+                connection.recv(1)
+            except TimeoutError:
+                continue
+            except OSError:
+                pass
+            self.departed.set()
+            self.retry.set()
+            try:
+                self.events.put_nowait(None)
+            except queue.Full:
+                pass
 
     def run(self):
         write = self.handler.write_event
@@ -1115,48 +1162,58 @@ class Stream:
                     self.wait_for_server()
                     write("awake", {"after": self.after})
                 awake = self.pump()
+        except AuthorizationRefused as error:
+            write("error", {"error": str(error)})
         except OSError:
             # The page went (its socket closed)
             return
         finally:
+            self.departed.set()
             self.close()
 
     def opened(self):
         """Whether the watches opened, each read in a thread into one
         queue; False where no server answers."""
         self.close()
-        self.events = queue.Queue()
+        self.events = queue.Queue(maxsize=SSE_QUEUE_MAX)
+        self.stop_event = threading.Event()
         try:
             watches = [("list", self.connection.stream(build(
                 "session/list", watch=True, archived=None, keeps_server_up=False)))]
+            self.watches.append(watches[0][1])
             if self.session:
                 watches.append(("session", self.connection.stream(build(
                     "session/watch", session=self.session, after=self.after,
-                    keeps_server_up=False))))
+                    keeps_server_up=False, draft_deltas=True))))
+                self.watches.append(watches[-1][1])
         except (NotRunning, ProtocolError):
             self.close()
             return False
-        self.watches = [watch for _, watch in watches]
         for kind, watch in watches:
-            threading.Thread(target=self.read, args=(kind, watch, self.events),
-                             daemon=True).start()
+            threading.Thread(
+                target=self.read, args=(kind, watch, self.events, self.stop_event),
+                daemon=True,
+            ).start()
         return True
 
     @staticmethod
-    def read(kind, watch, events):
+    def read(kind, watch, events, stop_event):
         try:
             for event in watch:
-                events.put((kind, event))
+                if not put_until_closed(events, (kind, event), stop_event):
+                    return
+            end = {"bye": watch.bye or "lost"}
+        except AuthorizationRefused as error:
+            end = {"bye": "authorization_refused", "error": str(error)}
         except ProtocolError as error:
             # The server refused the watch (a session it doesn't have)
-            events.put((kind, {"bye": "refused", "error": str(error)}))
-            return
+            end = {"bye": "refused", "error": str(error)}
         except (OSError, ValueError):
-            events.put((kind, {"bye": "lost"}))
-            return
-        events.put((kind, {"bye": watch.bye or "lost"}))
+            end = {"bye": "lost"}
+        put_until_closed(events, (kind, end), stop_event)
 
     def close(self):
+        self.stop_event.set()
         for watch in self.watches:
             watch.close()
         self.watches = []
@@ -1167,10 +1224,15 @@ class Stream:
         write = self.handler.write_event
         while True:
             try:
-                kind, event = self.events.get(timeout=PING_SECONDS)
+                if self.departed.is_set():
+                    raise BrokenPipeError
+                item = self.events.get(timeout=PING_SECONDS)
             except queue.Empty:
                 self.handler.write_ping()
                 continue
+            if item is None or self.departed.is_set():
+                raise BrokenPipeError
+            kind, event = item
             if "bye" not in event:
                 record = event.get("record")
                 if kind == "session" and record is not None:
@@ -1178,6 +1240,8 @@ class Stream:
                 write(kind, event)
                 continue
             bye = event["bye"]
+            if bye == "authorization_refused":
+                raise AuthorizationRefused(event["error"])
             # A session gone or refused: the page lets it go, the list
             # goes on
             if kind == "session" and bye in ("deleted", "refused"):
@@ -1187,6 +1251,7 @@ class Stream:
             # A newer build, or a page that read too slowly: the watches
             # again from where the page is
             if bye in ("restart", "behind") and self.opened():
+                write("awake", {"why": bye})
                 continue
             self.close()
             write("asleep", {"why": bye})
@@ -1194,16 +1259,24 @@ class Stream:
 
     def wait_for_server(self):
         """Ping the page until a server answers and the watches open."""
-        waited = 0.0
-        while True:
-            time.sleep(WAKE_LOOK_SECONDS)
-            waited += WAKE_LOOK_SECONDS
-            try:
-                answering = launcher.hello(self.paths, timeout=1) is not None
-            except NotRunning:
-                answering = False
-            if answering and self.opened():
-                return
-            if waited >= PING_SECONDS:
-                waited = 0.0
-                self.handler.write_ping()
+        door = self.handler.server
+        ping = time.monotonic() + PING_SECONDS
+        with door.busy_lock:
+            door.sleeping_streams.add(self.retry)
+        try:
+            while True:
+                # Subscribe before checking. A request can start the server
+                # between the last watch closing and this stream going idle.
+                self.retry.clear()
+                if self.departed.is_set():
+                    raise BrokenPipeError
+                if self.opened():
+                    return
+                if time.monotonic() >= ping:
+                    self.handler.write_ping()
+                    ping = time.monotonic() + PING_SECONDS
+                # The bounded poll also notices a CLI starting the server.
+                self.retry.wait(WAKE_LOOK_SECONDS)
+        finally:
+            with door.busy_lock:
+                door.sleeping_streams.discard(self.retry)

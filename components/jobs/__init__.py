@@ -10,6 +10,6 @@ notices, its check-ins). The shell starts jobs; jobs know nothing of it.
 from settings import Setting
 
 SETTINGS = (
-    Setting("max_jobs", "Limits", "Running jobs before another one asks", 10,
-            "int"),
+    Setting("max_jobs", "Limits", "Running jobs before another one asks", 0,
+            "int", minimum=0, unset_means="unlimited"),
 )

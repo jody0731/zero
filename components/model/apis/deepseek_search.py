@@ -2,7 +2,9 @@
 
 import re
 
+from components.model.apis.credentials import utility_api_key
 from components.model.apis.search import (
+    SearchError,
     SearchResponse,
     Source,
     bearer,
@@ -33,8 +35,7 @@ def site_name(name):
 def search(service, query, count, seconds, transport, check):
     body = {"query": query, "count": count}
     answer = post_json(
-        service.url, body, bearer(service.key), seconds, transport, check,
-        key=service.key,
+        service.url, body, bearer(utility_api_key(service, SearchError)), seconds, transport, check,
     )
     sources = [
         Source(

@@ -1,31 +1,29 @@
-"""Permissions component manifest: modes, grants, hand-offs, and approvers."""
+"""Permissions component manifest: modes, grants, and approvers."""
 
 from dataclasses import replace
 
 import paths
-from core.components import ComponentManifest
+from core.components import ComponentManifest, Diagnostic
 from components.permissions import SETTINGS
 from components.permissions.approval import (
     READ_ONLY,
-    DefaultApproval,
-    PermissionAsks,
+    WORKSPACE_ONLY,
+    AskApproval,
     Refuse,
-    UserApproval,
     ask_user,
 )
-from components.permissions.asks import Asks, AskWhen
+from components.permissions.asks import Asks
 from components.permissions.consent import Consent
 from components.permissions.grants import GrantCheck, read_saved
-from components.permissions.handoffs import HandoffApproval
 from components.permissions.modes import (
-    EVERY_CALL,
-    JUDGED,
-    MODES,
-    UNSANDBOXED,
+    NETWORKS,
     answers_line,
     canonical,
+    canonical_network,
     mode_rows,
-    raised,
+    network_line,
+    network_rows,
+    mode_spec,
 )
 from components.permissions.service import PermissionsService
 
@@ -39,80 +37,69 @@ def _validate_mode(value):
 
 
 def _settings():
+    overrides = {"mode": {"validate": _validate_mode}, "network": {"choices": NETWORKS}}
     return tuple(
-        replace(setting, validate=_validate_mode)
-        if setting.name == "mode"
-        else setting
+        replace(setting, **overrides[setting.name]) if setting.name in overrides else setting
         for setting in SETTINGS
     )
 
 
 def _unattended_check(build):
-    checks = build.state.get("unattended_checks", ())
+    unattended = bool(build.options.get("unattended"))
 
     def check(turn):
-        return any(predicate(turn) for predicate in checks)
+        return unattended
 
     return check
 
 
 def _prepare_session(build):
     mode = canonical(build.mode)
-    if build.runs_as and build.runs_as != build.mode:
-        runs_as = canonical(build.runs_as)
-    elif build.options.get("unattended"):
-        runs_as = raised(mode)
+    unattended = build.options.get("unattended", False)
+    confinement = build.options.get("confinement")
+    if confinement is None:
+        runs_as = mode
     else:
-        runs_as = canonical(build.runs_as or mode)
-    build.mode = mode
+        modes_by_confinement = {"read-only": "readOnly", "workspace-only": "workspace"}
+        if not isinstance(confinement, str) or confinement not in modes_by_confinement:
+            raise ValueError(f"Unknown offline confinement {confinement!r}.")
+        runs_as = modes_by_confinement[confinement]
+    network = canonical_network(build.network)
+    if confinement is not None and network != "off":
+        raise ValueError("A confined session requires network off.")
     build.runs_as = runs_as
-    spec = MODES[mode]
-    runs_as_spec = MODES[runs_as]
-    build.state["mode_spec"] = spec
-    build.state["runs_as_spec"] = runs_as_spec
-    build.state["judged"] = runs_as in JUDGED
-    build.state["unsandboxed"] = mode in UNSANDBOXED
-    build.state["answers_line"] = answers_line(mode, runs_as)
-    build.settings["mode"] = mode
+    unattended = unattended or confinement is not None
+    build.state["runs_as_spec"] = mode_spec(runs_as, unattended=unattended)
+    build.state["network"] = network
+    build.state["answers_line"] = lambda: answers_line(
+        mode, runs_as, unattended=unattended,
+    )
+    build.state["network_line"] = lambda: network_line(network)
+    build.settings.update(mode=mode, network=network)
+    build.tool_context.update(mode=runs_as, network=network)
     if runs_as != mode:
         build.settings["runs_as"] = runs_as
-    build.tool_context["retry_no_changes"] = runs_as == "auto+"
 
 
 def _session_hooks(build):
     spec = build.state["runs_as_spec"]
     unattended = _unattended_check(build)
-    hooks = [HandoffApproval(unattended, enabled=build.runs_as == "default")]
-    if "saved_permissions" in build.options:
-        saved = build.options["saved_permissions"]
-    elif build.options.get("on_a_server"):
-        saved = paths.permissions_file()
-    else:
-        saved = None
-    # The permissions memory runs before RepeatGuard, which lets granted calls run.
-    if spec.decides in ("user", "judge", EVERY_CALL):
-        hooks.append(GrantCheck(saved, judged=build.runs_as in JUDGED))
-    if spec.asks:
-        hooks.append(Asks())
-    ask_when = build.options.get("ask_when")
-    if ask_when is not None and spec.decides is not None:
-        hooks.append(AskWhen(ask_when))
-    ask = build.ask
+    build.tool_context["unattended"] = unattended
+    asks = Asks(every_mode=not spec.asks, tool_context=build.tool_context)
+    refusal = READ_ONLY if build.runs_as == "readOnly" else WORKSPACE_ONLY
+    if build.options.get("confinement") is not None:
+        return [asks, Refuse(refusal)]
+    hooks = [asks]
     if spec.decides == "nobody":
-        hooks.append(Refuse(READ_ONLY))
-    elif spec.decides == "user":
-        user = UserApproval(ask) if ask is not None else Refuse()
-        judge_hook = build.state.get("judge_approval")
-        if judge_hook is not None:
-            hooks.append(DefaultApproval(user, judge_hook, unattended))
-        else:
-            hooks.append(user)
-    elif spec.decides in ("judge", EVERY_CALL):
-        if spec.decides == EVERY_CALL:
-            hooks.append(PermissionAsks())
+        hooks.append(Refuse(refusal))
     else:
-        hooks.append(Asks(every_mode=True))
-        hooks.append(UserApproval(ask) if ask is not None else Refuse())
+        if spec.decides == "user":
+            saved = build.options.get("saved_permissions")
+            if "saved_permissions" not in build.options and build.options.get("on_a_server"):
+                saved = paths.permissions_file()
+            # RepeatGuard can look up a grant when an otherwise allowed call repeats.
+            hooks.append(GrantCheck(saved, unattended))
+        hooks.append(AskApproval(build.ask, unattended))
     return hooks
 
 
@@ -143,14 +130,13 @@ def _service(build):
 def _doctor(workspace=None):
     notes = []
     read_saved(paths.permissions_file(), notes=notes)
-    return [("!", note) for note in notes]
+    return [Diagnostic("home", "note", note, "review_permissions") for note in notes]
 
 
 MANIFEST = ComponentManifest(
     name="permissions",
     order=10,
     settings=_settings(),
-    system_sources=("modes.py",),
     prepare_session=_prepare_session,
     session_hooks=_session_hooks,
     after_session=_after_session,

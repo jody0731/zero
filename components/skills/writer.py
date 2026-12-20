@@ -28,7 +28,7 @@ import yaml
 import paths
 from components.skills.found import (
     DESCRIPTION_CHARS, FILES_LISTED, MOST_FILE_BYTES, NAME_CHARS, NAME_FORM,
-    SKILL_FILE, SkillProblem, parsed, read_file,
+    SKILL_FILE, SkillProblem, parsed,
 )
 
 # The frontmatter fields a write sets; a skill written over keeps its others
@@ -129,10 +129,10 @@ def put_back(own, name):
             shutil.rmtree(entry.path, ignore_errors=True)
 
 
-def write_file(path, text):
+def write_file(building, relative, text):
     """One file of the skill, whole; a script (a #! line) runnable."""
     mode = 0o755 if text.startswith("#!") else 0o644
-    paths.write_whole(path, text, mode=mode)
+    paths.write_whole_inside(building, relative, text, mode=mode)
 
 
 def write(own, name, description, instructions, files=None,
@@ -147,46 +147,42 @@ def write(own, name, description, instructions, files=None,
         raise NotWritten(f"{folder} is a link to {os.path.realpath(folder)}, "
                          "a skill kept there; it is changed where it is kept")
     own.mkdir(mode=0o700, parents=True, exist_ok=True)
-    put_back(own, name)
-    replaced = folder.is_dir()
-    kept_fields = {}
-    if replaced:
+    with paths.changing(folder):
+        put_back(own, name)
+        replaced = folder.is_dir()
+        building = own / (BUILDING.format(name=name) + secrets.token_hex(4))
         try:
-            kept_fields, _ = parsed(read_file(folder / SKILL_FILE))
-        except SkillProblem:
+            if replaced:
+                shutil.copytree(folder, building, symlinks=True)
+            else:
+                building.mkdir(mode=0o755)
             kept_fields = {}
-    text = skill_text(name, description, instructions, compatibility,
-                      kept_fields)
-    building = Path(os.path.join(
-        own, BUILDING.format(name=name) + secrets.token_hex(4)))
-    try:
-        if replaced:
-            shutil.copytree(folder, building, symlinks=True)
-        else:
-            building.mkdir(mode=0o755)
-        for relative, content in files.items():
-            target = building / relative
-            if content is None:
-                if target.is_dir() and not target.is_symlink():
-                    shutil.rmtree(target)
+            if replaced:
+                try:
+                    raw, truncated = paths.read_bounded_inside(building, SKILL_FILE, MOST_FILE_BYTES)
+                    if not truncated:
+                        kept_fields, _ = parsed(raw.decode("utf-8"))
+                except (OSError, UnicodeDecodeError, SkillProblem):
+                    pass
+            text = skill_text(name, description, instructions, compatibility, kept_fields)
+            for relative, content in files.items():
+                if content is None:
+                    try:
+                        paths.remove_inside(building, relative)
+                    except FileNotFoundError:
+                        pass
                 else:
-                    target.unlink(missing_ok=True)
-                continue
-            target.parent.mkdir(parents=True, exist_ok=True)
-            # A link copied from the old skill is replaced, never written
-            # through to wherever it points
-            if target.is_symlink():
-                target.unlink()
-            write_file(target, content)
-        write_file(building / SKILL_FILE, text)
-        if replaced:
-            aside = own / (ASIDE.format(name=name) + secrets.token_hex(4))
-            os.rename(folder, aside)
-            os.rename(building, folder)
-            shutil.rmtree(aside, ignore_errors=True)
-        else:
-            os.rename(building, folder)
-    except BaseException:
-        shutil.rmtree(building, ignore_errors=True)
-        raise
+                    write_file(building, relative, content)
+            write_file(building, SKILL_FILE, text)
+            if replaced:
+                aside = own / (ASIDE.format(name=name) + secrets.token_hex(4))
+                os.rename(folder, aside)
+                os.rename(building, folder)
+                shutil.rmtree(aside, ignore_errors=True)
+            else:
+                os.rename(building, folder)
+        except ValueError as error:
+            raise NotWritten(str(error)) from error
+        finally:
+            shutil.rmtree(building, ignore_errors=True)
     return folder, replaced

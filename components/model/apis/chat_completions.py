@@ -12,18 +12,11 @@ show it send `reasoning_content` (llama-server, DeepSeek) or `reasoning`
 """
 
 from collections.abc import Mapping
-import re
-from threading import Lock
-from time import monotonic
-
-import httpx2
-from openai import OpenAI, Stream
-from openai.types.chat import ChatCompletion, ChatCompletionChunk
 
 from core import entries
 from core.llm import CutShort, tool_batches
 from core.replay import tool_output
-from components.model import MODALITIES, normalize_modalities_list
+from components.model.apis.transport import client as http_client
 from components.model.apis.conversation import (
     project_entries, provider_items, reasoning,
 )
@@ -34,10 +27,7 @@ from components.model.apis.multimodal import (
     prepare_with_native_count,
     read_base64,
 )
-from components.model.limits import (
-    TokenLimits, endpoint, model_id, smaller, token_count,
-)
-from components.model.usage import extract_detail_modality_tokens
+from components.model.usage import extract_detail_modality_tokens, optional_token_count
 
 # Its name in a server's entry (the line `api`), and in words
 NAME = "chat_completions"
@@ -48,23 +38,10 @@ TITLE = "the Chat Completions API"
 # (response_format json_schema) and JSON mode (response_format json_object);
 # and one field of llama.cpp's own, prompt progress (return_progress), sent
 # only to a model measured to honour it
-FEATURES = ("thinking_off", "thinking_on", "strict_json", "json_mode",
+FEATURES = ("strict_json", "json_mode",
             "prefill_progress")
 MIN_OUTPUT_TOKENS = 1
 RETRY_V1_PREFIX = True
-TOTAL_FIELDS = (
-    "max_model_len", "context_length", "max_context_length", "context_window",
-)
-SHOW_SECONDS = 3
-SHOW_FRESH_SECONDS = 60
-NO_KEY = "none"
-_NUM_CTX_RE = re.compile(r"(?m)^\s*num_ctx\s+(\d+)\s*$")
-_MISSING_MODEL_RE = re.compile(r"\bmodel\b.*\bnot\s+found\b", re.IGNORECASE)
-_show_lock = Lock()
-_show_cache = {}
-_no_show_endpoints = set()
-# ZERO's thinking efforts as the API's reasoning_effort
-EFFORTS = {"off": "none", "low": "low", "high": "high", "max": "max"}
 # The API's finish reasons, in ZERO's words (core/llm.py, Draft); any other
 # is a reply that didn't complete
 FINISHED = {
@@ -78,213 +55,12 @@ FINISHED = {
 
 def make_client(url, key, timeout):
     """Create an OpenAI SDK client with retries disabled."""
-    return OpenAI(base_url=url, api_key=key, timeout=timeout, max_retries=0)
+    from openai import OpenAI
 
-
-def _modality_map(items, *, file_as_pdf=False):
-    """Map an exhaustive list of modality tokens to tri-state bool dict."""
-    if not isinstance(items, (list, tuple)):
-        return None
-    mapped = []
-    for item in items:
-        if not isinstance(item, str):
-            continue
-        token = item.strip().lower()
-        if file_as_pdf and token == "file":
-            token = "pdf"
-        mapped.append(token)
-    known = set(normalize_modalities_list(mapped))
-    if not known:
-        return None
-    return {name: (name in known) for name in MODALITIES}
-
-
-def _model_capabilities(data):
-    """Extract passive capabilities from OpenRouter-style /v1/models metadata."""
-    caps = {}
-    arch = data.get("architecture")
-    if isinstance(arch, dict):
-        in_map = _modality_map(arch.get("input_modalities"), file_as_pdf=True)
-        out_map = _modality_map(arch.get("output_modalities"), file_as_pdf=False)
-        modality = arch.get("modality")
-        if isinstance(modality, str) and "->" in modality:
-            left, _, right = modality.partition("->")
-            if in_map is None:
-                in_map = _modality_map(left.split("+"), file_as_pdf=True)
-            if out_map is None:
-                out_map = _modality_map(right.split("+"), file_as_pdf=False)
-        if in_map is not None:
-            caps["input"] = in_map
-        if out_map is not None:
-            caps["output"] = out_map
-    params = data.get("supported_parameters")
-    if isinstance(params, list) and params:
-        names = {p.strip().lower() for p in params if isinstance(p, str)}
-        if names:
-            caps["tool_calling"] = "tools" in names
-            if "reasoning" in names or "include_reasoning" in names:
-                caps["reasoning"] = True
-    reasoning_meta = data.get("reasoning")
-    if isinstance(reasoning_meta, dict) and isinstance(
-        reasoning_meta.get("supported"), bool,
-    ):
-        caps["reasoning"] = reasoning_meta["supported"]
-    return caps
-
-
-def list_models(url, key, timeout):
-    """List OpenAI-compatible models with normalized token limits and metadata."""
-    with make_client(url, key, timeout) as client:
-        items = client.models.list().data
-    found = []
-    for item in items:
-        if not model_id(item.id):
-            continue
-        data = item.model_dump()
-        window, loads_window = runtime_context_window(data)
-        window = token_count(window)
-        if not loads_window:
-            window = next((count for name in TOTAL_FIELDS
-                           if (count := token_count(data.get(name)))), None)
-        limits = TokenLimits.read({**data, "context_window": window})
-        row = {"id": item.id, "context_window": window, **limits.as_dict()}
-        reasoning_meta = data.get("reasoning")
-        if isinstance(reasoning_meta, dict):
-            row["reasoning"] = reasoning_meta
-        if caps := _model_capabilities(data):
-            row["capabilities"] = caps
-        if loads_window:
-            row["context_reported_on_load"] = True
-        found.append(row)
-    return found
-
-
-def clear_show_cache():
-    """Clear lazy Ollama /api/show caches and negative-404 memoization."""
-    with _show_lock:
-        _show_cache.clear()
-        _no_show_endpoints.clear()
-
-
-def parse_ollama_show(payload):
-    """Extract context window and capabilities from Ollama POST /api/show JSON."""
-    if not isinstance(payload, dict):
-        return {}
-    num_ctx = None
-    parameters = payload.get("parameters")
-    if isinstance(parameters, str):
-        match = _NUM_CTX_RE.search(parameters)
-        if match:
-            num_ctx = token_count(int(match.group(1)))
-    info_ctx = None
-    model_info = payload.get("model_info")
-    if isinstance(model_info, dict):
-        lengths = [
-            count for key, value in model_info.items()
-            if isinstance(key, str)
-            and (key == "context_length" or key.endswith(".context_length"))
-            and (count := token_count(value)) is not None
-        ]
-        if lengths:
-            info_ctx = min(lengths)
-    window = smaller(num_ctx, info_ctx)
-    found = {}
-    if window is not None:
-        found["context_window"] = window
-    raw_caps = payload.get("capabilities")
-    if isinstance(raw_caps, list):
-        names = {
-            item.strip().lower() for item in raw_caps
-            if isinstance(item, str) and item.strip()
-        }
-        if names:
-            can_complete = "completion" in names
-            caps = {
-                "input": {
-                    "text": can_complete or "vision" in names,
-                    "image": "vision" in names,
-                    "audio": "audio" in names,
-                    "video": False,
-                    "pdf": False,
-                },
-                "output": {
-                    "text": can_complete,
-                    "image": False,
-                    "audio": False,
-                    "video": False,
-                    "pdf": False,
-                },
-                "tool_calling": "tools" in names,
-                "reasoning": "thinking" in names,
-            }
-            found["capabilities"] = caps
-            found["reasoning"] = "thinking" in names
-    return found
-
-
-def _is_ollama_missing_model(reply):
-    """True when a 404 came from Ollama's /api/show for an unknown model."""
-    try:
-        data = reply.json()
-    except ValueError:
-        return False
-    if not isinstance(data, dict):
-        return False
-    message = data.get("error")
-    return isinstance(message, str) and bool(_MISSING_MODEL_RE.search(message))
-
-
-def show_model(url, model, key=None, timeout=SHOW_SECONDS, *, transport=None,
-               cached=True):
-    """Lazily query Ollama POST /api/show for one selected model.
-
-    Caches positive results per (endpoint, model) and memoizes 404/405
-    responses (endpoint-wide for unsupported routes, per-model for missing
-    Ollama models). Never called inside list_models.
-    """
-    if not model_id(model):
-        return None
-    address = endpoint(url)
-    cache_key = (address, model)
-    with _show_lock:
-        if cached and address in _no_show_endpoints:
-            return None
-        if cached and cache_key in _show_cache:
-            fetched_at, value = _show_cache[cache_key]
-            if monotonic() - fetched_at < SHOW_FRESH_SECONDS:
-                return value
-    root = address.removesuffix("/v1")
-    headers = (
-        {"Authorization": f"Bearer {key}"}
-        if isinstance(key, str) and key and key != NO_KEY else {}
+    return OpenAI(
+        base_url=url, api_key=key, timeout=timeout, max_retries=0,
+        http_client=http_client(url, timeout=timeout),
     )
-    try:
-        with httpx2.Client(
-            timeout=timeout, transport=transport, follow_redirects=False,
-        ) as http:
-            reply = http.post(
-                f"{root}/api/show", json={"model": model}, headers=headers,
-            )
-    except httpx2.HTTPError:
-        return None
-    if reply.status_code in (404, 405):
-        with _show_lock:
-            if reply.status_code == 404 and _is_ollama_missing_model(reply):
-                _show_cache[cache_key] = (monotonic(), None)
-            else:
-                _no_show_endpoints.add(address)
-        return None
-    if not reply.is_success:
-        return None
-    try:
-        payload = reply.json()
-    except ValueError:
-        return None
-    parsed = parse_ollama_show(payload)
-    result = parsed or None
-    with _show_lock:
-        _show_cache[cache_key] = (monotonic(), result)
-    return result
 
 
 def assistant_message(entry, calls, route, content):
@@ -435,6 +211,13 @@ def _build_messages(conversation, projections, plan, *, route=None):
             found.append({"role": "user", "content": followup_parts})
         attached = False
         for role, text in passages:
+            if role == "system_instruction":
+                if found and found[0]["role"] == "system":
+                    existing = found[0]["content"]
+                    found[0]["content"] = f"{existing}\n\n{text}" if existing else text
+                else:
+                    found.insert(0, {"role": "system", "content": text})
+                continue
             if role == "system" and found:
                 role = "user"
                 if not any(entries.has(entry, trait) for trait in (
@@ -488,14 +271,14 @@ def _request_fields(model, wire_messages, *, tools=None, tool_choice=None,
         fields["tools"] = tools
         if tool_choice is not None:
             fields["tool_choice"] = tool_choice
-    if effort is not None and thinking_field == "reasoning":
-        fields["reasoning"] = {"effort": EFFORTS.get(effort, effort)}
+    if effort not in (None, "default") and thinking_field == "reasoning":
+        fields["reasoning"] = {"effort": effort}
     elif effort == "off" and thinking_field == "thinking":
         fields["thinking"] = {"type": "disabled"}
     elif effort == "off" and thinking_field == "enable_thinking":
         fields["enable_thinking"] = False
-    elif effort is not None:
-        fields["reasoning_effort"] = EFFORTS.get(effort, effort)
+    elif effort not in (None, "default"):
+        fields["reasoning_effort"] = effort
     if json_schema is not None:
         fields["response_format"] = {
             "type": "json_schema",
@@ -567,10 +350,12 @@ def request(model, conversation, *, tools=None, tool_choice=None, effort=None,
     ).body
 
 
-def request_options(server, *, encrypted=False, zero_temperature=False):
+def request_options(server, *, encrypted=False, zero_temperature=False, cache_session_id=None):
     """Adapter request kwargs implied by a server's declared capabilities."""
     options = {}
-    if server is not None and server.chat_thinking_field:
+    if server is not None and (
+        server.chat_thinking_field == "reasoning" or server.thinking_toggle
+    ):
         options["thinking_field"] = server.chat_thinking_field
     if zero_temperature and (server is None or server.accepts_zero_temperature):
         options["temperature"] = 0
@@ -590,21 +375,17 @@ def open_stream(client, model, messages, **standard):
         else request(model, messages, **standard)
     )
     body.update(body.pop("extra_body", {}))
+    return stream_completion(client, body)
+
+
+def stream_completion(client, body):
+    from openai import Stream
+    from openai.types.chat import ChatCompletion, ChatCompletionChunk
+
     return client.post(
         "/chat/completions", body=body, cast_to=ChatCompletion,
         stream=True, stream_cls=Stream[ChatCompletionChunk],
     )
-
-
-def runtime_context_window(data):
-    """The effective window and whether loading can reveal it."""
-    meta = data.get("meta")
-    window = meta.get("n_ctx") if isinstance(meta, dict) else None
-    if type(window) is int and window > 0:
-        return window, True
-    # The router can list the model's trained length before it is loaded.
-    # That value can exceed the instance's configured window.
-    return None, data.get("owned_by") == "llamacpp"
 
 
 def alive(chunk):
@@ -653,7 +434,7 @@ def _fold_content_blocks(draft, blocks):
             text = part.get("text")
             if isinstance(text, str):
                 if text:
-                    draft.content += text
+                    draft.add_content(text)
                     heard = True
             elif text is not None:
                 _record_unrecognized(draft, part)
@@ -664,18 +445,18 @@ def _fold_content_blocks(draft, blocks):
                     if (isinstance(sub, Mapping) and sub.get("type") == "text"
                             and isinstance(sub.get("text"), str)):
                         if sub["text"]:
-                            draft.reasoning += sub["text"]
+                            draft.add_reasoning(sub["text"])
                             heard = True
                     else:
                         _record_unrecognized(draft, part)
                         break
             elif isinstance(thinking, str):
                 if thinking:
-                    draft.reasoning += thinking
+                    draft.add_reasoning(thinking)
                     heard = True
             elif isinstance(part.get("text"), str):
                 if part["text"]:
-                    draft.reasoning += part["text"]
+                    draft.add_reasoning(part["text"])
                     heard = True
             else:
                 _record_unrecognized(draft, part)
@@ -685,7 +466,7 @@ def _fold_content_blocks(draft, blocks):
                 text = part.get("reasoning")
             if isinstance(text, str):
                 if text:
-                    draft.reasoning += text
+                    draft.add_reasoning(text)
                     heard = True
             else:
                 _record_unrecognized(draft, part)
@@ -773,10 +554,11 @@ def fold(draft, chunk):
     heard = False
     usage = getattr(chunk, "usage", None)
     if usage is not None:
+        draft.reported_cost = getattr(usage, "cost", None)
         details = getattr(usage, "prompt_tokens_details", None)
-        cached = getattr(details, "cached_tokens", None) or 0
-        draft.tokens = (usage.prompt_tokens, cached,
-                        usage.completion_tokens or 0)
+        cached = optional_token_count(details, "cached_tokens")
+        draft.set_usage(getattr(usage, "prompt_tokens", None), cached,
+                        getattr(usage, "completion_tokens", None))
         by_modality = extract_detail_modality_tokens(
             usage, "prompt_tokens_details",
         )
@@ -788,7 +570,7 @@ def fold(draft, chunk):
         if delta is not None:
             if isinstance(delta.content, str):
                 if delta.content:
-                    draft.content += delta.content
+                    draft.add_content(delta.content)
                     heard = True
             elif isinstance(delta.content, list):
                 if _fold_content_blocks(draft, delta.content):
@@ -798,7 +580,7 @@ def fold(draft, chunk):
             extra = delta.model_extra or {}
             reasoning = extra.get("reasoning_content") or extra.get("reasoning")
             if reasoning:
-                draft.reasoning += reasoning
+                draft.add_reasoning(reasoning)
                 heard = True
             details = extra.get("reasoning_details")
             if isinstance(details, list) and details:

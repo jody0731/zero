@@ -1,19 +1,67 @@
 """The CLI's pieces: the transcript (who said what, each command a fold),
 the message box, and the plain blocks the views are made of."""
 
+from rich.cells import cell_len
+from rich.text import Text
 from textual.binding import Binding
 from textual.content import Content
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.message import Message
 from textual.widgets import Collapsible, Markdown, Static, TextArea
 
-from apps.tui import clipboard, keybindings
-from client import render
+from apps.tui import keybindings
+from operating_system import clipboard
+from client import render, session_list
 from client.connection import NotRunning, ProtocolError
 from client.render import duration, outcome_of, who
+from client.session_state import extend_draft
 
 
 ERRORS = (OSError, NotRunning, ProtocolError, LookupError)
+
+
+def attention_line(sessions, current, width, key, home=None):
+    """Fit the next waiting sessions and the actual switch key above the composer."""
+    rows = session_list.needs_you(sessions, current)
+    if not rows:
+        return ""
+    full, brief = [], []
+    for row in rows[:3]:
+        title = " ".join(session_list.session_title(row).splitlines())
+        place = session_list.short_path(row["workspace"], 24, home)
+        waiting = row.get("ask") is not None
+        name = ("? " if waiting else "● ") + title
+        brief.append(name)
+        full.append(f"{name} ({place}) " + ("waits for you" if waiting else "has news"))
+
+    for parts in (full, brief, brief[:2], brief[:1]):
+        more = len(rows) - len(parts)
+        suffix = (f"   +{more} more" if more else "") + "   " + key
+        text = Text("   ".join(parts))
+        if text.cell_len + len(suffix) <= width:
+            break
+    text.truncate(max(0, width - len(suffix)), overflow="ellipsis")
+    return text.plain + suffix
+
+
+def shortcut_rows(width, *actions):
+    """Keep the key and its action together, with a cell of padding on each side."""
+    room = width - 2
+    row = " · ".join(actions)
+    if cell_len(row) <= room:
+        return row
+    # Balance two rows before packing the smallest terminals more tightly.
+    middle = (len(actions) + 1) // 2
+    first, last = " · ".join(actions[:middle]), " · ".join(actions[middle:])
+    if max(cell_len(first), cell_len(last)) <= room:
+        return first + "\n" + last
+    lines = []
+    for action in actions:
+        if lines and cell_len(lines[-1]) + cell_len(action) + 3 <= room:
+            lines[-1] += " · " + action
+        else:
+            lines.append(action)
+    return "\n".join(lines)
 
 
 class Plain(Static):
@@ -23,6 +71,43 @@ class Plain(Static):
 
     def __init__(self, content="", **options):
         super().__init__(content, markup=False, **options)
+
+    def update(self, content="", *, layout=True):
+        # Content equality ignores styling. A tab, hover or status can move
+        # without changing one character or needing another layout pass.
+        before = self.content
+        if before != content:
+            super().update(content, layout=layout)
+        elif getattr(before, "spans", None) != getattr(content, "spans", None):
+            super().update(content, layout=False)
+
+
+class ModelRetry(Collapsible):
+    """A single expandable report for the attempts of one request."""
+
+    def __init__(self, fields, failure):
+        self.step = fields["step"]
+        self.server = failure["server"]
+        self.server_title = failure.get("server_title") or self.server
+        self.reports = []
+        self.details = Plain()
+        super().__init__(self.details)
+        self.add_attempt(fields, failure)
+
+    def add_attempt(self, fields, failure):
+        self.attempt = fields["retry"]
+        self.reports.append(render.model_failure_details(failure))
+        self.details.update("\n\n".join(self.reports))
+        count = f" · {self.attempt}" if self.attempt > 1 else ""
+        self.title = f"Retrying {self.server_title}…{count}"
+
+    def finish(self, answer=None):
+        recovered = (answer and answer.get("step") == self.step
+                     and answer.get("retries") == self.attempt
+                     and (not answer.get("fallback") or answer["fallback"].partition("/")[0] == self.server))
+        count = "1 retry" if self.attempt == 1 else f"{self.attempt} retries"
+        self.title = ("Recovered · " if recovered else "") + f"{self.server_title} · {count}"
+        self.add_class("past-retry")
 
 
 class ModelFailureView(Vertical):
@@ -39,9 +124,7 @@ class ModelFailureView(Vertical):
     def compose(self):
         yield Plain(render.model_failure_heading(self.failure), classes="note failed")
         action = self.failure["next_action"]
-        if action == "retry":
-            yield Plain("Retrying model request…")
-        elif action == "fallback":
+        if action == "fallback":
             yield Plain(f"Using fallback · {self.failure['fallback']}")
         yield Collapsible(Plain(render.model_failure_details(self.failure)),
                           title="Details")
@@ -70,17 +153,21 @@ class Fold(Static):
         """The call's tool record: its outcome, from the data beside its
         text (client/render.py's outcome_of)."""
         ok, code, seconds, lines = outcome_of(record)
-        ran = render.entries.field(record, "ran")
+        closed = render.entries.field(record, "closed")
         took = f" {seconds}" if seconds else ""
-        if ok:
+        if closed == "unknown":
+            mark = "✗ Outcome unknown"
+        elif closed == "not_started":
+            mark = "✗ Not run"
+        elif ok:
             mark = f"✓{took}"
-        elif not ran:
-            mark = "✗ not run"
+        elif render.entries.field(record, "denied"):
+            mark = "✗ Declined"
         elif code is None:
             mark = f"✗{took}"
         else:
             mark = f"✗ exit {code}{took}"
-        self.mark = (mark, "$text-success" if ok else "$text-error")
+        self.mark = (mark, "$text-muted" if ok else "$error")
         self.set_class(not ok, "failed")
         self.remove_class("waiting")
         self.lines = lines
@@ -95,11 +182,14 @@ class Fold(Static):
         """The command's first line, cut to `room` cells."""
         first = self.command.strip().splitlines()[0] if self.command.strip() else ""
         more = first != self.command.strip()
-        if len(first) > room or more:
-            first = first[: max(1, room - 2)].rstrip() + " …"
+        if cell_len(first) > room or more:
+            text = Text(first)
+            text.truncate(max(1, room - 2))
+            first = text.plain.rstrip() + " …"
         return first
 
     def draw(self):
+        self.set_class(self.open, "expanded")
         count = len(self.lines)
         tail = f"  {self.mark[0]}"
         if count and not self.open:
@@ -107,8 +197,8 @@ class Fold(Static):
         width = self.content_size.width or 80
         title = self.title(width - 2 - len(tail))
         foldable = bool(self.lines) or title != self.command.strip()
-        parts = [("▾ " if self.open else "▸ ", "dim") if foldable else "  ",
-                 (title, "bold"), "  ", self.mark]
+        parts = [("− " if self.open else "+ ", "dim") if foldable else "  ",
+                 (title, "bold" if self.open else ""), "  ", self.mark]
         if count and not self.open:
             parts.append((f"  {count} line{'' if count == 1 else 's'}", "dim"))
         if self.open:
@@ -169,6 +259,9 @@ class Transcript(VerticalScroll):
         # The reply streaming in: its message, its Markdown and the text
         # it shows, until the next record takes its place
         self.drafting = None
+        self.current_draft = {}
+        self.live_summary = None
+        self.retry = None
         # Where the user is: following the end, or held where they
         # scrolled to. Textual's anchor let go of a held place whenever the
         # content shrank for a moment (a Markdown update mounts its
@@ -184,6 +277,8 @@ class Transcript(VerticalScroll):
 
     def toggle_folds(self):
         self.folds_open = not self.folds_open
+        self.set_class(self.folds_open, "show-activity")
+        self.draw_summary()
         for fold in self.query(Fold):
             fold.open = self.folds_open
             fold.draw()
@@ -233,7 +328,12 @@ class Transcript(VerticalScroll):
         self.scroll_end(animate=False, immediate=True)
 
     def on_resize(self):
-        self.stick()
+        self.call_after_refresh(self.stick)
+
+    def watch_virtual_size(self):
+        # A new scrollbar can rewrap Markdown after the first layout pass.
+        if self.is_mounted and self.following and not self.scrolling:
+            self.call_after_refresh(self.stick)
 
     def clear(self):
         self.following, self.held = True, 0.0
@@ -245,6 +345,9 @@ class Transcript(VerticalScroll):
         self.shown = set()
         self.echoes = {}
         self.drafting = None
+        self.current_draft = {}
+        self.live_summary = None
+        self.retry = None
 
     def blocks(self, record, source):
         """The widgets a record adds; a tool or ask record changes its call's
@@ -255,7 +358,30 @@ class Transcript(VerticalScroll):
         if record.get("audience") == "model":
             self.restarts += fields.get("kind") == "restarted"
             return []
-        if failure := entries.model_failure(record):
+        if kind in ("sessions/history", "sessions/history_end"):
+            line = fields.get("text")
+            return [Plain(line, classes="run-event")] if line else []
+        if kind == "sessions/turn_end":
+            for child in entries.children_of(record):
+                if child.get("type") == "tools/result" and child.get("origin") == "tool":
+                    result = {"entry": child}
+                    if (block := self.calls.get(entries.tool_call_id(result))) is not None:
+                        block.finish(result)
+            self.calls.clear()
+        failure = entries.model_failure(record)
+        if self.retry is not None and (
+            failure or entries.is_turn_start(record) or kind in ("chat/assistant_reply", "sessions/turn_end")
+        ):
+            if (kind == "sessions/retry" and failure and failure["server"] == self.retry.server
+                    and fields["step"] == self.retry.step and fields["retry"] == self.retry.attempt + 1):
+                self.retry.add_attempt(fields, failure)
+                return []
+            self.retry.finish(fields if kind == "chat/assistant_reply" else None)
+            self.retry = None
+        if failure:
+            if kind == "sessions/retry":
+                self.retry = ModelRetry(fields, failure)
+                return [self.retry]
             return [ModelFailureView(failure)]
         if entries.is_turn_input(record) or kind == "sessions/answer":
             if entries.is_turn_input(record) and not fields.get("steer"):
@@ -265,36 +391,42 @@ class Transcript(VerticalScroll):
                 sender = (entries.interaction(record) or {}).get("sender_session")
                 text = f"{record['sender_name']} · {first}" if sender else first
                 return [Plain(f"◈ {text}", classes="note")]
+            if kind == "sessions/answer" and fields.get("kind") != "question":
+                # A decline with new instructions has a separate steer with the same inbox.
+                return []
             inbox = fields.get("inbox")
             if inbox is not None and inbox in self.shown:
                 return []
             self.shown.add(inbox)
+            speaker = render.speaker_of(record)
+            external = speaker is not None and speaker[0] != "user"
+            if speaker is None and fields.get("source") == "mcp":
+                external = True
             if entries.is_continue(record):
-                return [yours("/continue")]
-            text = entries.message_text(record)
+                text = "/continue"
+            else:
+                text = entries.message_text(record)
             attached = render.attachment_lines(record)
             if entries.interaction(record):
                 label = render.interaction_label(record)
                 if fields.get("question_text"):
                     label += " · " + fields["question_text"]
-                mark = None if label == "You" else label
-                blocks = [yours(text or "[attachment]", mark)] if (
-                    text or attached
-                ) else []
-                blocks.extend(
-                    Plain(f"  📎 {line}", classes="note attachment")
-                    for line in attached
-                )
-                return blocks
-            label = who(fields.get("source"), source)
-            marks = [] if label == "you" else [label]
-            if fields.get("steer") and entries.is_turn_input(record):
-                marks.append("steer")
+                if not external and label in ("You", "User"):
+                    label = None
+            else:
+                name = speaker[1] if speaker else who(fields.get("source"), source)
+                marks = [name] if external or name not in ("you", "User") else []
+                if fields.get("steer") and entries.is_turn_input(record):
+                    marks.append("steer")
+                label = " · ".join(marks) or None
             head = text or (
                 f"{len(attached)} attachment{'s' if len(attached) != 1 else ''}"
                 if attached else ""
             )
-            blocks = [yours(head, " · ".join(marks) or None)]
+            blocks = []
+            if head:
+                blocks.append(message("◇", UserWords(head, label), "external")
+                              if external else yours(head, label))
             blocks.extend(
                 Plain(f"  📎 {line}", classes="note attachment")
                 for line in attached
@@ -303,6 +435,8 @@ class Transcript(VerticalScroll):
         if kind == "chat/assistant_reply":
             content = entries.assistant_text(record)
             made = []
+            if summary := entries.assistant_reasoning(record):
+                made.append(Markdown(summary, classes="reasoning", open_links=False))
             if content:
                 made.append(message("●", Markdown(content), "zero"))
             for line in render.attachment_lines(record):
@@ -336,10 +470,7 @@ class Transcript(VerticalScroll):
             return []
         if kind in entries.NOTE_TYPES:
             self.restarts += fields.get("kind") == "restarted"
-            return [Plain(f"◈ {fields.get('text', '')}", classes="note")]
-        if kind == "sessions/switch_note":
-            # The judge's: the model doesn't read it, the user sees it
-            return [Plain(f"◈ {render.switch_text(record)}", classes="note")]
+            return []
         if kind in render.COMPACTION_RECORDS:
             return [Plain(f"◈ {render.compaction_text(record)}", classes="note")]
         if kind == "sessions/rewind_note":
@@ -359,13 +490,48 @@ class Transcript(VerticalScroll):
         return []
 
     def draft(self, draft):
-        """The reply as it streams in: ZERO's message, growing, with a mark at
-        its end. Only its text shows; reasoning shows as time on the progress
-        line, a command once its record lands."""
-        text = draft.get("text") or ""
-        if not text:
-            return
-        shown = text + " ▍"
+        """Keep provider summaries in Activity and the answer in the conversation."""
+        if self.current_draft.get("step") != draft.get("step"):
+            self.undraft()
+        before = self.draft_text
+        self.current_draft = draft
+        self.draw_summary()
+        if self.draft_text and self.draft_text != before:
+            self.draw_draft()
+        elif not self.draft_text and self.drafting is not None:
+            self.drafting[0].remove()
+            self.drafting = None
+
+    @property
+    def draft_text(self):
+        return self.current_draft.get("text") or ""
+
+    def draw_summary(self):
+        text = self.current_draft.get("reasoning_text")
+        if not text and self.live_summary is not None:
+            self.live_summary.remove()
+            self.live_summary = None
+        if self.folds_open and text:
+            if self.live_summary is None:
+                self.live_summary = Markdown(text, classes="reasoning", open_links=False)
+                self.mount(self.live_summary, before=self.drafting[0] if self.drafting else None)
+            elif self.live_summary.source != text:
+                self.call_after_refresh(self.show_summary)
+            self.call_after_refresh(self.stick)
+
+    async def show_summary(self):
+        text = self.current_draft.get("reasoning_text")
+        summary = self.live_summary
+        if self.folds_open and text and summary is not None and summary.source != text:
+            await summary.update(text)
+            self.stick()
+
+    def draft_delta(self, delta):
+        if draft := extend_draft(self.current_draft, delta):
+            self.draft(draft)
+
+    def draw_draft(self):
+        shown = self.draft_text + " ▍"
         if self.drafting is None:
             body = Markdown(shown)
             self.drafting = [message("●", body, "zero draft"), body, shown]
@@ -392,6 +558,10 @@ class Transcript(VerticalScroll):
         if self.drafting is not None:
             self.drafting[0].remove()
             self.drafting = None
+        self.current_draft = {}
+        if self.live_summary is not None:
+            self.live_summary.remove()
+            self.live_summary = None
 
     def add(self, record, source, follow=True):
         self.undraft()
@@ -500,17 +670,20 @@ class MessageBox(TextArea):
         row, column = self.cursor_location
         before = self.document.get_line(row)[:column]
         if event.key in mine["new_line"]:
-            self.insert("\n")
-        elif before.endswith("\\"):
+            if not self.read_only:
+                self.insert("\n")
+        elif not self.read_only and before.endswith("\\"):
             self.replace("\n", (row, column - 1), (row, column))
         else:
             self.post_message(self.Submitted(self, self.text))
 
 
-def placeholder(current):
+def placeholder(current, width=100):
     """The input's hint, with the user's keybindings."""
     def key(id):
         return keybindings.pretty(current[id][0])
 
-    return (f"Message ZERO   {key('new_line')} new line · {key('follow_up')} "
-            f"after the answer · / commands · {key('switch_view')} sessions")
+    parts = ["Message ZERO", f"{key('new_line')} new line", f"{key('follow_up')} queue"]
+    while len(parts) > 1 and cell_len("   ".join(parts)) > width - 7:
+        parts.pop()
+    return "   ".join(parts)

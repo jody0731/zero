@@ -21,11 +21,13 @@ from uuid import uuid4
 
 from components.context import compaction, entries as context_entries, results, room
 from components.context.compaction import (
-    INSTRUCTION_TOKENS, CompactionFailed, NothingToCompact,
+    instruction_tokens, CompactionFailed, NothingToCompact,
 )
 from core import entries, replay, tools
 from core.hooks import Hook, Retry, Stop
-from core.llm import MODEL_ERRORS, failure_text
+from core.llm import (
+    model_errors, QuotaExhausted, UnsupportedModelRequest, failure_text, is_quota_exhausted,
+)
 
 # Error phrases and codes for a request that exceeds the server's context.
 TOO_LONG = re.compile(
@@ -188,8 +190,8 @@ class Context(Hook):
         self._blocked = None
         self._refused = set()
         self._compaction_cursor = (0, None)
-        # An empty string is a tool request without handoff instructions.
         self._tool_compaction_instructions = None
+        self._clear_outputs = False
         self._wanted = None
 
     def _want_compaction(self, by, instructions=None):
@@ -217,7 +219,7 @@ class Context(Hook):
         if window is not None:
             at = room.line(self.limits, window)
             hard_caps.append(
-                room.input_room(at, INSTRUCTION_TOKENS, self.limits, **caps)
+                room.input_room(at, instruction_tokens(), self.limits, **caps)
             )
         if room.has_input_bound(session.model):
             req_window = getattr(server, "request_context_window", None)
@@ -256,16 +258,17 @@ class Context(Hook):
         """The room a handoff leaves below the line `at`: a fresh context's,
         less the steps it keeps (a share of the line, never less than the
         newest step, which holds the result being fitted)."""
-        count = counter(session)
-        body = replay.in_context(session.log.branch())
+        records = session.log.branch()
+        reconciled = compaction.branch_reconciled_results(session, records)
+        count = counter(session, records=records)
+        body = replay.in_context(records, reconciled=reconciled)
         points = compaction.cut_points(body)
         newest = body[points[-1]:] if points else body
         by_id = {entry.id: entry for entry in session.entries}
         step = sum(room.entry_tokens(by_id[entry.id], count) for record in newest
-                   if (entry := replay.model_entry(record)) is not None
-                   and entry.id in by_id)
+                   for entry, _ in replay.context_entries(record, reconciled) if entry.id in by_id)
         kept = max(int(at * compaction.TAIL_SHARE), step)
-        return room.fresh_room(at, self._fixed(session), INSTRUCTION_TOKENS,
+        return room.fresh_room(at, self._fixed(session), instruction_tokens(),
                                limits, **room.model_limits(session.model)) - kept
 
     def turn_start(self, turn):
@@ -289,7 +292,7 @@ class Context(Hook):
             if has_limits or is_counted:
                 size = self._size(session, records)
                 left = room.room_left(self._line(session), size,
-                                      INSTRUCTION_TOKENS, self.limits,
+                                      instruction_tokens(), self.limits,
                                       **room.model_limits(session.model))
                 if left < 0 and is_counted:
                     reason = "line"
@@ -300,7 +303,7 @@ class Context(Hook):
                     except room.ModelLimitExceeded:
                         reason = "line"
         if reason is not None:
-            self._compact(session, reason, step.turn.control, instructions)
+            self._compact(session, reason, step.turn.control, instructions, in_turn=True)
         if self._blocked:
             return Stop("failed", self._blocked)
         return None
@@ -373,16 +376,16 @@ class Context(Hook):
             return None
         self._refused.add(failure.step.number)
         session = failure.step.turn.session
-        if not self._compact(session, "refused", failure.step.turn.control):
+        if not self._compact(session, "refused", failure.step.turn.control, in_turn=True):
             return None
         return Retry(0)
 
     def compaction_asked(self, session, reason, handoff=None, fresh=False,
-                         occasion=None, instructions=None):
+                         occasion=None, instructions=None, failure_at=None,
+                         selected_carry=None):
         """A compaction now, between turns (the user's request, with their
         words on what its handoff keeps: `instructions`), or one that keeps
-        nothing but `handoff` (`fresh`: a round's end, rounds/, on its
-        `occasion`); one that fails is written down as `compaction_failed`."""
+        just the handoff (fresh). A failure is recorded as compaction_failed."""
         # Consume any pending mid-turn request so it doesn't fire twice later.
         take = session.tool_context.get("take_wanted_compaction")
         if take is not None:
@@ -390,19 +393,19 @@ class Context(Hook):
         self._take_wanted()
         try:
             self._check_model_window(session)
-        except room.ModelLimitExceeded as error:
-            self._compaction_failed(session, reason, error)
-            return
-        if not fresh:
-            words = {reason: instructions} if instructions else None
-            self._compact(session, reason, instructions=words)
-            return
-        try:
+            if not fresh:
+                words = {reason: instructions} if instructions else None
+                self._compact(session, reason, instructions=words)
+                return
             compaction.fresh(session, handoff, self._line(session),
                              counter(session), limits=self.limits,
-                             reason=reason, occasion=occasion)
-        except (CompactionFailed, room.ModelLimitExceeded, *MODEL_ERRORS) as error:
-            self._compaction_failed(session, reason, error)
+                             reason=reason, occasion=occasion, selected_carry=selected_carry)
+        except (CompactionFailed, room.ModelLimitExceeded, entries.UnsupportedCondition, QuotaExhausted,
+                *model_errors()) as error:
+            report = self._compaction_failed(session, reason, error, fresh=fresh,
+                                             recorded_at=failure_at)
+            if isinstance(error, QuotaExhausted) or is_quota_exhausted(error):
+                raise QuotaExhausted(report)
 
     def _check_model_window(self, session):
         server = getattr(session.model, "server", None)
@@ -415,25 +418,27 @@ class Context(Hook):
                     "Choose the model again to set its window."
                 )
 
-    def _compaction_failed(self, session, reason, error):
-        stamp = datetime.now().astimezone().isoformat(timespec="seconds")
-        if isinstance(error, MODEL_ERRORS):
+    def _compaction_failed(self, session, reason, error, *, fresh=False, recorded_at=None):
+        report = None
+        if isinstance(error, QuotaExhausted):
+            report = error.report
+        elif isinstance(error, model_errors()):
             report = session.model_request_failure(error, "compact_context")
-            fields = {
-                "reason": reason,
-                "error": f"{type(error).__name__}: {failure_text(report)}",
-                "model_failure": {**report, "next_action": "stop"},
-            }
-        else:
-            fields = {
-                "reason": reason,
-                "error": f"{type(error).__name__}: {error}",
-            }
+        detail = failure_text(report) if report is not None else str(error)
+        fields = {"reason": reason, "error": f"{type(error).__name__}: {detail}"}
+        if report is not None:
+            fields["model_failure"] = {**report, "next_action": "stop"}
+        if isinstance(error, QuotaExhausted) or is_quota_exhausted(error):
+            fields["stop_outcome"] = "quota_exhausted"
+        elif fresh and isinstance(error, (entries.UnsupportedCondition, UnsupportedModelRequest)):
+            fields.update(stop_outcome="failed", detail=detail, fresh=True)
         entry = entries.make(
             "compaction_failed", id=uuid4().hex, origin="system",
-            created_at=stamp, fields=fields,
+            fields=fields,
         )
-        session.write(entry)
+        session.write(entry, time=recorded_at)
+
+        return fields.get("model_failure")
 
     def _asked(self, session, branch=None):
         """(who asked for a compaction since the last one: "user" through the
@@ -466,6 +471,7 @@ class Context(Hook):
             if entries.has(entry, "tool_result"):
                 notes = entry.get("notes") or {}
                 if notes.get("compact"):
+                    self._clear_outputs = bool(notes.get("clear_outputs"))
                     self._tool_compaction_instructions = (
                         notes.get("compact_instructions") or ""
                     )
@@ -477,7 +483,7 @@ class Context(Hook):
                 words["zero"] = self._tool_compaction_instructions
         return reason, words
 
-    def _compact(self, session, reason, control=None, instructions=None):
+    def _compact(self, session, reason, control=None, instructions=None, *, in_turn=False):
         """The compaction record, or None when it failed (written down in the
         log as `compaction_failed`). One with nothing older than the newest
         step to hand off isn't a failure: asked for, the log says so
@@ -487,11 +493,12 @@ class Context(Hook):
         refusal is still caught by the net)."""
         check = control.check if control is not None else None
         try:
+            clear = reason == "zero" and self._clear_outputs and in_turn
             return compaction.compact(session, reason, self._line(session),
-                                      self.folder(), check, counter(session),
-                                      limits=self.limits,
+                                      self.folder(), check, room.tokens if clear else counter(session),
+                                      limits=self.limits, clear_outputs=clear,
                                       instructions=instructions)
-        except (CompactionFailed, room.ModelLimitExceeded, *MODEL_ERRORS) as error:
+        except (CompactionFailed, room.ModelLimitExceeded, *model_errors()) as error:
             if isinstance(error, NothingToCompact) and reason != "refused":
                 if reason in context_entries.ASKERS:
                     stamp = datetime.now().astimezone().isoformat(timespec="seconds")
@@ -504,7 +511,9 @@ class Context(Hook):
             self._failed = True
             if isinstance(error, room.ModelLimitExceeded):
                 self._blocked = str(error)
-            self._compaction_failed(session, reason, error)
+            report = self._compaction_failed(session, reason, error)
+            if in_turn and is_quota_exhausted(error):
+                raise QuotaExhausted(report)
             return None
 
     def tool_result(self, result, call):
@@ -516,7 +525,7 @@ class Context(Hook):
         count = counter(session)
         if call.notes.get("sized"):
             cost = count(result)
-            most = room.fresh_room(at, self._fixed(session), INSTRUCTION_TOKENS,
+            most = room.fresh_room(at, self._fixed(session), instruction_tokens(),
                                    self.limits, **room.model_limits(session.model))
             if cost > most:
                 reader = _part_reader(session.tool_context)
@@ -543,7 +552,7 @@ class Context(Hook):
         limits = room.result_limits(
             self.limits, (*room.RESULT_SHARE_SETTINGS, *room.HEADROOM_SETTINGS),
         )
-        left = room.room_left(at, self._size(session), INSTRUCTION_TOKENS,
+        left = room.room_left(at, self._size(session), instruction_tokens(),
                               limits, **room.model_limits(session.model))
         after = self._room_after(session, at, limits)
         available = max(left, after)

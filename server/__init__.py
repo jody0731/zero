@@ -14,6 +14,7 @@ components' (design rule 3).
 from settings import Setting
 
 SETTINGS = (
+    Setting("queue_messages", "Default", "Queue messages during a turn", False, "boolean"),
     Setting("server_idle_minutes", "Server", "Minutes idle before the server leaves", 5,
             "number", aliases=("idle_minutes",)),
 )

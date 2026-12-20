@@ -15,6 +15,7 @@ import os
 import stat
 from pathlib import Path
 
+from components.files.prompts import PROMPTS
 from core.entries import has
 from core.hooks import Hook
 
@@ -38,7 +39,9 @@ class SeenFiles:
 
 
 # In a rewind's note: what the file tools wrote on the part it leaves
-WRITTEN_THERE = "\nFiles the file tools wrote or edited there: {paths}."
+def written_there(left):
+    paths = written(left)
+    return "\n" + PROMPTS.text("written_there", paths=", ".join(paths)) if paths else ""
 
 
 class ChangedFiles(Hook):
@@ -47,19 +50,13 @@ class ChangedFiles(Hook):
     they wrote or edited on the part left behind, in its note."""
 
     def rewound(self, session, left):
-        paths = written(left)
-        if not paths:
-            return ""
-        return WRITTEN_THERE.format(paths=", ".join(paths))
+        return written_there(left)
 
     def resumed(self, session, records):
         changed = changed_since(records)
         if not changed:
             return ""
-        return (
-            f" Changed since then, by something other than this turn: "
-            f"{', '.join(changed)} (this turn had read or written them)."
-        )
+        return " " + PROMPTS.text("changed_files", paths=", ".join(changed))
 
 
 def changed_since(records):

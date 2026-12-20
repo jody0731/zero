@@ -57,7 +57,7 @@ export function register(host) {
     const el = dom.el || ctx.el;
     const modelFailure = entries.modelFailure || ctx.entries?.modelFailure;
     const failure = modelFailure ? modelFailure(record) : null;
-    if (failure && dom.modelFailureView) return dom.modelFailureView(failure);
+    if (failure && dom.modelFailureView) return dom.modelFailureView(failure, record.seq);
     return el("div", "divider", "Compaction failed");
   });
 

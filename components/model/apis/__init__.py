@@ -16,13 +16,14 @@ the server: what a server doesn't honour is the server's, measured and said,
 never patched.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from urllib.parse import urlsplit
+
 
 from components.model import (
     ModalitySupport,
     ModelCapabilities,
-    SERVICE_CURRENT_SERVER,
+    SERVICE_AUTO,
     SERVICE_OFF,
 )
 from components.model.apis import (
@@ -33,11 +34,13 @@ from components.model.apis import (
     moonshot_search,
     responses,
     stt,
+    stt_live,
     tavily_search,
     tts,
     videos,
 )
 from components.model.apis.search import is_http_url
+from components.model.apis.transport import private
 
 APIS = {
     api.NAME: api
@@ -168,9 +171,20 @@ class UtilityService:
     url: str
     api: object
     model: str | None = None
-    key: str | None = field(default=None, repr=False)
-    keyless: bool = False
+    source: str = "keyless"
     live_model: str | None = None
+
+    @property
+    def supports_batch(self):
+        return bool(self.model) or not getattr(self.api, "REQUIRES_MODEL", False)
+
+    @property
+    def has_credential(self):
+        return self.source in ("custody", "environment")
+
+    @property
+    def keyless(self):
+        return not self.has_credential
 
     @property
     def label(self):
@@ -179,89 +193,99 @@ class UtilityService:
         return f"{self.title} ({self.name})"
 
 
-def discover_utility_services(capability, table, key_for_server):
+def available_keyless_apis(capability):
+    return tuple(api for api in UTILITY_CAPABILITIES[capability][3]
+                 if (available := getattr(api, "available", None)) is None or available())
+
+
+def discover_utility_services(capability, table, source_for, *, keyless_apis=None):
     """Discover eligible utility services for `capability` with zero probes.
 
     `table`: configured server mapping ({name: entry}).
-    `key_for_server`: callable `(name, entry) -> key str | None`.
+    `source_for` returns the connection source or None, never a secret.
     Returns `{service_name: UtilityService}` with keyed servers followed by
     keyless/local fallbacks.
     """
-    api_field, model_field, registry, keyless_apis = UTILITY_CAPABILITIES[
-        capability
-    ]
+    api_field, model_field, registry, _ = UTILITY_CAPABILITIES[capability]
+    if keyless_apis is None:
+        keyless_apis = available_keyless_apis(capability)
     found = {}
     for name, entry in table.items():
+        if entry.get("auth") is not None:
+            continue
         api = registry.get(entry.get(api_field))
-        if api is None or not is_http_url(entry.get("url")):
+        if api is None or not (is_http_url(entry.get("url")) or private(entry.get("url"))):
             continue
         parts = urlsplit(entry["url"])
         if parts.query or parts.fragment:
             continue
         model = entry.get(model_field)
-        if getattr(api, "REQUIRES_MODEL", False) and not model:
-            continue
-        key = key_for_server(name, entry)
-        if not key:
+        source = source_for(name, entry)
+        if source is None:
             continue
         title = entry.get("title", name)
         live_model = entry.get("stt_live_model") if capability == "stt" else None
-        found[name] = UtilityService(
-            name, title, api.endpoint(entry["url"]), api, model, key,
-            keyless=False, live_model=live_model,
+        service = UtilityService(
+            name, title, api.endpoint(entry["url"]), api, model,
+            source=source, live_model=live_model,
         )
+        if service.supports_batch or (capability == "stt" and stt_live.live_stt_class(service)):
+            found[name] = service
     for api in keyless_apis:
-        avail = getattr(api, "available", None)
-        if callable(avail) and not avail():
-            continue
         url = getattr(api, "URL", "")
         found.setdefault(
             api.NAME,
-            UtilityService(api.NAME, api.TITLE, url, api, keyless=True),
+            UtilityService(api.NAME, api.TITLE, url, api),
         )
     return found
 
 
-def select_utility_service(
-    services, model_server, saved, requested=None, *, label="Service",
-):
-    """Resolve one utility service under Same-Provider Default.
+def automatic_service(services, model_server):
+    """Choose once, before dispatch. A failed request never advances this order."""
+    if model_server in services:
+        return services[model_server]
+    for source in ("custody", "private", "keyless"):
+        for service in services.values():
+            if service.source == source:
+                return service
+    return None
 
-    Under "current_server" (including legacy None), only the session's active
-    model server and keyless/local fallbacks are eligible; another paid server
-    is never billed silently. An explicit pin or "off" is authoritative.
-    """
-    setting = SERVICE_CURRENT_SERVER if saved is None else saved
-    if setting == SERVICE_OFF:
+
+def eligible_utilities(services, model_server, saved):
+    """The named choices in tool schemas and the admission check share a policy."""
+    if saved == SERVICE_OFF:
+        return {}
+    if saved not in (None, SERVICE_AUTO):
+        return {saved: services[saved]} if saved in services else {}
+    chosen = automatic_service(services, model_server)
+    return {
+        name: service for name, service in services.items()
+        if service is chosen or service.keyless
+    }
+
+
+def select_utility_service(services, model_server, saved, requested=None, *, label="Service"):
+    """Resolve one service from a session pin, Auto or an eligible tool choice."""
+    if saved == SERVICE_OFF:
         return None, f"{label} is off."
-    if setting != SERVICE_CURRENT_SERVER:
-        if requested is not None and requested != setting:
+    if saved not in (None, SERVICE_AUTO):
+        if requested is not None and requested != saved:
             return None, (
-                f"{label} is set to {setting!r}; change the session setting "
+                f"{label} is set to {saved!r}. Change the session setting "
                 f"to use {requested!r}."
             )
-        service = services.get(setting)
-        if service is None:
-            return None, f"{label} {setting!r} is unavailable."
-        return service, "selected in settings"
+        if saved not in services:
+            return None, f"{label} {saved!r} is unavailable."
+        return services[saved], "selected in settings"
     if requested is not None:
-        service = services.get(requested)
-        if service is None:
+        if requested not in services:
             return None, f"{label} {requested!r} is unavailable."
-        if service.key and service.name != model_server:
+        if requested not in eligible_utilities(services, model_server, saved):
             return None, (
-                f"{label} {requested!r} is another paid server; under "
-                f"{SERVICE_CURRENT_SERVER!r} only the active model server or "
-                f"keyless fallbacks may run. Set the session setting to "
-                f"{requested!r} to use it."
+                f"{label} {requested!r} is another paid server. "
+                f"Set the session setting to {requested!r} to use it."
             )
-        return service, "named for this lookup"
-    if model_server in services and services[model_server].key:
-        return (
-            services[model_server],
-            "Current server chose the session's model server",
-        )
-    for service in services.values():
-        if not service.key:
-            return service, "Current server chose keyless fallback"
-    return None, f"No {label.lower()} is available for the current server."
+        return services[requested], "named for this lookup"
+    if chosen := automatic_service(services, model_server):
+        return chosen, f"Auto selected {chosen.title}"
+    return None, f"No {label.lower()} is available for Auto."

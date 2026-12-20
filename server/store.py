@@ -5,8 +5,7 @@ History lives in the session logs (sessions/log.py), the truth (design rule
 and the server services' tables (jobs/store.py). What of it the log says is
 rebuilt from the log (server/rebuild.py): a session's row keeps the newest
 record its rows are in step with (`log_seq`). The database is born with its
-whole schema; a column renamed since a database was made is renamed in place
-when it opens (`RENAMED_COLUMNS`).
+whole schema. Only the offline home updater advances a store format.
 
 One writer, many readers (7.5.2: the database off its one connection and
 lock). Every change is a function of the write connection, handed to the
@@ -26,19 +25,20 @@ import json
 import os
 import queue
 import sqlite3
-import sys
 import threading
 import time
 import traceback
 import weakref
+from collections import deque
+from collections.abc import Mapping
+from contextlib import suppress
 from datetime import datetime
 
-from core import attribution, entries
-from server.rebuild import labels_of
+import paths
+from core import attribution, entries, timeline
+from server.rebuild import labels_of, merge_fork_metadata
 
-# The database's format, its user_version: a newer ZERO's database is read for
-# what this one knows of it, and said
-FILE_FORMAT = 2
+FILE_FORMAT = 18
 # The most changes one transaction takes; the rest wait for the next one
 BATCH_MOST = 256
 # Changes waiting for the writer at most (design rule 12: every queue has a
@@ -59,8 +59,10 @@ CREATE TABLE IF NOT EXISTS sessions (
     -- What its next turn runs with; the user may change them
     model TEXT NOT NULL,
     mode TEXT NOT NULL,
+    network TEXT NOT NULL DEFAULT 'on',
     -- The folder its commands run in; / is the whole machine
     workspace TEXT NOT NULL,
+    confinement TEXT,
     -- idle, running, waiting, failed
     state TEXT NOT NULL,
     created_at REAL NOT NULL,
@@ -71,23 +73,34 @@ CREATE TABLE IF NOT EXISTS sessions (
     -- The newest turn_end's seq: news while it is past seen_seq
     end_seq INTEGER NOT NULL DEFAULT 0,
     archived INTEGER NOT NULL DEFAULT 0,
+    pinned INTEGER NOT NULL DEFAULT 0,
+    sort_order TEXT,
     -- What the user set since the last turn started, as JSON: the next new
     -- turn logs it as a switch and clears it
     switch TEXT,
     -- The session a sub-session sits under (a fork, a subagent); NULL for
     -- any other
     parent TEXT,
+    -- The fork point and ancestor cutoffs, as JSON. {} is a handoff without a copy.
+    forked_from TEXT,
     -- Who started it: zero (a subagent), else the user (NULL before 0.6.7)
     started_by TEXT,
     -- The newest log record its rows are in step with: a log past it is
     -- rebuilt from at start (server/rebuild.py)
-    log_seq INTEGER NOT NULL DEFAULT 0
+    log_seq INTEGER NOT NULL DEFAULT 0,
+    -- Monotonic counter bumped per committed writer batch touching this session
+    summary_revision INTEGER NOT NULL DEFAULT 0,
+    -- Server-derived Actor that commissioned this session, as JSON
+    commissioned_by TEXT,
+    -- Durable confinement/budget pins and monotonic ancestor ceiling, as JSON
+    pins TEXT
 );
 CREATE TABLE IF NOT EXISTS inbox (
     -- The order messages arrived in
     arrival INTEGER PRIMARY KEY AUTOINCREMENT,
-    -- The sender's id: a message sent twice is kept once
-    id TEXT NOT NULL UNIQUE,
+    -- The sender's id: a message sent twice by the same caller is kept once
+    id TEXT NOT NULL,
+    owner_key TEXT NOT NULL DEFAULT '',
     session TEXT NOT NULL REFERENCES sessions(id),
     -- user, stop, or a notice's source (a job ended, checked in or was lost)
     kind TEXT NOT NULL,
@@ -98,16 +111,19 @@ CREATE TABLE IF NOT EXISTS inbox (
     created_at REAL NOT NULL,
     resume_count INTEGER NOT NULL DEFAULT 0,
     -- 1 when a clean stop cut its turn off: the resume uses no try
-    clean_stop INTEGER NOT NULL DEFAULT 0
+    clean_stop INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (owner_key, id)
 );
 CREATE INDEX IF NOT EXISTS inbox_open ON inbox (status, session, arrival);
 CREATE TABLE IF NOT EXISTS asks (
-    -- The `ask` record's id in the session log, which is the truth
+    -- The question record's id in the session log, which is the truth
     id TEXT PRIMARY KEY,
     session TEXT NOT NULL REFERENCES sessions(id),
     call TEXT NOT NULL,
-    -- The inbox id of the turn that parked
+    -- The inbox id, caller scope, and starting pins of the turn that parked
     turn TEXT NOT NULL,
+    turn_owner TEXT NOT NULL DEFAULT '',
+    turn_pins TEXT,
     tool TEXT NOT NULL,
     command TEXT NOT NULL,
     -- The rule's words with the reason, as the models read them
@@ -127,13 +143,20 @@ CREATE TABLE IF NOT EXISTS asks (
     -- object, in order): what apps draw
     choice_labels TEXT,
     kind TEXT DEFAULT 'permission',
+    storage_notice TEXT,
     requires_user INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS asks_open ON asks (session, status);
+CREATE TABLE IF NOT EXISTS turn_receipts (
+    id TEXT NOT NULL,
+    session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    PRIMARY KEY (session, id)
+);
 CREATE TABLE IF NOT EXISTS message_replies (
-    -- A message that changes something, by the id its sender picked: run
-    -- once, its reply kept for the same id sent again (server/idempotency.py)
-    id TEXT PRIMARY KEY,
+    -- A message that changes something, by (owner_key, id): run once,
+    -- its reply kept for the same caller and id sent again (server/idempotency.py)
+    owner_key TEXT NOT NULL DEFAULT '',
+    id TEXT NOT NULL,
     message TEXT NOT NULL,
     -- A hash of the request less its protocol and token: the same id with
     -- another request is refused
@@ -142,51 +165,31 @@ CREATE TABLE IF NOT EXISTS message_replies (
     state TEXT NOT NULL,
     -- The reply, as JSON, once done
     reply TEXT,
-    created_at REAL NOT NULL
+    created_at REAL NOT NULL,
+    PRIMARY KEY (owner_key, id)
 );
 CREATE INDEX IF NOT EXISTS message_replies_age ON message_replies (created_at);
 """
-# Columns renamed since a database was made (0.6.2.8.1: a time ends in _at, a
-# count says so): table → {old name: new name}, renamed in place on opening
-RENAMED_COLUMNS = {
-    "sessions": {"created": "created_at", "updated": "updated_at"},
-    "inbox": {"created": "created_at", "resumes": "resume_count"},
-    "asks": {"created": "created_at", "closed": "closed_at"},
-}
-# Columns added since a database was made (0.6.6, 0.6.7): table → {name:
-# its SQL type}, added when the store opens (add_columns)
-ADDED_COLUMNS = {
-    "sessions": {"parent": "TEXT", "started_by": "TEXT",
-                 "log_seq": "INTEGER NOT NULL DEFAULT 0"},
-    "asks": {"reason": "TEXT NOT NULL DEFAULT ''", "about": "TEXT",
-             "choice_labels": "TEXT", "kind": "TEXT DEFAULT 'permission'",
-             "requires_user": "INTEGER NOT NULL DEFAULT 0"},
-}
-# Added columns a session's log fills (0.7.6.1): once added, the sessions
-# with rows in their table are rebuilt from their logs at the server's start
-# (their log_seq set back), so the rows made before carry them too (rule 9)
-FROM_THE_LOG = {"asks": ("choice_labels", "kind", "requires_user")}
-# Beside the database, a copy of it as it was before a rename
-BACKUP_SUFFIX = ".before-renames-"
-# A user message that waits for the turn's answer instead of steering it
 FOLLOW_UP = "json_extract(payload, '$.follow_up') IS NOT NULL"
-# A notice: any message but a user's and a stop (a job's, jobs/service.py)
-NOTICE = "kind NOT IN ('user', 'stop')"
 # The stops not yet done sent to a turn: (session, the turn's message's
-# arrival and its id twice); a stop names its turn, or else is the next one's
+# arrival, its id twice, and its owner_key twice); a stop names its turn,
+# or else is the next one's
 STOP_OF_TURN = (
     "session = ? AND kind = 'stop' AND status != 'done' AND arrival > ? AND "
-    "COALESCE(json_extract(payload, '$.turn'), ?) = ?"
+    "COALESCE(json_extract(payload, '$.turn'), ?) = ? AND "
+    "COALESCE(json_extract(payload, '$.turn_owner'), ?) = ?"
 )
 
 
 def stops_done(db, session, arrival):
     """Inside a transaction: the stops sent to the turn of the message that
     arrived at `arrival` are done with it."""
-    row = db.execute("SELECT id FROM inbox WHERE arrival = ?", (arrival,)).fetchone()
+    row = db.execute("SELECT id, owner_key FROM inbox WHERE arrival = ?", (arrival,)).fetchone()
     if row is not None:
-        db.execute(f"UPDATE inbox SET status = 'done' WHERE {STOP_OF_TURN}",
-                   (session, arrival, row[0], row[0]))
+        db.execute(
+            f"UPDATE inbox SET status = 'done' WHERE {STOP_OF_TURN}",
+            (session, arrival, row[0], row[0], row[1], row[1]),
+        )
 
 
 class ReplyUnavailable(ValueError):
@@ -197,55 +200,18 @@ class UnknownSession(Exception):
     pass
 
 
-def renames_due(db, renamed_columns):
-    """[(table, old, new)] for each old column a table still has, its new name
-    not there yet."""
-    due = []
-    for table, renames in renamed_columns.items():
-        have = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
-        due += [(table, old, new) for old, new in renames.items()
-                if old in have and new not in have]
-    return due
-
-
-def rename_columns(db, path, renamed_columns):
-    """Rename what is due in one transaction, after a copy of the database
-    as it was is kept beside it (`BACKUP_SUFFIX` and the time)."""
-    due = renames_due(db, renamed_columns)
-    if not due:
-        return
-    stamp = time.strftime("%Y%m%d-%H%M%S")
-    backup = connect(path.with_name(f"{path.name}{BACKUP_SUFFIX}{stamp}"))
-    try:
-        backup.execute("PRAGMA journal_mode = WAL")
-        db.backup(backup)
-    finally:
-        backup.close()
-    db.execute("BEGIN IMMEDIATE")
-    for table, old, new in due:
-        db.execute(f'ALTER TABLE {table} RENAME COLUMN "{old}" TO "{new}"')
-    db.execute("COMMIT")
-
-
-def add_columns(db, added_columns):
-    """Add each column a table made before it lacks: no copy needed, since
-    nothing is lost and an older ZERO reads past it. A column the log fills
-    (FROM_THE_LOG) sends its table's sessions back to be rebuilt."""
-    for table, columns in added_columns.items():
-        have = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
-        for name, kind in columns.items():
-            if name not in have:
-                db.execute(f'ALTER TABLE {table} ADD COLUMN "{name}" {kind}')
-                if name in FROM_THE_LOG.get(table, ()):
-                    db.execute("UPDATE sessions SET log_seq = 0 WHERE id IN "
-                               f"(SELECT session FROM {table})")
-
-
 def install_change_triggers(db):
     """Record every session id touched inside a write transaction via TEMP
     triggers; rolled back automatically across savepoint rollbacks."""
     db.execute(
         "CREATE TEMP TABLE IF NOT EXISTS _touched_sessions (id TEXT PRIMARY KEY)"
+    )
+    # Waking a listener on a new message leaves the session summary untouched.
+    db.execute("CREATE TEMP TABLE IF NOT EXISTS _new_messages (id TEXT PRIMARY KEY)")
+    db.execute(
+        "CREATE TEMP TRIGGER IF NOT EXISTS _inbox_insert AFTER INSERT ON inbox "
+        "WHEN NEW.status='queued' BEGIN "
+        "INSERT OR IGNORE INTO _new_messages VALUES (NEW.session); END"
     )
     tables = [
         row[0] for row in db.execute(
@@ -304,6 +270,7 @@ class Write:
 
 # What tells the writer to stop, in its queue after what is waiting
 STOP = object()
+DEADLINE_CHANGED = object()
 
 
 class Writer:
@@ -311,10 +278,11 @@ class Writer:
     takes the changes waiting in its queue, up to BATCH_MOST, and commits
     them in one transaction, each in a savepoint of its own."""
 
-    def __init__(self, db, changed):
-        """`changed()`: told after each commit, on this thread."""
+    def __init__(self, db, changed, next_timeout):
+        """Report commits and service the nearest observation deadline between batches."""
         self.db = db
         self.changed = changed
+        self.next_timeout = next_timeout
         self.queue = queue.Queue(QUEUE_MOST)
         self.thread = threading.Thread(target=self.run, name="database-writer",
                                        daemon=True)
@@ -328,7 +296,12 @@ class Writer:
 
     def run(self):
         while True:
-            first = self.queue.get()
+            try:
+                first = self.queue.get(timeout=self.next_timeout())
+            except queue.Empty:
+                continue
+            if first is DEADLINE_CHANGED:
+                continue
             if first is STOP:
                 break
             batch, stop = [first], False
@@ -340,7 +313,8 @@ class Writer:
                 if write is STOP:
                     stop = True
                     break
-                batch.append(write)
+                if write is not DEADLINE_CHANGED:
+                    batch.append(write)
             self.commit(batch)
             if stop:
                 break
@@ -356,7 +330,7 @@ class Writer:
             db.execute("SAVEPOINT one_write")
             try:
                 write.result = write.change(db)
-            except Exception as error:
+            except BaseException as error:
                 write.error = error
                 if not db.in_transaction:
                     # SQLite undid the whole transaction (a full disk):
@@ -372,17 +346,25 @@ class Writer:
     def commit(self, batch):
         db = self.db
         touched = frozenset()
+        arrivals = frozenset()
         try:
             if self.take_batch(batch):
+                arrivals = frozenset(row[0] for row in db.execute("SELECT id FROM _new_messages"))
+                if arrivals:
+                    db.execute("DELETE FROM _new_messages")
                 touched = frozenset(
                     row[0] for row in db.execute(
                         "SELECT id FROM _touched_sessions WHERE id IS NOT NULL"
                     )
                 )
                 if touched:
+                    db.execute(
+                        "UPDATE sessions SET summary_revision = summary_revision + 1 "
+                        "WHERE id IN (SELECT id FROM _touched_sessions)"
+                    )
                     db.execute("DELETE FROM _touched_sessions")
                 db.execute("COMMIT")
-        except Exception as error:
+        except BaseException as error:
             if db.in_transaction:
                 db.execute("ROLLBACK")
             touched = frozenset()
@@ -392,7 +374,7 @@ class Writer:
         if any(write.error is None for write in batch):
             # Told before the callers go on, as a change's caller would
             try:
-                self.changed(touched)
+                self.changed(touched, arrivals - touched)
             except Exception:
                 # The change is committed; a listener's failure is the
                 # listener's, not the callers'
@@ -410,60 +392,80 @@ class Writer:
 def connect(path):
     db = sqlite3.connect(path, check_same_thread=False, isolation_level=None,
                          timeout=BUSY_SECONDS)
-    db.row_factory = sqlite3.Row
-    # The log syncs state boundaries. SQLite syncs the WAL at checkpoint.
-    db.execute("PRAGMA synchronous = NORMAL")
+    try:
+        db.row_factory = sqlite3.Row
+        # The log syncs state boundaries. SQLite syncs the WAL at checkpoint.
+        db.execute("PRAGMA synchronous = NORMAL")
+    except BaseException:
+        with suppress(sqlite3.Error):
+            db.close()
+        raise
     return db
 
 
 class Store:
-    def __init__(self, path, schemas=(), renamed_columns=(), added_columns=()):
-        """`schemas`: the server services' tables, made with the kernel's;
-        `renamed_columns` and `added_columns`: their RENAMED_COLUMNS and
-        ADDED_COLUMNS, renamed and added with the kernel's."""
+    def __init__(self, path, schemas=(), *, turn_only_sources=(), prepared_home=None):
+        """Check the existing home and database before acquiring a writable handle."""
+        if prepared_home is not None:
+            if prepared_home.db != path:
+                raise ValueError("The admitted home belongs to a different database.")
+            # No second journal scan under the startup lock. Check the actual
+            # database again at the point of opening it for writes.
+            paths.check_database(path, FILE_FORMAT)
+        elif path.parent.name == "state":
+            if path.name != "state.sqlite":
+                paths.check_database(path, FILE_FORMAT)
+            paths.prepare_home(path.parent.parent)
+        else:
+            paths.check_database(path, FILE_FORMAT)
+            if path.parent == paths.home() or paths.format_file(path.parent).exists():
+                paths.prepare_home(path.parent)
         path.parent.mkdir(parents=True, exist_ok=True)
         self.path = path
+        self.turn_only_sources = tuple(turn_only_sources)
         db = connect(path)
-        db.execute("PRAGMA journal_mode = WAL")
-        db.execute("PRAGMA foreign_keys = ON")
-        rename_columns(db, path, {
-            **RENAMED_COLUMNS,
-            **{table: renames for each in renamed_columns
-               for table, renames in each.items()},
-        })
-        db.executescript(SCHEMA)
-        for schema in schemas:
-            db.executescript(schema)
-        add_columns(db, {
-            **ADDED_COLUMNS,
-            **{table: columns for each in added_columns
-               for table, columns in each.items()},
-        })
-        found = db.execute("PRAGMA user_version").fetchone()[0]
-        if found > FILE_FORMAT:
-            print(f"ZERO's server: {path} was written by a newer ZERO (its "
-                  f"format {found}; this one knows {FILE_FORMAT}): what "
-                  "this ZERO knows of it is read", file=sys.stderr, flush=True)
-        else:
+        try:
+            db.execute("PRAGMA journal_mode = WAL")
+            db.execute("PRAGMA foreign_keys = ON")
+            db.executescript(SCHEMA)
+            for schema in schemas:
+                db.executescript(schema)
             db.execute(f"PRAGMA user_version = {FILE_FORMAT}")
+        except BaseException:
+            db.close()
+            raise
         install_change_triggers(db)
         self.on_change = None
+        self.on_inbox = None
         # The writer reaches the store weakly, so a store let go of stops
         # its thread
         mine = weakref.ref(self)
 
-        def changed(touched):
+        def changed(touched, arrivals):
             store = mine()
             if store is not None and store.on_change is not None:
                 store.on_change(touched)
+            if arrivals and store is not None and store.on_inbox is not None:
+                store.on_inbox(arrivals)
 
-        self.writer = Writer(db, changed)
+        self.deadline_lock = threading.Lock()
+        self.alarm = None
+
+        def next_timeout():
+            store = mine()
+            if store is not None:
+                return store._next_timeout()
+
+        self.writer = Writer(db, changed, next_timeout)
         # The read connections, opened as they are first needed, up to
         # READERS_MOST; a reader waits for one only when all are in use
-        self.readers = queue.LifoQueue()
+        self.readers = deque()
         self.readers_opened = 0
-        self.readers_lock = threading.Lock()
-        weakref.finalize(self, close_all, self.writer, self.readers)
+        self.readers_ready = threading.Condition()
+        self.readers_closed = False
+        self._close_connections = weakref.finalize(
+            self, close_all, self.writer, self.readers, self.readers_ready,
+        )
 
     @property
     def db(self):
@@ -482,45 +484,131 @@ class Store:
         self.writer.put(write)
         return write.answer()
 
-    def reader(self):
+    def wake_at(self, deadline, notify=None):
+        """Replace the next observation deadline. Like on_change, notify only signals work."""
+        alarm = (deadline, notify) if deadline is not None else None
+        with self.deadline_lock:
+            if alarm == self.alarm:
+                return
+            self.alarm = alarm
+        # A full queue already wakes the writer. It checks deadlines even under load.
+        with suppress(queue.Full):
+            self.writer.queue.put_nowait(DEADLINE_CHANGED)
+
+    def _next_timeout(self):
+        with self.deadline_lock:
+            if self.alarm is None:
+                return None
+            deadline, notify = self.alarm
+            remaining = deadline - time.time()
+            if remaining > 0:
+                return remaining
+            self.alarm = None
         try:
-            return self.readers.get_nowait()
-        except queue.Empty:
-            pass
-        with self.readers_lock:
-            room = self.readers_opened < READERS_MOST
-            if room:
-                self.readers_opened += 1
-        if not room:
-            return self.readers.get()
-        db = connect(self.path)
-        # Only reads go through it; a write here is a bug, said at once
-        db.execute("PRAGMA query_only = ON")
+            notify()
+        except Exception:
+            traceback.print_exc()
+        return None
+
+    def _borrow_reader(self):
+        with self.readers_ready:
+            while (not self.readers_closed and not self.readers
+                   and self.readers_opened >= READERS_MOST):
+                self.readers_ready.wait()
+            if self.readers_closed:
+                raise RuntimeError("The store is closed")
+            if self.readers:
+                return self.readers.pop()
+            self.readers_opened += 1
+        db = None
+        try:
+            db = connect(self.path)
+            db.execute("PRAGMA query_only = ON")
+        except BaseException:
+            try:
+                if db is not None:
+                    with suppress(sqlite3.Error):
+                        db.close()
+            finally:
+                with self.readers_ready:
+                    self.readers_opened -= 1
+                    self.readers_ready.notify()
+            raise
         return db
+
+    def _return_reader(self, db):
+        with self.readers_ready:
+            if not self.readers_closed:
+                self.readers.append(db)
+                self.readers_ready.notify()
+                return
+            self.readers_opened -= 1
+        db.close()
+
+    def read(self, query):
+        """Run a query in one committed WAL snapshot, or in the writer's own transaction."""
+        if self.writer.on_its_thread():
+            return query(self.writer.db)
+        db = self._borrow_reader()
+        try:
+            db.execute("BEGIN")
+            try:
+                return query(db)
+            finally:
+                db.rollback()
+        finally:
+            self._return_reader(db)
 
     def query(self, sql, *args):
         if self.writer.on_its_thread():
             # Inside a change: what the transaction sees so far
             return [dict(row) for row in self.writer.db.execute(sql, args)]
-        db = self.reader()
+        db = self._borrow_reader()
         try:
             return [dict(row) for row in db.execute(sql, args)]
         finally:
-            self.readers.put(db)
+            self._return_reader(db)
 
     def close(self):
         """Commit what waits, stop the writer, close every connection."""
-        close_all(self.writer, self.readers)
+        with self.readers_ready:
+            if self.readers_closed:
+                return
+            self.readers_closed = True
+            self.readers_opened -= len(self.readers)
+            self.readers_ready.notify_all()
+        self._close_connections()
+
+    def inbox_row(self, msg_id, *, owner_key=""):
+        """Look up an inbox row scoped to `(owner_key, msg_id)`."""
+        rows = self.query(
+            "SELECT * FROM inbox WHERE id = ? AND owner_key = ?", msg_id, owner_key,
+        )
+        if rows:
+            return rows[0]
+        if owner_key:
+            bare = self.query(
+                "SELECT * FROM inbox WHERE id = ? AND owner_key = ''", msg_id,
+            )
+            if bare:
+                try:
+                    raw_hash = json.loads(bare[0]["payload"]).get("request_hash")
+                except ValueError:
+                    raw_hash = None
+                if isinstance(raw_hash, str) and not raw_hash.startswith("v3:"):
+                    return bare[0]
+        return None
 
     def admit(self, msg_id, session, kind, source, payload, new_session=None,
-              claims=()):
+              claims=(), *, owner_key=""):
         """Put a message in the inbox. Returns (admitted, session id).
 
         `new_session`: the row of a session this message starts (title, source,
         model, mode, workspace, and a switch its first turn takes), created in
         the same transaction; a session id already taken raises
         sqlite3.IntegrityError, and nothing is written. A message whose id is
-        already in the inbox isn't admitted again; its session is returned.
+        already in the inbox for this `owner_key` isn't admitted again; its
+        session is returned.
         `claims`: transactional callbacks `(db, session, payload)` run in the
         same transaction before the inbox row is inserted.
         """
@@ -528,24 +616,62 @@ class Store:
 
         def change(db):
             seen = db.execute(
-                "SELECT session FROM inbox WHERE id = ?", (msg_id,)
+                "SELECT session FROM inbox WHERE id = ? AND owner_key = ?",
+                (msg_id, owner_key),
             ).fetchone()
             if seen:
                 return False, seen["session"]
+            if owner_key:
+                bare = db.execute(
+                    "SELECT session, payload FROM inbox WHERE id = ? AND owner_key = ''",
+                    (msg_id,),
+                ).fetchone()
+                if bare is not None:
+                    try:
+                        raw_hash = json.loads(bare["payload"]).get("request_hash")
+                    except ValueError:
+                        raw_hash = None
+                    if isinstance(raw_hash, str) and not raw_hash.startswith("v3:"):
+                        return False, bare["session"]
+            if db.execute(
+                "SELECT 1 FROM message_replies WHERE owner_key = ? AND id = ?",
+                (owner_key, msg_id),
+            ).fetchone():
+                raise ValueError("message id already used")
             if new_session:
+                commissioned = new_session.get("commissioned_by")
+                if isinstance(commissioned, attribution.Actor):
+                    commissioned = json.dumps(commissioned.to_dict())
+                elif isinstance(commissioned, dict):
+                    commissioned = json.dumps(commissioned)
+                pins_data = new_session.get("pins")
+                if isinstance(pins_data, dict):
+                    pins_data = json.dumps(pins_data)
+                forked_data = new_session.get("forked_from")
+                if isinstance(forked_data, dict):
+                    forked_data = json.dumps(forked_data)
                 db.execute(
-                    "INSERT INTO sessions (id, title, source, model, mode, "
-                    "workspace, switch, state, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, 'idle', ?, ?)",
+                    "INSERT INTO sessions (id, title, source, model, mode, network, "
+                    "workspace, confinement, switch, parent, forked_from, started_by, "
+                    "seen_seq, commissioned_by, pins, state, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'idle', ?, ?)",
                     (
                         session,
                         new_session["title"],
                         new_session["source"],
                         new_session["model"],
                         new_session["mode"],
-                        new_session.get("workspace", "/"),
+                        new_session["network"],
+                        new_session.get("workspace") or paths.default_workspace(),
+                        new_session.get("confinement"),
                         new_session.get("switch"),
-                        now,
+                        new_session.get("parent"),
+                        forked_data,
+                        new_session.get("started_by"),
+                        new_session.get("seen_seq", 0),
+                        commissioned,
+                        pins_data,
+                        new_session.get("created_at", now),
                         now,
                     ),
                 )
@@ -570,9 +696,9 @@ class Store:
             for claim in claims:
                 claim(db, session, stored)
             db.execute(
-                "INSERT INTO inbox (id, session, kind, source, payload, status, "
-                "created_at) VALUES (?, ?, ?, ?, ?, 'queued', ?)",
-                (msg_id, session, kind, source, json.dumps(stored), now),
+                "INSERT INTO inbox (id, owner_key, session, kind, source, payload, status, "
+                "created_at) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?)",
+                (msg_id, owner_key, session, kind, source, json.dumps(stored), now),
             )
             return True, session
 
@@ -582,11 +708,12 @@ class Store:
         """A turn started on this message: the row delivered, the session running."""
         self._move(arrival, session, "delivered", "running")
 
-    def finish(self, arrival, session, state, log_seq=None):
+    def finish(self, arrival, session, state, log_seq=None, *, receipt=None, receipt_writes=()):
         """Its turn ended: the row done, and the stops sent to it; the session
         idle or failed, its rows in step with the log up to `log_seq` (its
-        turn_end's), when given."""
-        self._move(arrival, session, "done", state, log_seq)
+        turn_end's), when given. Commit its prepared receipt writes with it."""
+        self._move(arrival, session, "done", state, log_seq,
+                   receipt=receipt, receipt_writes=receipt_writes)
 
     def requeue(self, arrival, session):
         self._move(arrival, session, "queued", "idle")
@@ -598,7 +725,8 @@ class Store:
         def change(db):
             db.execute(
                 "UPDATE inbox SET resume_count = resume_count + ?, clean_stop = 0, "
-                "status = 'queued' WHERE arrival = ?", (int(counted), arrival),
+                "status = 'queued', payload = json_set(payload, '$.resuming', 1) "
+                "WHERE arrival = ?", (int(counted), arrival),
             )
             db.execute(
                 "UPDATE sessions SET state = 'idle', updated_at = ? WHERE id = ?",
@@ -607,7 +735,7 @@ class Store:
 
         self.write(change)
 
-    def _move(self, arrival, session, status, state, log_seq=None):
+    def _move(self, arrival, session, status, state, log_seq=None, *, receipt=None, receipt_writes=()):
         def change(db):
             db.execute(
                 "UPDATE inbox SET status = ? WHERE arrival = ?", (status, arrival)
@@ -619,6 +747,16 @@ class Store:
                 "log_seq = COALESCE(?, log_seq) WHERE id = ?",
                 (state, time.time(), log_seq, session),
             )
+            apply_writes = True
+            if receipt is not None:
+                inserted = db.execute(
+                    "INSERT OR IGNORE INTO turn_receipts (id, session) VALUES (?, ?)",
+                    (receipt.entry.id, session),
+                )
+                apply_writes = bool(inserted.rowcount)
+            if apply_writes:
+                for write in receipt_writes:
+                    write(db)
 
         self.write(change)
 
@@ -638,12 +776,34 @@ class Store:
         )
         return rows[0] if rows else None
 
-    def has_queued(self, session):
+    def has_queued(self, session, *, db=None):
         """Whether the session has a message that can start a turn."""
+        sql = f"SELECT 1 FROM inbox WHERE session = ? AND {self.STARTS} LIMIT 1"
+        if db is not None:
+            return db.execute(sql, (session,)).fetchone() is not None
+        return bool(self.query(sql, session))
+
+    def has_queued_input(self, session):
+        """Whether any unlogged non-stop inbox message is queued for `session`."""
         return bool(self.query(
-            f"SELECT 1 FROM inbox WHERE session = ? AND {self.STARTS} LIMIT 1",
+            "SELECT 1 FROM inbox WHERE session = ? AND status = 'queued' "
+            "AND kind != 'stop' LIMIT 1",
             session,
         ))
+
+    def has_queued_turn_after(self, session, inbox=None, *, db=None):
+        """Whether another non-stop, non-reply queued message will start a turn after `inbox`."""
+        sql = (
+            "SELECT 1 FROM inbox "
+            "WHERE session = ? AND status = 'queued' AND kind != 'stop' "
+            "AND json_extract(payload, '$.reply_to') IS NULL "
+            "AND (? IS NULL OR id != ?) "
+            "LIMIT 1"
+        )
+        args = (session, inbox, inbox)
+        if db is not None:
+            return db.execute(sql, args).fetchone() is not None
+        return bool(self.query(sql, *args))
 
     def waiting_sessions(self):
         """Sessions with messages that can start a turn, the longest waiting
@@ -655,33 +815,51 @@ class Store:
         return [row["session"] for row in rows]
 
     def steers(self, session, after, notices_only=False):
-        """Messages a running turn takes in: a client's sent after the turn began,
-        not a follow-up, and every queued notice. `notices_only`: once
-        the turn is stopped, its untaken messages go back to their sender."""
+        """Messages and notices that can join a running turn. `notices_only`:
+        once the turn is stopped, its untaken messages go back to their sender."""
         user = "0" if notices_only else (
             f"(kind = 'user' AND NOT {FOLLOW_UP} AND "
             "json_extract(payload, '$.reply_to') IS NULL)")
+        notice = "kind NOT IN ('user', 'stop')"
+        if self.turn_only_sources:
+            slots = ", ".join("?" for _ in self.turn_only_sources)
+            notice += f" AND kind NOT IN ({slots})"
         rows = self.query(
             "SELECT * FROM inbox WHERE session = ? AND status = 'queued' AND "
-            f"(({user} AND arrival > ?) OR {NOTICE}) ORDER BY arrival",
-            session, after,
+            f"(({user} AND arrival > ?) OR ({notice})) ORDER BY arrival",
+            session, after, *self.turn_only_sources,
         )
         found = []
         for row in rows:
             payload = json.loads(row["payload"])
             steer = {"text": payload["text"], "inbox": row["id"],
-                     "source": row["source"]}
+                     "source": row["source"], "arrival": row["arrival"]}
             # What it carries beside its text (a notice's sender's record,
             # its summary: jobs/store.py)
             for name in attribution.MESSAGE_FIELDS:
                 if payload.get(name) is not None:
                     steer[name] = payload[name]
+            if payload.get("completed_session"):
+                steer["completed_session"] = payload["completed_session"]
             if payload.get("entries"):
                 steer["entries"] = payload["entries"]
+            if isinstance(payload.get("ceiling"), dict):
+                steer["ceiling"] = payload["ceiling"]
+            if isinstance(payload.get("require_registration_id"), str):
+                steer["require_registration_id"] = payload["require_registration_id"]
             found.append(steer)
         return found
 
-    def deliveries(self, session, ids):
+    def deliveries(self, session, ids, *, owner_key=None):
+        if owner_key is not None:
+            rows = self.query(
+                "SELECT id, CASE WHEN json_extract(payload, '$.withdrawn') THEN "
+                "'withdrawn' ELSE status END AS delivery FROM inbox WHERE session = ? "
+                "AND owner_key = ? AND id IN (SELECT value FROM json_each(?))",
+                session, owner_key, json.dumps(ids),
+            )
+            found = {r["id"]: r["delivery"] for r in rows}
+            return found
         rows = self.query(
             "SELECT id, CASE WHEN json_extract(payload, '$.withdrawn') THEN "
             "'withdrawn' ELSE status END AS delivery FROM inbox WHERE session = ? "
@@ -717,27 +895,258 @@ class Store:
         """Finish withdrawal for a stop recovered from an older inbox."""
         return self.write(lambda db: self.withdraw_queued(db, session, after, before))
 
-    def admit_stop(self, msg_id, session, source, row):
+    def admit_stop(self, msg_id, session, source, row, *, actor=None,
+                   decline_ask=None, fingerprint=None, legacy_fingerprint=None,
+                   owner_key="", extra_writes=()):
         """Commit the stop and withdraw its pending steers and follow-ups together."""
+        payload = {
+            "turn": row["id"],
+            "turn_owner": row.get("owner_key", ""),
+            "admitted": True,
+        }
+        if actor is not None:
+            payload["actor"] = actor
+        if decline_ask is not None:
+            payload["decline_ask"] = decline_ask
+        if fingerprint is not None:
+            payload["fingerprint"] = fingerprint
+
         def change(db):
             prior = db.execute(
-                "SELECT session, kind FROM inbox WHERE id = ?", (msg_id,),
+                "SELECT session, kind, payload FROM inbox WHERE id = ? AND owner_key = ?",
+                (msg_id, owner_key),
             ).fetchone()
             if prior is not None:
                 if prior["session"] != session or prior["kind"] != "stop":
                     raise ValueError("message id already used")
+                if fingerprint is not None:
+                    prior_payload = json.loads(prior["payload"])
+                    prior_fp = prior_payload.get("fingerprint")
+                    if prior_fp is not None and prior_fp not in (fingerprint, legacy_fingerprint):
+                        raise ValueError("message id already used")
                 return []
+            if db.execute(
+                "SELECT 1 FROM message_replies WHERE owner_key = ? AND id = ?",
+                (owner_key, msg_id),
+            ).fetchone():
+                raise ValueError("message id already used")
             receipt = db.execute(
-                "INSERT INTO inbox (id, session, kind, source, payload, status, "
-                "created_at) VALUES (?, ?, 'stop', ?, ?, 'queued', ?)",
-                (msg_id, session, source, json.dumps({"turn": row["id"]}), time.time()),
+                "INSERT INTO inbox (id, owner_key, session, kind, source, payload, status, "
+                "created_at) VALUES (?, ?, ?, 'stop', ?, ?, 'queued', ?)",
+                (msg_id, owner_key, session, source, json.dumps(payload), time.time()),
             )
-            return self.withdraw_queued(db, session, row["arrival"], receipt.lastrowid)
+            withdrawn = self.withdraw_queued(db, session, row["arrival"], receipt.lastrowid)
+            db.execute(
+                "UPDATE inbox SET payload = json_set(payload, '$.withdrawn', json(?)) "
+                "WHERE arrival = ?",
+                (json.dumps(withdrawn), receipt.lastrowid),
+            )
+            for write_fn in extra_writes:
+                write_fn(db, session)
+            return withdrawn
 
         return self.write(change)
 
-    def mark_steer_done(self, msg_id):
+    def record_root_stop(self, msg_id, session, source, *, actor=None,
+                         fingerprint=None, legacy_fingerprint=None, owner_key="",
+                         withdraw_queued=False, extra_writes=()):
+        """Validate conflict, optionally withdraw queued turns, and persist root stop atomically."""
+        payload = {}
+        if actor is not None:
+            payload["actor"] = actor
+        if fingerprint is not None:
+            payload["fingerprint"] = fingerprint
+
+        def change(db):
+            prior = db.execute(
+                "SELECT session, kind, payload FROM inbox WHERE id = ? AND owner_key = ?",
+                (msg_id, owner_key),
+            ).fetchone()
+            if prior is not None:
+                if prior["session"] != session or prior["kind"] != "stop":
+                    raise ValueError("message id already used")
+                if fingerprint is not None:
+                    prior_payload = json.loads(prior["payload"])
+                    prior_fp = prior_payload.get("fingerprint")
+                    if prior_fp is not None and prior_fp not in (fingerprint, legacy_fingerprint):
+                        raise ValueError("message id already used")
+                return False, []
+            if db.execute(
+                "SELECT 1 FROM message_replies WHERE owner_key = ? AND id = ?",
+                (owner_key, msg_id),
+            ).fetchone():
+                raise ValueError("message id already used")
+            withdrawn = []
+            if withdraw_queued:
+                # Withdraw all queued user turns as wire message objects matching withdraw_queued().
+                withdrawn = self.withdraw_queued(db, session, -1, 1 << 62)
+                # Also withdraw any other non-stop queued inbox rows cleanly.
+                other_rows = db.execute(
+                    "SELECT arrival, id FROM inbox "
+                    "WHERE session = ? AND status = 'queued' AND kind != 'stop' "
+                    "ORDER BY arrival",
+                    (session,),
+                ).fetchall()
+                if other_rows:
+                    db.executemany(
+                        "UPDATE inbox SET status = 'done', "
+                        "payload = json_set(payload, '$.withdrawn', 1) "
+                        "WHERE arrival = ?",
+                        [(r["arrival"],) for r in other_rows],
+                    )
+            if withdrawn:
+                payload["withdrawn"] = withdrawn
+            db.execute(
+                "INSERT INTO inbox (id, owner_key, session, kind, source, payload, status, "
+                "created_at) VALUES (?, ?, ?, 'stop', ?, ?, 'done', ?)",
+                (msg_id, owner_key, session, source, json.dumps(payload), time.time()),
+            )
+            for write_fn in extra_writes:
+                write_fn(db, session)
+            return True, withdrawn
+
+        return self.write(change)
+
+    def record_stop(self, msg_id, session, source, *, actor=None, turn=None,
+                    turn_owner=None, decline_ask=None, fingerprint=None,
+                    legacy_fingerprint=None, result=None, owner_key=""):
+        """Persist a durable stop receipt when no active root turn takes it."""
+        payload = {}
+        if turn is not None:
+            payload["turn"] = turn
+        if turn_owner is not None:
+            payload["turn_owner"] = turn_owner
+        if actor is not None:
+            payload["actor"] = actor
+        if decline_ask is not None:
+            payload["decline_ask"] = decline_ask
+        if fingerprint is not None:
+            payload["fingerprint"] = fingerprint
+        if result is not None:
+            payload["result"] = result
+
+        def change(db):
+            prior = db.execute(
+                "SELECT session, kind, payload FROM inbox WHERE id = ? AND owner_key = ?",
+                (msg_id, owner_key),
+            ).fetchone()
+            if prior is not None:
+                if prior["session"] != session or prior["kind"] != "stop":
+                    raise ValueError("message id already used")
+                if fingerprint is not None:
+                    prior_payload = json.loads(prior["payload"])
+                    prior_fp = prior_payload.get("fingerprint")
+                    if prior_fp is not None and prior_fp not in (fingerprint, legacy_fingerprint):
+                        raise ValueError("message id already used")
+                return False
+            if db.execute(
+                "SELECT 1 FROM message_replies WHERE owner_key = ? AND id = ?",
+                (owner_key, msg_id),
+            ).fetchone():
+                raise ValueError("message id already used")
+            db.execute(
+                "INSERT INTO inbox (id, owner_key, session, kind, source, payload, status, "
+                "created_at) VALUES (?, ?, ?, 'stop', ?, ?, 'done', ?)",
+                (msg_id, owner_key, session, source, json.dumps(payload), time.time()),
+            )
+            return True
+
+        return self.write(change)
+
+    def withdraw_and_record_stop(
+        self, msg_id, session, source, arrival, *,
+        actor=None, turn=None, turn_owner=None, decline_ask=None,
+        fingerprint=None, legacy_fingerprint=None, owner_key="",
+    ):
+        """Withdraw a queued targeted turn and commit its stop receipt atomically."""
+        base_payload = {}
+        if turn is not None:
+            base_payload["turn"] = turn
+        if turn_owner is not None:
+            base_payload["turn_owner"] = turn_owner
+        if actor is not None:
+            base_payload["actor"] = actor
+        if decline_ask is not None:
+            base_payload["decline_ask"] = decline_ask
+        if fingerprint is not None:
+            base_payload["fingerprint"] = fingerprint
+
+        def change(db):
+            prior = db.execute(
+                "SELECT session, kind, payload FROM inbox WHERE id = ? AND owner_key = ?",
+                (msg_id, owner_key),
+            ).fetchone()
+            if prior is not None:
+                if prior["session"] != session or prior["kind"] != "stop":
+                    raise ValueError("message id already used")
+                prior_payload = json.loads(prior["payload"])
+                prior_fp = prior_payload.get("fingerprint")
+                if (
+                    fingerprint is not None
+                    and prior_fp is not None
+                    and prior_fp not in (fingerprint, legacy_fingerprint)
+                ):
+                    raise ValueError("message id already used")
+                saved = prior_payload.get("result")
+                if isinstance(saved, dict):
+                    return list(saved.get("withdrawn") or ()), saved
+                return list(prior_payload.get("withdrawn") or ()), None
+            if db.execute(
+                "SELECT 1 FROM message_replies WHERE owner_key = ? AND id = ?",
+                (owner_key, msg_id),
+            ).fetchone():
+                raise ValueError("message id already used")
+            withdrawn = self.withdraw_queued(db, session, arrival - 1, arrival + 1)
+            result = {
+                "stopped": bool(withdrawn),
+                "withdrawn": withdrawn,
+                "stopped_descendants": [],
+                "settled": True,
+            }
+            payload = {**base_payload, "withdrawn": withdrawn, "result": result}
+            db.execute(
+                "INSERT INTO inbox (id, owner_key, session, kind, source, payload, status, "
+                "created_at) VALUES (?, ?, ?, 'stop', ?, ?, 'done', ?)",
+                (msg_id, owner_key, session, source, json.dumps(payload), time.time()),
+            )
+            return withdrawn, result
+
+        return self.write(change)
+
+    def save_stop_result(self, msg_id, result, *, owner_key=None):
+        """Store the finalized stop result dict in the stop row's payload JSON."""
+        if owner_key is not None:
+            self.write(lambda db: db.execute(
+                "UPDATE inbox SET payload = json_set(payload, '$.result', json(?)) "
+                "WHERE id = ? AND owner_key = ? AND kind = 'stop'",
+                (json.dumps(result), msg_id, owner_key),
+            ))
+            return
+        self.write(lambda db: db.execute(
+            "UPDATE inbox SET payload = json_set(payload, '$.result', json(?)) "
+            "WHERE id = ? AND kind = 'stop'",
+            (json.dumps(result), msg_id),
+        ))
+
+    def mark_steer_done(self, msg_id, *, owner_key=None, arrival=None, session=None):
         """A steer is in the log; don't release the turn's claim."""
+        if arrival is not None:
+            self.write(lambda db: db.execute(
+                "UPDATE inbox SET status = 'done' WHERE arrival = ?", (arrival,),
+            ))
+            return
+        if owner_key is not None:
+            self.write(lambda db: db.execute(
+                "UPDATE inbox SET status = 'done' WHERE id = ? AND owner_key = ?",
+                (msg_id, owner_key),
+            ))
+            return
+        if session is not None:
+            self.write(lambda db: db.execute(
+                "UPDATE inbox SET status = 'done' WHERE id = ? AND session = ?",
+                (msg_id, session),
+            ))
+            return
         self.write(lambda db: db.execute(
             "UPDATE inbox SET status = 'done' WHERE id = ?", (msg_id,)))
 
@@ -747,26 +1156,36 @@ class Store:
             "AND kind = 'stop' AND status != 'done' ORDER BY arrival",
             session, row["arrival"],
         )
-        return [r for r in rows if json.loads(r["payload"]).get("turn", row["id"])
-                == row["id"]]
+        row_owner = row.get("owner_key", "")
+        matched = []
+        for candidate in rows:
+            payload = json.loads(candidate["payload"])
+            if payload.get("turn", row["id"]) != row["id"]:
+                continue
+            if payload.get("turn_owner", row_owner) != row_owner:
+                continue
+            matched.append(candidate)
+        return matched
 
-    def park(self, session, ask, turn):
+    def park(self, session, ask, turn, turn_owner="", turn_pins=None):
         """A turn parked on `ask` (its log record): the ask open, the session
         waiting, its rows in step with the log up to the ask. Kept once: the
         boot repair may write it again."""
         created_at = datetime.fromisoformat(ask.time).timestamp()
         entry = ask.entry
         call = entries.linked_to(entry, "asks_about") or ""
+        pins_json = json.dumps(turn_pins) if isinstance(turn_pins, dict) else turn_pins
 
         def change(db):
             db.execute(
-                "INSERT OR IGNORE INTO asks (id, session, call, turn, tool, command, "
-                "why, reason, about, status, created_at, choice_labels, kind, "
-                "requires_user) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?)",
-                (entry.id, session, call, turn, entry.get("tool"),
+                "INSERT OR IGNORE INTO asks (id, session, call, turn, turn_owner, turn_pins, "
+                "tool, command, why, reason, about, status, created_at, choice_labels, kind, "
+                "storage_notice, requires_user) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?)",
+                (entry.id, session, call, turn, turn_owner, pins_json, entry.get("tool"),
                  str(entry.get("command")), entry.get("why"), entry.get("reason"),
                  entry.get("about"), created_at, labels_of(ask),
-                 entry.get("kind", "permission"), attribution.requires_user(entry)),
+                 entry.get("kind", "permission"), entry.get("storage_notice"),
+                 attribution.requires_user(entry)),
             )
             db.execute(
                 "UPDATE sessions SET state = 'waiting', updated_at = ?, "
@@ -775,7 +1194,7 @@ class Store:
 
         self.write(change)
 
-    def close_ask(self, ask, reply, yes, source):
+    def close_ask(self, ask, reply, yes, source, *, arrival=None):
         """Its reply is in the log: the ask closed, the reply's row done, the
         session running again."""
         now = time.time()
@@ -788,7 +1207,14 @@ class Store:
                 "WHERE id = ?",
                 ("approved" if yes else "cancelled", now, reply, source, ask),
             )
-            db.execute("UPDATE inbox SET status = 'done' WHERE id = ?", (reply,))
+            if arrival is not None:
+                db.execute("UPDATE inbox SET status = 'done' WHERE arrival = ?", (arrival,))
+            else:
+                db.execute(
+                    "UPDATE inbox SET status = 'done' WHERE id = ? "
+                    "AND session = (SELECT session FROM asks WHERE id = ?)",
+                    (reply, ask),
+                )
             db.execute(
                 "UPDATE sessions SET state = 'running', updated_at = ? WHERE id = "
                 "(SELECT session FROM asks WHERE id = ?)", (now, ask),
@@ -796,7 +1222,11 @@ class Store:
 
         self.write(change)
 
-    def mark_clean_stop(self, msg_id):
+    def mark_clean_stop(self, msg_id, *, arrival=None):
+        if arrival is not None:
+            self.write(lambda db: db.execute(
+                "UPDATE inbox SET clean_stop = 1 WHERE arrival = ?", (arrival,)))
+            return
         self.write(lambda db: db.execute(
             "UPDATE inbox SET clean_stop = 1 WHERE id = ?", (msg_id,)))
 
@@ -822,6 +1252,20 @@ class Store:
         )
         return rows[0] if rows else None
 
+    def asks_for(self, session, *, turn=None):
+        """All asks (open and closed) for a session or turn, newest first."""
+        if turn is not None:
+            return self.query(
+                "SELECT * FROM asks WHERE session = ? AND turn = ? "
+                "ORDER BY COALESCE(closed_at, created_at) DESC",
+                session, turn,
+            )
+        return self.query(
+            "SELECT * FROM asks WHERE session = ? "
+            "ORDER BY COALESCE(closed_at, created_at) DESC",
+            session,
+        )
+
     def set_state(self, session, state):
         self.write(lambda db: db.execute(
             "UPDATE sessions SET state = ?, updated_at = ? WHERE id = ?",
@@ -836,31 +1280,133 @@ class Store:
             (msg_id, session, source, source, json.dumps(payload), time.time()),
         )
 
+    def save_turn_end(self, db, session, turn_end, *, owner_key=None):
+        """Save the end fields with a service's commit ahead of the log write."""
+        recorded_at = turn_end.get("time") or datetime.now().astimezone().isoformat(timespec="seconds")
+        end = {**turn_end, "time": recorded_at}
+        encoded = json.dumps(entries.thaw(end))
+        if owner_key is not None:
+            db.execute(
+                "UPDATE inbox SET payload = json_set(payload, '$.turn_end', json(?)) "
+                "WHERE id = ? AND owner_key = ? AND session = ? AND status IN ('queued', 'delivered')",
+                (encoded, end["inbox"], owner_key, session),
+            )
+            return
+        updated = db.execute(
+            "UPDATE inbox SET payload = json_set(payload, '$.turn_end', json(?)) "
+            "WHERE id = ? AND session = ? AND status = 'delivered'",
+            (encoded, end["inbox"], session),
+        )
+        if not updated.rowcount:
+            db.execute(
+                "UPDATE inbox SET payload = json_set(payload, '$.turn_end', json(?)) "
+                "WHERE arrival = ("
+                "SELECT arrival FROM inbox WHERE id = ? AND session = ? AND status = 'queued' "
+                "ORDER BY arrival LIMIT 1)",
+                (encoded, end["inbox"], session),
+            )
+
     def withdraw(self, msg_id):
         """A notice the model no longer needs: done, if no turn took it yet."""
         self.write(lambda db: db.execute(
             "UPDATE inbox SET status = 'done' WHERE id = ? AND status = 'queued'",
             (msg_id,)))
 
-    def rebuild(self, session, rows, records, services=()):
+    def rebuild(self, session, rows, records, services=(), *, receipt=None,
+                receipt_writes=(), record_receipt=True):
         """The session's rows as its log says (server/rebuild.py's
         KernelRows), and each service's (`services`: their `rebuild`), in one
-        transaction."""
+        transaction. `receipt_writes` run only when the receipt is applied."""
+
+        fork = entries.thaw(records[0].entry.get("forked_from")) if records else None
+        if not isinstance(fork, dict):
+            fork = {}
+        repair_inbox = (records[0].entry.get("repair_inbox")
+                        if records and timeline.matches_repair_header(records[0], session) else None)
 
         def change(db):
+            existing = db.execute(
+                "SELECT parent, forked_from, end_seq FROM sessions WHERE id = ?", (session,),
+            ).fetchone()
+            applied = True
+            if receipt is not None:
+                if record_receipt:
+                    inserted = db.execute(
+                        "INSERT OR IGNORE INTO turn_receipts (id, session) VALUES (?, ?)",
+                        (receipt.entry.id, session),
+                    )
+                    applied = bool(inserted.rowcount)
+                else:
+                    inbox_id = receipt.entry.get("inbox")
+                    inbox_row = (
+                        db.execute(
+                            "SELECT status FROM inbox WHERE session = ? AND id = ?",
+                            (session, inbox_id),
+                        ).fetchone()
+                        if inbox_id is not None else None
+                    )
+                    has_open_ask = (
+                        db.execute(
+                            "SELECT 1 FROM asks WHERE session = ? AND turn = ? AND status = 'open' LIMIT 1",
+                            (session, inbox_id),
+                        ).fetchone() is not None
+                        if inbox_id is not None else False
+                    )
+                    applied = (
+                        (inbox_row is not None and inbox_row["status"] != "done")
+                        or (existing is not None and existing["end_seq"] < receipt.seq)
+                        or has_open_ask
+                    )
+            merged_fork = existing["forked_from"] if existing is not None else None
+            if existing is not None and fork and existing["parent"] == fork.get("session"):
+                if merged_fork is None:
+                    merged_fork = json.dumps(fork)
+                else:
+                    enriched = merge_fork_metadata(json.loads(merged_fork), fork)
+                    if enriched is not None:
+                        merged_fork = json.dumps(enriched)
             db.execute(
-                "UPDATE sessions SET state = ?, end_seq = ?, log_seq = ? "
-                "WHERE id = ?", (rows.state, rows.end_seq, rows.log_seq, session),
+                "UPDATE sessions SET state = ?, end_seq = ?, log_seq = ?, "
+                "forked_from = ? WHERE id = ?",
+                (rows.state, rows.end_seq, rows.log_seq, merged_fork, session),
             )
-            db.execute("DELETE FROM asks WHERE session = ?", (session,))
+            preserved_pins = {
+                row["id"]: row["turn_pins"]
+                for row in db.execute(
+                    "SELECT id, turn_pins FROM asks WHERE session = ? AND turn_pins IS NOT NULL",
+                    (session,),
+                ).fetchall()
+            }
+            if repair_inbox is None:
+                db.execute("DELETE FROM asks WHERE session = ?", (session,))
+            else:
+                # The owning ask's durable row can outlive a lost header and turn prefix.
+                owner = attribution.entry_owner_key(records[0].entry.get("repair_turn_end") or {})
+                db.execute("DELETE FROM asks WHERE session = ? AND (turn != ? OR turn_owner != ?)",
+                           (session, repair_inbox, owner))
+                if (receipt is not None and receipt.seq == 2 and receipt.entry.get("inbox") == repair_inbox
+                        and attribution.entry_owner_key(receipt.entry) == owner):
+                    db.execute(
+                        "UPDATE asks SET status = 'cancelled', closed_at = ? "
+                        "WHERE session = ? AND turn = ? AND turn_owner = ? AND status = 'open'",
+                        (datetime.fromisoformat(receipt.time).timestamp(), session, repair_inbox, owner),
+                    )
             db.executemany(
-                "INSERT INTO asks (id, session, call, turn, tool, command, why, "
+                "INSERT INTO asks (id, session, call, turn, turn_owner, turn_pins, tool, command, why, "
                 "reason, about, status, created_at, closed_at, reply, source, "
-                "choice_labels, kind, requires_user) "
-                "VALUES (:id, :session, :call, :turn, :tool, :command, :why, "
+                "choice_labels, kind, storage_notice, requires_user) "
+                "VALUES (:id, :session, :call, :turn, :turn_owner, :turn_pins, :tool, :command, :why, "
                 ":reason, :about, :status, :created_at, :closed_at, :reply, "
-                ":source, :choice_labels, :kind, :requires_user)",
-                [{**ask, "session": session} for ask in rows.asks],
+                ":source, :choice_labels, :kind, :storage_notice, :requires_user)",
+                [
+                    {
+                        **ask,
+                        "session": session,
+                        "turn_owner": ask.get("turn_owner", ""),
+                        "turn_pins": preserved_pins.get(ask["id"]),
+                    }
+                    for ask in rows.asks
+                ],
             )
             turn = rows.open_turn
             if turn:
@@ -869,30 +1415,77 @@ class Store:
                 kind = source if attribution.is_notice(entry) else "user"
                 payload = {"text": attribution.delivered_text(entry), "handled_as":
                            "queued" if entry.get("queued") else "started"}
+                if "require_registration_id" in (entry.fields or {}):
+                    payload["require_registration_id"] = entries.thaw(
+                        entry.get("require_registration_id"),
+                    )
                 # An existing follow-up must still sort after the turn it follows.
-                db.execute(
-                    "INSERT INTO inbox (arrival, id, session, kind, source, payload, "
-                    "status, created_at) VALUES "
-                    "((SELECT COALESCE(MIN(arrival), 0) - 1 FROM inbox), "
-                    "?, ?, ?, ?, ?, 'delivered', ?) "
-                    "ON CONFLICT(id) DO NOTHING",
-                    (entry.get("inbox"), session, kind, source, json.dumps(payload),
-                     datetime.fromisoformat(turn.time).timestamp()),
+                turn_actor = entry.get("actor")
+                turn_owner = (
+                    ""
+                    if not isinstance(turn_actor, Mapping) or attribution.is_user_actor(turn_actor)
+                    else f"{turn_actor.get('kind')}:{turn_actor.get('id')}"
                 )
-            for id, status in rows.inbox.items():
-                db.execute(
-                    "UPDATE inbox SET status = ? WHERE id = ? AND session = ?",
-                    (status, id, session),
-                )
-                found = db.execute(
-                    "SELECT arrival FROM inbox WHERE id = ?", (id,)
+                existing_turn = db.execute(
+                    "SELECT 1 FROM inbox WHERE id = ? AND owner_key = ? AND session = ? LIMIT 1",
+                    (entry.get("inbox"), turn_owner, session),
                 ).fetchone()
-                if status == "done" and found is not None:
-                    stops_done(db, session, found[0])
+                if existing_turn is None:
+                    db.execute(
+                        "INSERT INTO inbox (arrival, id, owner_key, session, kind, source, "
+                        "payload, status, created_at) VALUES "
+                        "((SELECT COALESCE(MIN(arrival), 0) - 1 FROM inbox), "
+                        "?, ?, ?, ?, ?, ?, 'delivered', ?) "
+                        "ON CONFLICT(owner_key, id) DO NOTHING",
+                        (entry.get("inbox"), turn_owner, session, kind, source, json.dumps(payload),
+                         datetime.fromisoformat(turn.time).timestamp()),
+                    )
+            scoped_inbox = getattr(rows, "inbox_scoped", None)
+            if scoped_inbox:
+                for (owner_scope, id), status in scoped_inbox.items():
+                    db.execute(
+                        "UPDATE inbox SET status = ? WHERE id = ? AND owner_key = ? AND session = ?",
+                        (status, id, owner_scope, session),
+                    )
+                    found = db.execute(
+                        "SELECT arrival FROM inbox WHERE id = ? AND owner_key = ? AND session = ?",
+                        (id, owner_scope, session),
+                    ).fetchone()
+                    if status == "done" and found is not None:
+                        stops_done(db, session, found[0])
+            else:
+                for id, status in rows.inbox.items():
+                    db.execute(
+                        "UPDATE inbox SET status = ? WHERE id = ? AND session = ?",
+                        (status, id, session),
+                    )
+                    found = db.execute(
+                        "SELECT arrival FROM inbox WHERE id = ? AND session = ?",
+                        (id, session),
+                    ).fetchone()
+                    if status == "done" and found is not None:
+                        stops_done(db, session, found[0])
+            if receipt is not None:
+                self.settle_receipt(db, session, receipt)
             for rebuild in services:
                 rebuild(db, session, records)
+            if applied:
+                for write in receipt_writes:
+                    write(db)
+            return applied
 
-        self.write(change)
+        return self.write(change)
+
+    @staticmethod
+    def settle_receipt(db, session, receipt):
+        """End the owning ask and retire submissions still waiting to answer it."""
+        inbox = receipt.entry.get("inbox")
+        db.execute(
+            "UPDATE inbox SET status = 'done' WHERE session = ? AND status != 'done' "
+            "AND json_extract(payload, '$.reply_to') IN "
+            "(SELECT id FROM asks WHERE session = ? AND turn = ? AND status != 'open')",
+            (session, session, inbox),
+        )
 
     def unfinished_rows(self):
         """Rows not done, oldest first: what the boot repair looks at."""
@@ -914,8 +1507,7 @@ class Store:
     def sessions(self):
         """Every session, the most recently active first."""
         return self.query(
-            "SELECT * FROM sessions ORDER BY (state = 'waiting') DESC, "
-            "updated_at DESC, created_at DESC"
+            "SELECT * FROM sessions ORDER BY updated_at DESC, created_at DESC"
         )
 
     def sessions_by_ids(self, sessions):
@@ -928,26 +1520,73 @@ class Store:
             json.dumps(sids),
         )
 
-    # Each message that changes something, run once by its id
+    # Each message that changes something, run once by (owner_key, id)
     # (server/idempotency.py)
 
-    def message_reply(self, msg_id):
-        """The id's row in message_replies, or None."""
-        rows = self.query("SELECT * FROM message_replies WHERE id = ?", msg_id)
+    def message_reply(self, msg_id, *, owner_key=None):
+        """The (owner_key, id) row in message_replies (or by id when owner_key is None)."""
+        if owner_key is None:
+            rows = self.query(
+                "SELECT * FROM message_replies WHERE id = ?",
+                msg_id,
+            )
+            return rows[0] if rows else None
+        rows = self.query(
+            "SELECT * FROM message_replies WHERE owner_key = ? AND id = ?",
+            owner_key, msg_id,
+        )
         return rows[0] if rows else None
 
-    def claim_reply(self, msg_id, message, request_hash):
-        """The id claimed before its message runs; IntegrityError if taken."""
-        self.write(lambda db: db.execute(
-            "INSERT INTO message_replies (id, message, request_hash, state, "
-            "created_at) VALUES (?, ?, ?, 'running', ?)",
-            (msg_id, message, request_hash, time.time())))
+    def claim_reply(self, msg_id, message, request_hash, *, owner_key=""):
+        """The (owner_key, id) claimed before its message runs; IntegrityError or ValueError if taken."""
+        def change(db):
+            if db.execute(
+                "SELECT 1 FROM inbox WHERE owner_key = ? AND id = ?",
+                (owner_key, msg_id),
+            ).fetchone():
+                raise ValueError("message id already used")
+            db.execute(
+                "INSERT INTO message_replies (owner_key, id, message, request_hash, state, "
+                "created_at) VALUES (?, ?, ?, ?, 'running', ?)",
+                (owner_key, msg_id, message, request_hash, time.time()),
+            )
 
-    def keep_reply(self, msg_id, reply):
+        self.write(change)
+
+    @staticmethod
+    def keep_reply_in_tx(db, msg_id, reply, *, owner_key="", message=None, request_hash=None):
+        """Persist a completed reply inside the caller's existing SQLite transaction."""
+        if message is not None and request_hash is not None:
+            if db.execute(
+                "SELECT 1 FROM inbox WHERE owner_key = ? AND id = ?",
+                (owner_key, msg_id),
+            ).fetchone():
+                raise ValueError("message id already used")
+            db.execute(
+                "INSERT INTO message_replies (owner_key, id, message, request_hash, state, "
+                "reply, created_at) VALUES (?, ?, ?, ?, 'done', ?, ?) "
+                "ON CONFLICT(owner_key, id) DO UPDATE SET state = 'done', reply = excluded.reply",
+                (owner_key, msg_id, message, request_hash, reply, time.time()),
+            )
+            return
+        db.execute(
+            "UPDATE message_replies SET state = 'done', reply = ? "
+            "WHERE owner_key = ? AND id = ?",
+            (reply, owner_key, msg_id),
+        )
+
+    def keep_reply(self, msg_id, reply, *, owner_key=""):
         """The id's message has run: its reply (JSON) kept."""
+        self.write(lambda db: self.keep_reply_in_tx(
+            db, msg_id, reply, owner_key=owner_key,
+        ))
+
+    def delete_reply(self, msg_id, *, owner_key=""):
+        """Drop an uncommitted running claim when a pre-mutation check aborts."""
         self.write(lambda db: db.execute(
-            "UPDATE message_replies SET state = 'done', reply = ? WHERE id = ?",
-            (reply, msg_id)))
+            "DELETE FROM message_replies WHERE owner_key = ? AND id = ? AND state = 'running'",
+            (owner_key, msg_id),
+        ))
 
     def cut_off_replies(self):
         """At a start: the ids a stop left running were cut off."""
@@ -993,15 +1632,26 @@ class Store:
         sqlite3.IntegrityError, and nothing is written."""
         now = time.time()
         made = row.get("created_at") or now
+        fork = row.get("forked_from")
 
         def change(db):
+            commissioned = row.get("commissioned_by")
+            if isinstance(commissioned, attribution.Actor):
+                commissioned = json.dumps(commissioned.to_dict())
+            elif isinstance(commissioned, dict):
+                commissioned = json.dumps(commissioned)
+            pins_data = row.get("pins")
+            if isinstance(pins_data, dict):
+                pins_data = json.dumps(pins_data)
             db.execute(
-                "INSERT INTO sessions (id, title, source, model, mode, workspace, "
-                "switch, parent, started_by, seen_seq, state, created_at, "
-                "updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'idle', ?, ?)",
+                "INSERT INTO sessions (id, title, source, model, mode, network, workspace, "
+                "confinement, switch, parent, forked_from, started_by, commissioned_by, "
+                "pins, seen_seq, state, created_at, "
+                "updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'idle', ?, ?)",
                 (session, row["title"], row["source"], row["model"], row["mode"],
-                 row["workspace"], row.get("switch"), row.get("parent"),
-                 row.get("started_by"), row.get("seen_seq", 0), made,
+                 row["network"], row["workspace"], row.get("confinement"), row.get("switch"), row.get("parent"),
+                 json.dumps(entries.thaw(fork)) if fork is not None else None,
+                 row.get("started_by"), commissioned, pins_data, row.get("seen_seq", 0), made,
                  max(made, row.get("updated_at") or made)),
             )
             if rows_beside is not None:
@@ -1009,11 +1659,32 @@ class Store:
 
         self.write(change)
 
-    def update_session(self, session, **fields):
+    def update_session(self, session, *, extra_write=None, **fields):
         names = ", ".join(f"{name} = ?" for name in fields)
-        self.write(lambda db: db.execute(
-            f"UPDATE sessions SET {names} WHERE id = ?",
-            (*fields.values(), session)))
+
+        def change(db):
+            db.execute(
+                f"UPDATE sessions SET {names} WHERE id = ?",
+                (*fields.values(), session),
+            )
+            if extra_write is not None:
+                extra_write(db)
+
+        self.write(change)
+
+    def touch_sessions(self, sessions):
+        """Mark named sessions as changed for list cache refresh and watchers."""
+        targets = sorted({sid for sid in sessions if sid})
+        if not targets:
+            return
+
+        def change(db):
+            db.executemany(
+                "INSERT OR IGNORE INTO _touched_sessions (id) VALUES (?)",
+                [(sid,) for sid in targets],
+            )
+
+        self.write(change)
 
     def forget(self, session, tables=()):
         """Every row of the session, its log already moved to the trash.
@@ -1027,12 +1698,12 @@ class Store:
         self.write(change)
 
 
-def close_all(writer, readers):
+def close_all(writer, readers, readers_ready):
     """The writer stopped once what waits is committed, and every read
     connection closed (a store closed, or let go of)."""
     writer.stop()
-    while True:
-        try:
-            readers.get_nowait().close()
-        except queue.Empty:
-            return
+    with readers_ready:
+        idle = tuple(readers)
+        readers.clear()
+    for db in idle:
+        db.close()

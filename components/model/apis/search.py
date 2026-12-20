@@ -5,6 +5,7 @@ from urllib.parse import urlsplit
 
 import httpx2
 
+from components.model.apis.transport import client as http_client
 from components.model.apis.http_errors import response_error_text, status_error_text
 
 REDIRECTED = "The service redirected the lookup."
@@ -78,26 +79,20 @@ def is_http_url(value):
         return False
 
 
-def http_error(status, *, body=None, key=None):
+def http_error(status, *, body=None):
     return SearchError(status_error_text(
-        status, REDIRECTED, body=body, key=key,
+        status, REDIRECTED, body=body,
     ))
 
 
-def client(seconds, transport):
-    return httpx2.Client(
-        timeout=seconds, transport=transport, follow_redirects=False,
-    )
-
-
-def post_json(url, body, headers, seconds, transport, check, *, key=None):
+def post_json(url, body, headers, seconds, transport, check):
     """Send once and read JSON. Auth and any task data stay at this URL."""
     try:
-        with client(seconds, transport) as http:
+        with http_client(url, timeout=seconds, transport=transport) as http:
             check()
             reply = http.post(url, json=body, headers=headers)
             if not reply.is_success:
-                raise SearchError(response_error_text(reply, REDIRECTED, key=key))
+                raise SearchError(response_error_text(reply, REDIRECTED))
             return reply.json()
     except httpx2.TimeoutException:
         raise SearchError(f"The service gave no response within {seconds:g} s.") \

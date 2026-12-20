@@ -16,7 +16,7 @@ export function register(host) {
           await change("grant/forget", { session, grant: grant.id });
           section.remove();
         } catch (error) {
-          alert(error.message);
+          host.dom.notify(error.message);
         }
       });
       section.append(forget);

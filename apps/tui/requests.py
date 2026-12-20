@@ -1,7 +1,6 @@
-"""The full screen's requests to ZERO's server, off its drawing thread (design
-rule 12): one thread takes them in the order they were made, so a slow or
-hung server leaves the screen drawing and its keys working, and what a
-request returns goes back to the screen to be shown.
+"""Run ordered server requests off Textual's drawing thread and deliver
+their results on the UI loop. Independent lanes keep stop and navigation
+responsive during a slow upload, lookup or recording.
 """
 
 import queue
@@ -15,36 +14,38 @@ WAITING_MAX = 32
 class Requests:
     """`submit(work, then, failed, lane="normal")`: runs `work()` off the
     drawing thread, then hands `then(result)` or `failed(error)` to `deliver`.
-    Normal requests run in FIFO order on one worker; `upload` and `urgent`
-    (such as stop) run on dedicated lanes so slow uploads never block stop."""
+    The normal lane preserves edit order. Status, lookups, uploads, dictation and
+    urgent actions each have their own bounded queue, started on first use."""
 
     def __init__(self, deliver, waiting_max=WAITING_MAX):
         self.deliver = deliver
         self.waiting = queue.Queue(maxsize=waiting_max)
         self.lanes = {
             "normal": self.waiting,
+            "lookup": queue.Queue(maxsize=waiting_max),
+            "status": queue.Queue(maxsize=waiting_max),
             "upload": queue.Queue(maxsize=waiting_max),
+            "dictation": queue.Queue(maxsize=waiting_max),
             "urgent": queue.Queue(maxsize=waiting_max),
         }
         # Requests submitted and not yet answered, the one running included
         self.open = 0
         self.settled = threading.Condition()
         self.threads = {}
-        for name, box in self.lanes.items():
-            thread_name = "tui-requests" if name == "normal" else f"tui-{name}"
-            thread = threading.Thread(
-                target=self.run, args=(box,), name=thread_name, daemon=True,
-            )
-            thread.start()
-            self.threads[name] = thread
-        self.thread = self.threads["normal"]
 
     def submit(self, work, then=None, failed=None, *, lane="normal"):
-        box = self.lanes.get(lane, self.waiting)
+        box = self.lanes[lane]
         try:
             with self.settled:
                 self.open += 1
-            box.put_nowait((work, then, failed))
+                box.put_nowait((work, then, failed))
+                if lane not in self.threads:
+                    name = "tui-requests" if lane == "normal" else f"tui-{lane}"
+                    worker = threading.Thread(target=self.run, args=(box,), name=name, daemon=True)
+                    worker.start()
+                    self.threads[lane] = worker
+        except queue.ShutDown:
+            self.done()
         except queue.Full:
             self.done()
             error = TimeoutError(
@@ -54,11 +55,11 @@ class Requests:
             if failed is not None:
                 failed(error)
 
-    def run(self, box=None):
-        box = box or self.waiting
+    def run(self, box):
         while True:
-            work, then, failed = box.get()
-            if work is None:
+            try:
+                work, then, failed = box.get()
+            except queue.ShutDown:
                 return
             try:
                 result = work()
@@ -84,7 +85,4 @@ class Requests:
     def stop(self):
         """The threads end after the requests already waiting."""
         for box in self.lanes.values():
-            try:
-                box.put_nowait((None, None, None))
-            except queue.Full:
-                pass
+            box.shutdown()

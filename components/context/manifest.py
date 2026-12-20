@@ -53,6 +53,9 @@ def prepare_session(build: SessionBuild):
     )
     # The session's line in characters: the room found tools' schemas share.
     build.tool_context["line_chars"] = line_chars
+    build.tool_context["compaction_line"] = lambda: room.line(
+        build.limits, build.server.context_window,
+    )
 
 
 def session_hooks(build: SessionBuild):

@@ -1,9 +1,8 @@
 """Limits: why a turn stops or has a call refused.
 
 stops.py: what ends a turn with its reason (malformed replies in a row).
-repeats.py: a call made again soon isn't run. A full context ends nothing:
-it is compacted (context/). How long a turn runs and what it spends is its
-budget, the user's (rounds/).
+repeats.py: suppress duplicates until the next serial call.
+A full context is compacted. The caller sets any time or spend limits.
 """
 
 from settings import Setting
@@ -14,5 +13,5 @@ SETTINGS = (
     # After this the same call runs again: the world it looks at may have
     # changed (a download grew, a service came up)
     Setting("repeat_after_seconds", "Limits",
-            "Seconds before the same call runs again", 30, "number"),
+            "Maximum age of a duplicate result in seconds", 30, "number"),
 )

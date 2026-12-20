@@ -15,8 +15,7 @@ import paths
 
 def folder_of(log_path):
     """A session's results folder, from its log's path."""
-    log_path = Path(log_path)
-    return log_path.parent / "results" / log_path.stem
+    return paths.session_results_folder(log_path)
 
 
 def save(folder, name, text):

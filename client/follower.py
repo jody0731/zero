@@ -26,10 +26,20 @@ class Follower:
         # True once the server was stopped by hand: following ended on purpose
         self.stopped = False
         self.leaving = threading.Event()
+        self.ended = threading.Event()
         self.lock = threading.Lock()
         self.stream = None
 
+    def is_running(self):
+        return not (self.stopped or self.leaving.is_set() or self.ended.is_set())
+
     def run(self):
+        try:
+            self._follow()
+        finally:
+            self.ended.set()
+
+    def _follow(self):
         reconnecting = False
         while not self.leaving.is_set():
             try:
@@ -91,6 +101,7 @@ class Follower:
                 self.leaving.wait(0.2)
 
     def failed(self, error):
+        self.ended.set()
         if not self.leaving.is_set():
             self.emit(f"ZERO: could not follow {self.state.session}: {error}")
 

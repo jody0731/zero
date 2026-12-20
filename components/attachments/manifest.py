@@ -27,10 +27,9 @@ def prepare_session(build: SessionBuild):
         add_shown(attachments_dir)
     else:
         build.state.setdefault("sandbox_shown", []).append(attachments_dir)
-    for key in ("sandbox", "read_only_sandbox"):
-        box = build.state.get(key)
-        if box is not None and hasattr(box, "own_attachments"):
-            box.own_attachments = attachments_dir
+    box = build.state.get("sandbox")
+    if hasattr(box, "own_attachments"):
+        box.own_attachments = attachments_dir
 
 
 def service(build: ServiceBuild):

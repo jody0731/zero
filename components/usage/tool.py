@@ -1,14 +1,8 @@
-"""`usage`: what this session has used, ZERO's to read whenever it weighs a
-means (principle 3: its own estimate is the yardstick, and no limit stops
-it).
+"""Current turn and session use, including descendant usage."""
 
-The session's use comes from its log (spend.py); its subagents' from the
-server that hands it `session_use.subagents` (subagents/service.py), none
-without one.
-"""
-
+from components.usage.prompts import PROMPTS
 from core.tools import tool
-from components.usage.spend import against_estimate, describe, tokens_text
+from components.usage.spend import describe, tokens_text
 
 NOT_HERE = "Usage isn't available in this session."
 # The context's size as the last call's server counted it, and what a step
@@ -21,25 +15,19 @@ def subagent_line(entry):
     """One subagent as `usage` lists it."""
     line = (f"- {entry['id']} \"{entry['title']}\" ({entry['state']}): "
             f"{describe(entry['use'])}")
-    if entry.get("estimate"):
-        line += ", " + against_estimate(entry["use"], *entry["estimate"])
     return line
 
 
 @tool(
-    "What this session has used so far: this turn's and the whole session's "
-    "working time, the tokens of its model calls (in, the share from the "
-    "cache, out) and their total in weighted tokens. The session's counts "
-    "every subagent under it; "
-    "each subagent this session started is listed with its use, its own "
-    "subagents' counted in, against the estimate it was started with. Then "
-    "the context's size now, as the last call's server counted it, and what "
-    "a step counts for reading it again.",
+    PROMPTS,
+    injected=("session_use", "compaction_line", "active_budget_weighted_tokens",
+              "active_timeout_seconds"),
     summary=lambda args: "usage: this session's",
     traits=("changing",),
     metadata={"permissions": {"needs_permission": lambda args: False}},
 )
-def usage(session_use=None):
+def usage(session_use=None, compaction_line=None, active_budget_weighted_tokens=None,
+          active_timeout_seconds=None):
     """`session_use`: the session's (spend.SessionUse), from the assembly."""
     if session_use is None:
         return NOT_HERE
@@ -60,6 +48,13 @@ def usage(session_use=None):
     if context is not None:
         tokens, step = context
         lines.append(CONTEXT.format(tokens=tokens, step=tokens_text(step)))
+    if compaction_line and (line := compaction_line()) is not None:
+        room = f" ({max(0, line - context[0]):,} tokens left)" if context else ""
+        lines.append(f"Auto-compaction line: {line:,} tokens{room}.")
+    if active_budget_weighted_tokens is not None:
+        lines.append(f"budget_weighted_tokens: {active_budget_weighted_tokens:,}.")
+    if active_timeout_seconds is not None:
+        lines.append(f"turn_timeout_seconds: {active_timeout_seconds:g}.")
     if found:
         lines.append("Its subagents:")
         lines += [subagent_line(entry) for entry in found]

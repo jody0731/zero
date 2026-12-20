@@ -183,47 +183,6 @@ def walk(entry, origin=None, created_at=None, depth=0, *, include_private=True,
                         include_private=include_private, stop_at=stop_at)
 
 
-def _transform(value, fn):
-    if isinstance(value, str):
-        text = fn(value)
-        if type(text) is not str:
-            raise EntryError("a text transform must return a string")
-        return value if value == text else text
-    if isinstance(value, Mapping):
-        changed = {key: _transform(item, fn) for key, item in value.items()}
-        if any(changed[key] is not item for key, item in value.items()):
-            return MappingProxyType(changed)
-    elif isinstance(value, tuple):
-        changed = tuple(_transform(item, fn) for item in value)
-        if any(after is not before for before, after in zip(value, changed)):
-            return changed
-    return value
-
-
-def transform_text(entry, fn):
-    """Transform the strings in entry data, sharing everything unchanged.
-    Keys, numbers and an entry whose spec says `redact=False` (its ids,
-    digests and byte counts are structure, never prose) stay as they are."""
-    spec = SPECS.get(entry.type)
-    if spec is not None and not spec.redact:
-        return entry
-    fields = _transform(entry.fields, fn)
-    extra = _transform(entry.extra, fn)
-    children = tuple(transform_text(child, fn) for child in entry.entries or ())
-    if not any(a is not b for a, b in zip(children, entry.entries or ())):
-        children = entry.entries
-    if fields is entry.fields and extra is entry.extra and children is entry.entries:
-        return entry
-    # Only JSON data changes here. Entry authority is assigned by the envelope.
-    result = object.__new__(Entry)
-    for name in (*ENVELOPE, "_nulls"):
-        object.__setattr__(result, name, getattr(entry, name))
-    object.__setattr__(result, "fields", fields)
-    object.__setattr__(result, "extra", extra)
-    object.__setattr__(result, "entries", children)
-    return result
-
-
 def text(entry):
     return entry.get("text", "")
 
@@ -245,7 +204,6 @@ class EntrySpec:
     required_fields: tuple[str, ...] = ()
     public_fields: tuple[str, ...] = ()
     replay_notice: object = None
-    redact: bool = True
 
 
 SPECS = {}
@@ -255,7 +213,12 @@ _ROLES = {}
 def add(*specs):
     """Register declarations at assembly time."""
     for spec in specs:
-        if spec.type in SPECS or (spec.role is not None and spec.role in _ROLES):
+        existing = SPECS.get(spec.type)
+        if existing is not None:
+            if existing == spec and (spec.role is None or _ROLES.get(spec.role) == spec):
+                continue
+            raise EntryError(f"entry already declared: {spec.type}")
+        if spec.role is not None and spec.role in _ROLES:
             raise EntryError(f"entry already declared: {spec.type}")
         SPECS[spec.type] = spec
         if spec.role is not None:
@@ -333,7 +296,7 @@ def public(entry):
     return found
 
 
-def ensure_executable(entry, *, origin=None):
+def ensure_executable(entry, *, origin=None, tool_namespace=None, allow_tool_calls=True):
     """Validate the complete model reply before allowing any call to run."""
     if (entry.origin or origin) != "model":
         raise EntryError("an executable reply must come from the model")
@@ -394,6 +357,10 @@ def ensure_executable(entry, *, origin=None):
                         f"hosted output cannot contain executable entry: {child.type}"
                     )
         if has(node, "executable"):
+            if not allow_tool_calls:
+                raise UnsupportedCondition("The reply called a tool when tool calls were disabled.")
+            if fields.get("namespace") != tool_namespace:
+                raise UnsupportedCondition("the model used an undeclared tool namespace")
             identifier = call_id(node)
             if (effective != "model" or not nonempty(identifier) or identifier in seen
                     or ("call_id" in fields and not nonempty(fields["call_id"]))):

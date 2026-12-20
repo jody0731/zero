@@ -1,6 +1,5 @@
 """systemd's units for ZERO's HTTP door, kept as an install changes: written
-by `zero install`, by a clone's move to its first release and by `zero
-update`, removed by `zero uninstall` (apps/http_door/systemd_units.py does
+by `zero install`, removed by `zero uninstall` (operating_system/linux/activation.py does
 it, run as the door's own entry, which the command line never imports).
 
 Only for the usual home (~/.zero): a test's home, a copy of the user's (the
@@ -31,7 +30,9 @@ def keep(action, command=None, run=subprocess.run):
     argv = ([str(command), "http-door", action] if command is not None
             else [*own_python(), str(HTTP_DOOR_SCRIPT), action])
     try:
-        run(argv, timeout=UNITS_SECONDS)
+        run(argv, timeout=UNITS_SECONDS, check=action == "uninstall")
     except (OSError, subprocess.SubprocessError) as error:
+        if action == "uninstall":
+            raise OSError(f"Could not remove ZERO's HTTP door units: {error}") from error
         print(f"ZERO's HTTP door's units: {error}", file=sys.stderr)
     return True

@@ -1,0 +1,181 @@
+{
+  "messages": {
+    "prompts/list": {
+      "about": "List standing files, System Prompts blocks and validation diagnostics.",
+      "fields": {
+        "source": {
+          "type": "string"
+        },
+        "workspace": {
+          "type": "string"
+        },
+        "session": {
+          "type": "string"
+        }
+      },
+      "stamp_source": true,
+      "reply": {
+        "blocks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        }
+      }
+    },
+    "prompts/show": {
+      "about": "Read one prompt with its revision and diff against the shipped text.",
+      "fields": {
+        "source": {
+          "type": "string"
+        },
+        "workspace": {
+          "type": "string"
+        },
+        "session": {
+          "type": "string"
+        },
+        "prompt": {
+          "type": "string"
+        }
+      },
+      "stamp_source": true,
+      "reply": {
+        "item": {
+          "type": "object",
+          "additionalProperties": true
+        }
+      },
+      "required": [
+        "prompt"
+      ]
+    },
+    "prompts/validate": {
+      "about": "Check one edit and compute its diff without writing.",
+      "fields": {
+        "source": {
+          "type": "string"
+        },
+        "workspace": {
+          "type": "string"
+        },
+        "session": {
+          "type": "string"
+        },
+        "prompt": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "stamp_source": true,
+      "reply": {
+        "item": {
+          "type": "object",
+          "additionalProperties": true
+        }
+      },
+      "required": [
+        "prompt",
+        "text"
+      ]
+    },
+    "prompts/set": {
+      "about": "Save a System Prompts edit at the reviewed revision.",
+      "fields": {
+        "source": {
+          "type": "string"
+        },
+        "workspace": {
+          "type": "string"
+        },
+        "session": {
+          "type": "string"
+        },
+        "prompt": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "string"
+        }
+      },
+      "stamp_source": true,
+      "changes": true,
+      "reply": {},
+      "required": [
+        "prompt",
+        "text",
+        "revision"
+      ]
+    },
+    "prompts/reset": {
+      "about": "Restore a standing file, a prompt block or one owner's shipped prompts.",
+      "fields": {
+        "source": {
+          "type": "string"
+        },
+        "workspace": {
+          "type": "string"
+        },
+        "session": {
+          "type": "string"
+        },
+        "prompt": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "string"
+        }
+      },
+      "stamp_source": true,
+      "changes": true,
+      "reply": {},
+      "required": [
+        "prompt",
+        "revision"
+      ]
+    },
+    "prompts/render": {
+      "about": "Preview the model's assembled opening and active tool schemas without a model call.",
+      "fields": {
+        "source": {
+          "type": "string"
+        },
+        "workspace": {
+          "type": "string"
+        },
+        "session": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "mode": {
+          "enum": [
+            "workspace",
+            "readOnly",
+            "full"
+          ]
+        },
+        "network": {
+          "enum": [
+            "on",
+            "off"
+          ]
+        }
+      },
+      "stamp_source": true,
+      "reply": {
+        "preview": {
+          "type": "object",
+          "additionalProperties": true
+        }
+      }
+    }
+  }
+}

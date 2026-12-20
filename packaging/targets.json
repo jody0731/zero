@@ -1,0 +1,20 @@
+{
+  "x86_64-linux": {
+    "triple": "x86_64-unknown-linux-gnu",
+    "sha256": "0c471af8dc59b214f8b0ed2ebdc894c7fd45ef6b3f446138c5cb7bb8809f73f5",
+    "wheels": "x86_64-manylinux_2_28",
+    "desktop": ["AppImage", "deb"]
+  },
+  "aarch64-macos": {
+    "triple": "aarch64-apple-darwin",
+    "sha256": "1fcc05c661c3c86418ca1e76c47d608ab3a56500038c3eca87b4ef9bb2739f5b",
+    "wheels": "aarch64-apple-darwin",
+    "desktop": ["dmg"]
+  },
+  "x86_64-windows": {
+    "triple": "x86_64-pc-windows-msvc",
+    "sha256": "028ef9fa0ac7ad31553d8d0824a8e48ad52fea1728bd5acb4f60089ab202096a",
+    "wheels": "x86_64-pc-windows-msvc",
+    "desktop": ["exe"]
+  }
+}

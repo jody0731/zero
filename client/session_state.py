@@ -9,20 +9,47 @@ borrows it; what its keys do is the face's own (apps/tui/controller.py).
 import threading
 import time
 
+from client.connection import OMITTED
 from client.render import command_of
 from protocol import entries
 
 
+def extend_draft(current, delta):
+    """Append each public stream once, at the current character offset and step."""
+    if not isinstance(delta, dict):
+        return None
+    current = current or {}
+    step, text = current.get("step"), current.get("text") or ""
+    new_step = delta.get("step")
+    offset = delta.get("offset")
+    addition = delta.get("delta")
+    if (type(new_step) is not int or (step is not None and new_step != step)
+            or type(offset) is not int or offset != len(text)
+            or not isinstance(addition, str)):
+        return None
+    draft = {**current, "step": new_step, "text": text + addition,
+             "reasoning": delta.get("reasoning", 0), "calls": delta.get("calls", [])}
+    if "reasoning_delta" in delta:
+        part = delta["reasoning_delta"]
+        summary = current.get("reasoning_text", "")
+        if not isinstance(part, str) or len(summary) + len(part) != draft["reasoning"]:
+            return None
+        draft["reasoning_text"] = summary + part
+    return draft
+
+
 class SessionState:
     def __init__(self, connection, session=None, mode=None, model=None,
-                 workspace=None):
-        """`mode` and `model` None: the server's defaults. `workspace`: the folder
+                 workspace=None, network=None, project_id=None):
+        """`mode`, `network` and `model` None: the server's defaults. `workspace`: the folder
         a new session gets, made when the first line is sent."""
         self.connection = connection
         self.session = session
         self.mode = mode
+        self.network = network
         self.model = model
         self.workspace = workspace
+        self.project_id = project_id
         # A new session's thinking effort; None: the server's default
         self.thinking_effort = None
         # A new session's utility service overrides; None: the server's default
@@ -32,6 +59,10 @@ class SessionState:
         self.image_service = None
         self.video_service = None
         self.auto_speak = None
+        # Omission uses the saved defaults. An explicit None follows this session.
+        self.subagents = OMITTED
+        self.subagent_model = OMITTED
+        self.subagent_effort = OMITTED
         self.running = False
         # The open ask's `sessions/ask` record, from the log
         self.ask = None
@@ -44,9 +75,9 @@ class SessionState:
         # The reply streaming in (the server's `draft`: step, text, reasoning,
         # calls), until the next record replaces it
         self.draft = None
-        # Lines and attachment ids a stop gave back, for the input
+        # A stop can hand the same message back in its reply and on the watch.
         self.withdrawn = []
-        self.withdrawn_attachments = []
+        self.withdrawn_ids = set()
         # The latest turn's answer as its Markdown, for /copy
         self.last_reply = None
         # The context's meter: tokens, line, cached_share (protocol's
@@ -56,8 +87,13 @@ class SessionState:
 
     def event(self, event):
         with self.lock:
-            if "draft" in event:
-                draft = event["draft"]
+            if "draft" in event or "draft_delta" in event:
+                if "draft" in event:
+                    draft = event["draft"]
+                else:
+                    draft = extend_draft(self.draft, event["draft_delta"])
+                    if draft is None:
+                        return
                 writing = bool(draft.get("text") or draft.get("calls"))
                 if writing and self.activity != "writing":
                     self.doing("writing")
@@ -67,13 +103,11 @@ class SessionState:
             if "withdrawn" in event:
                 mine_src = getattr(self.connection, "source", None)
                 for row in event["withdrawn"]:
-                    if row.get("source") != mine_src:
+                    identifier = row["id"]
+                    if row.get("source") != mine_src or identifier in self.withdrawn_ids:
                         continue
-                    if row.get("text"):
-                        self.withdrawn.append(row["text"])
-                    for aid in row.get("attachments") or ():
-                        if aid not in self.withdrawn_attachments:
-                            self.withdrawn_attachments.append(aid)
+                    self.withdrawn_ids.add(identifier)
+                    self.withdrawn.append(row)
                 return
             if "context" in event:
                 self.context = event["context"]
@@ -132,6 +166,22 @@ class SessionState:
         self.activity = what if command is None else (what, command)
         self.since = time.monotonic()
 
+    def draft_settings(self):
+        """Overrides shown in Settings and sent once, when the session is created."""
+        chosen = {}
+        for name in (
+            "thinking_effort", "search_service", "stt_service", "tts_service",
+            "image_service", "video_service", "auto_speak",
+        ):
+            value = getattr(self, name)
+            if value is not None:
+                chosen[name] = value
+        for name in ("subagents", "subagent_model", "subagent_effort"):
+            value = getattr(self, name)
+            if value is not OMITTED:
+                chosen[name] = value
+        return chosen
+
     def line(self, text, follow_up=False, choice=None, reply_to=None, *,
              check=None, attachments=None):
         """Send a line: a new turn when idle, a steer mid-turn (or a follow-up,
@@ -146,16 +196,15 @@ class SessionState:
                 "session": self.session, "mode": self.mode, "model": self.model,
                 "reply_to": reply_to, "workspace": self.workspace,
             }
-            if self.session is None:
-                if self.thinking_effort is not None:
-                    options["thinking_effort"] = self.thinking_effort
-                for name in (
-                    "search_service", "stt_service", "tts_service",
-                    "image_service", "video_service", "auto_speak",
-                ):
-                    value = getattr(self, name, None)
-                    if value is not None:
-                        options[name] = value
+            if reply_to is not None:
+                # An answer continues the parked request with its original settings.
+                options.update(mode=None, model=None, workspace=None)
+            elif self.session is None:
+                if self.network is not None:
+                    options["network"] = self.network
+                if self.project_id is not None:
+                    options["project_id"] = self.project_id
+                options.update(self.draft_settings())
             if follow_up:
                 options["when_busy"] = "queue"
             if choice is not None and reply_to is not None:
@@ -175,10 +224,9 @@ class SessionState:
 
     def take_withdrawn(self):
         with self.lock:
-            lines, self.withdrawn = self.withdrawn, []
-            return lines
+            messages, self.withdrawn = self.withdrawn, []
+            return messages
 
-    def take_withdrawn_attachments(self):
+    def was_withdrawn(self, identifier):
         with self.lock:
-            ids, self.withdrawn_attachments = self.withdrawn_attachments, []
-            return ids
+            return identifier in self.withdrawn_ids

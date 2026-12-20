@@ -1,27 +1,36 @@
 """One streamed call to a model server, in whichever API the server speaks.
 
-Every call streams, the agent's, the judge's and the consent check's,
-through `complete`: one clock on the model's silence, a stop that returns at
-once, and each event handed on as it comes (the CLI's draft). The API is
+Every call streams through `complete`, with one clock on the model's silence,
+a stop that returns at once, and each event handed on as it comes. The API is
 given, as the model component has it (model/apis/: each API's request, and
 how its events fold into the draft); which model, at which server, with
 which key, is the model component's too.
 """
 
-import json
 import queue
-import re
 import threading
 import time
 import unicodedata
-from urllib.parse import quote, quote_plus
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from urllib.parse import urlsplit, urlunsplit
 
 from core import entries
 
-from openai import APIConnectionError, APIError, APIStatusError, APITimeoutError
+import httpx2
 
 
 NO_KEY = "none"
+STREAM_QUEUE_MAX = 256
+
+QUOTA_CODES = frozenset({
+    "subscription_sharing_usage_limit_exceeded",
+    "usage_limit_reached",
+    "insufficient_quota",
+    "quota_exhausted",
+    "usage_not_included",
+    "workspace_member_usage_limit_reached",
+})
 
 
 class InvalidHistory(ValueError):
@@ -70,7 +79,7 @@ def tool_timeline(conversation, tools_of=tool_entries):
 
 
 def tool_batches(conversation, tools_of=tool_entries):
-    """Keep all results adjacent to their call message on the Chat API."""
+    """Keep all results adjacent to their call on the wire, deferring intervening messages."""
     batch = None
     results, intervening = [], []
     for entry, calls, paired, pending in tool_timeline(conversation, tools_of):
@@ -101,6 +110,10 @@ class CutShort(Exception):
     tool calls never run."""
 
 
+class InterruptedStream(CutShort):
+    """The wire failed after the provider started sending visible output."""
+
+
 class NoReply(Exception):
     """The model sent nothing for its timeout, by the clock, before its first
     token or between two; a retry may get a reply."""
@@ -108,6 +121,10 @@ class NoReply(Exception):
 
 class UnsupportedModelRequest(Exception):
     """The selected model and API cannot satisfy this request as configured."""
+
+
+class ModelAuthorizationError(UnsupportedModelRequest):
+    """The model request cannot proceed with the selected authorization."""
 
 
 class UnsupportedExecutionCondition(UnsupportedModelRequest):
@@ -146,33 +163,53 @@ class ModelTimeoutError(Exception):
     """A request timeout waiting on a model server."""
 
 
+class QuotaExhausted(Exception):
+    """A secondary model call ended the turn. Its report is already safe."""
+
+    def __init__(self, report):
+        self.report = report
+        super().__init__(failure_text(report))
+
+
 class StreamFailure(CutShort):
     """A provider error event that ends the stream."""
 
-    def __init__(self, code, message):
+    def __init__(self, code, message, *, body=None):
         super().__init__(f"the response failed: {message or 'no reason given'}")
         self.code = code
         self.message = message
+        self.body = body
 
 
-# What a model call can raise that the loop hands to the model_error hook
-MODEL_ERRORS = (
-    APIError, ModelHTTPError, ModelConnectionError, ModelTimeoutError,
-    CutShort, NoReply, UnsupportedModelRequest,
-)
+def model_errors():
+    """Load the SDK exception classes on model failure, never to reopen a session."""
+    from openai import APIError
+
+    return (APIError, ModelHTTPError, ModelConnectionError, ModelTimeoutError,
+            CutShort, NoReply, UnsupportedModelRequest)
+
+
+def error_body(body):
+    if isinstance(body, list):
+        body = next((item for item in body if isinstance(item, dict)), None)
+    if not isinstance(body, dict):
+        body = {}
+    error = body.get("error")
+    return body, error if isinstance(error, dict) else body
 
 
 def error_body_fields(body):
     """Extract (provider_code, provider_message) from a JSON error body."""
-    if isinstance(body, list):
-        body = next((item for item in body if isinstance(item, dict)), None)
-    if not isinstance(body, dict):
-        return None, None
+    body, inner = error_body(body)
     error = body.get("error")
-    inner = error if isinstance(error, dict) else body
     raw_code = inner.get("code")
     status = inner.get("status")
-    if isinstance(status, str) and status and (
+    alternate = (inner.get("rate_limit_reached_type"), inner.get("type"))
+    if raw_code is None and (found := next(
+        (value for value in alternate if isinstance(value, str) and value), None,
+    )):
+        code = found
+    elif isinstance(status, str) and status and (
         raw_code is None or type(raw_code) is int
     ):
         code = status
@@ -186,54 +223,97 @@ def error_body_fields(body):
     return code, message
 
 
-def redact_key(key):
-    """Return the credential to redact, if the server uses one."""
-    return key if isinstance(key, str) and key and key != NO_KEY else None
+def quota_code(error):
+    """The provider field that confirms exhausted quota, if supplied."""
+    from openai import APIError
+
+    if not isinstance(error, (APIError, ModelHTTPError, StreamFailure)):
+        return None
+    if isinstance(error, ModelHTTPError) and error.status_code not in (402, 403, 429):
+        return None
+    outer, inner = error_body(getattr(error, "body", None))
+    for code in (getattr(error, "provider_code", None), getattr(error, "code", None),
+                 *(row.get(field) for row in (inner, outer)
+                   for field in ("code", "rate_limit_reached_type", "type", "status"))):
+        if isinstance(code, str) and code in QUOTA_CODES:
+            return code
+    return None
 
 
-def _key_pattern(key):
-    escaped = json.dumps(key, ensure_ascii=False)[1:-1]
-    patterns = {
-        r"\\?/".join(re.escape(part) for part in form.split("/"))
-        for form in (key, escaped)
-    }
-    for encoded in (quote(key, safe=""), quote_plus(key)):
-        parts = re.split(r"(%[0-9A-F]{2})", encoded)
-        patterns.add("".join(
-            f"(?i:{part})" if index % 2 else re.escape(part)
-            for index, part in enumerate(parts)
-        ))
-    return re.compile("|".join(sorted(patterns, key=len, reverse=True)))
+def is_quota_exhausted(error):
+    return quota_code(error) is not None
 
 
-def contains_key(text, key):
-    """Whether text contains the credential or an equivalent spelling."""
-    key = redact_key(key)
-    return key is not None and _key_pattern(key).search(text) is not None
+def _reset_timestamp(value):
+    try:
+        if type(value) in (int, float) or (isinstance(value, str) and value.isdecimal()):
+            date = datetime.fromtimestamp(int(value), tz=timezone.utc)
+        elif isinstance(value, str):
+            try:
+                date = datetime.fromisoformat(value)
+            except ValueError:
+                date = parsedate_to_datetime(value)
+        else:
+            return None
+        if date.tzinfo is not None:
+            return date.isoformat(timespec="seconds")
+    except (ValueError, TypeError, OSError, OverflowError):
+        pass
+    return None
 
 
-def safe_error_text(text, key=None, redact=None):
-    """Remove credentials and control characters before clipping a detail."""
+def _reset_seconds(value):
+    if type(value) is int and value >= 0:
+        return str(value)
+    if isinstance(value, str) and value.isascii() and value.isdecimal():
+        return value
+    return None
+
+
+def quota_reset_hint(error):
+    """A provider-supplied reset timestamp or delay, if present."""
+    from openai import APIStatusError
+
+    if not is_quota_exhausted(error):
+        return None
+    outer, inner = error_body(getattr(error, "body", None))
+    for row in (inner, outer):
+        for field in ("resets_at", "reset_at"):
+            if timestamp := _reset_timestamp(row.get(field)):
+                return f"Resets at {timestamp}"
+        if (seconds := _reset_seconds(row.get("resets_in_seconds"))) is not None:
+            return f"Resets in {seconds} seconds"
+    after = (error.response.headers.get("Retry-After") if isinstance(error, APIStatusError)
+             else getattr(error, "retry_after", None))
+    if (seconds := _reset_seconds(after)) is not None:
+        return f"Retry after {seconds} seconds"
+    if timestamp := _reset_timestamp(after):
+        return f"Retry after {timestamp}"
+    return None
+
+
+def clean_error_text(text):
+    """Normalize control characters and whitespace and clip a diagnostic."""
     if not isinstance(text, str):
         return ""
-    if key := redact_key(key):
-        text = _key_pattern(key).sub("[redacted]", text)
-    if redact is not None:
-        text = redact(text)
     text = "".join(" " if unicodedata.category(char).startswith("C") else char
                    for char in text)
     text = " ".join(text.split())
     return text if len(text) <= 600 else text[:599].rstrip() + "…"
 
 
-def request_failure(error, operation, server, *, title=None, key=None, redact=None):
+def request_failure(error, operation, server, *, title=None):
     """The facts a failed model request can tell an app, safe to write to a log."""
     return {"operation": operation, "server": server, "server_title": title or server,
-            **request_error_details(error, key=key, redact=redact)}
+            **request_error_details(error)}
 
 
-def request_error_details(error, *, key=None, redact=None):
+def request_error_details(error):
     """The provider's reported fields and what the harness observed."""
+    from openai import APIConnectionError, APIError, APIStatusError, APITimeoutError
+
+    if isinstance(error, InterruptedStream) and isinstance(error.__cause__, model_errors()):
+        return request_error_details(error.__cause__)
     report = {}
     code = message = observation = None
     if isinstance(error, (APIStatusError, ModelHTTPError)):
@@ -271,11 +351,12 @@ def request_error_details(error, *, key=None, redact=None):
                     message = payload.get("error")
             else:
                 message = body
+    code = quota_code(error) or code
     if type(code) is int:
         code = str(code)
     for field, text in (("provider_code", code), ("provider_message", message),
-                        ("observation", observation)):
-        if cleaned := safe_error_text(text, key, redact):
+                        ("observation", observation), ("reset_hint", quota_reset_hint(error))):
+        if cleaned := clean_error_text(text):
             report[field] = cleaned
     if not report:
         report["observation"] = "The model request ended with an error."
@@ -291,17 +372,64 @@ def failure_text(report, *, provider_details=True):
                      if field in report)
     if report.get("observation"):
         parts.append(report["observation"])
+    if report.get("reset_hint"):
+        parts.append(report["reset_hint"])
     return " · ".join(parts) or "The provider reported a stream error."
 
 
-def request_error_text(error, client):
-    """Safe diagnostic text for a caller that records a string."""
-    key = getattr(client, "api_key", None)
-    if isinstance(error, MODEL_ERRORS):
-        text = failure_text(request_error_details(error, key=key))
-    else:
-        text = safe_error_text(str(error), key)
-    return f"{type(error).__name__}: {text}"
+def request_destination(url):
+    """The HTTP destination that can be shown in a generic transport error."""
+    if url is None:
+        return ""
+    try:
+        parsed = urlsplit(str(url))
+        host = parsed.netloc.rsplit("@", 1)[-1]
+        if parsed.scheme in ("http", "https") and parsed.hostname:
+            return clean_error_text(urlunsplit((parsed.scheme, host, parsed.path, "", "")))
+    except ValueError:
+        pass
+    return ""
+
+
+def request_error_text(error, client=None, *, url=None):
+    """Use structured diagnostics or the transport type and destination."""
+    if isinstance(error, model_errors()):
+        return f"{type(error).__name__}: {failure_text(request_error_details(error))}"
+    if url is None:
+        url = getattr(client, "base_url", None)
+    if url is None:
+        try:
+            url = getattr(getattr(error, "request", None), "url", None)
+        except RuntimeError:
+            pass
+    destination = request_destination(url)
+    return f"{type(error).__name__} at {destination}" if destination else type(error).__name__
+
+
+def text_since(chunks, length, offset):
+    """Slice append-only text by character offset, visiting only its tail."""
+    left = min(-offset, length) if offset < 0 else length - offset
+    if left <= 0:
+        return ""
+    tail = []
+    for chunk in reversed(chunks):
+        if left <= len(chunk):
+            tail.append(chunk[-left:])
+            break
+        tail.append(chunk)
+        left -= len(chunk)
+    return "".join(reversed(tail))
+
+
+def usage_counts(prompt, cached, completion):
+    """A cache hit is a subset of the prompt. Keep independent valid counts."""
+    if type(prompt) is not int or not 0 <= prompt < 2**53:
+        prompt = None
+    if type(cached) is not int or prompt is None or not 0 <= cached <= prompt:
+        cached = None
+    if type(completion) is not int or not 0 <= completion < 2**53:
+        completion = None
+    return prompt, cached, completion
 
 
 class Draft:
@@ -312,8 +440,12 @@ class Draft:
     "content_filter"."""
 
     def __init__(self):
-        self.content = ""
-        self.reasoning = ""
+        self._content_chunks = []
+        self._content_len = 0
+        self._content = ""
+        self._reasoning_chunks = []
+        self._reasoning_len = 0
+        self._reasoning = ""
         # A tool call's index → {"id", "name", "arguments"}, the arguments as
         # far as they have come
         self.calls = {}
@@ -330,8 +462,63 @@ class Draft:
         # Prompt tokens, of those the cache's, and output tokens; None until
         # the API says
         self.tokens = None
+        self.reported_cost = None
         # Optional per-modality input token breakdown reported by the provider.
         self.input_tokens_by_modality = None
+
+    def set_usage(self, prompt, cached, completion):
+        """An unreported or invalid count cannot establish a zero charge."""
+        self.tokens = usage_counts(prompt, cached, completion)
+
+    def add_content(self, text):
+        if text:
+            self._content_chunks.append(text)
+            self._content_len += len(text)
+            self._content = None
+
+    @property
+    def content_length(self):
+        return self._content_len
+
+    def content_since(self, offset):
+        return text_since(self._content_chunks, self._content_len, offset)
+
+    @property
+    def content(self):
+        if self._content is None and self._content_chunks:
+            self._content = "".join(self._content_chunks)
+        return self._content
+
+    @content.setter
+    def content(self, text):
+        self._content_chunks = [text] if text else []
+        self._content_len = len(text) if text else 0
+        self._content = text
+
+    def add_reasoning(self, text):
+        if text:
+            self._reasoning_chunks.append(text)
+            self._reasoning_len += len(text)
+            self._reasoning = None
+
+    @property
+    def reasoning_length(self):
+        return self._reasoning_len
+
+    def reasoning_since(self, offset):
+        return text_since(self._reasoning_chunks, self._reasoning_len, offset)
+
+    @property
+    def reasoning(self):
+        if self._reasoning is None and self._reasoning_chunks:
+            self._reasoning = "".join(self._reasoning_chunks)
+        return self._reasoning
+
+    @reasoning.setter
+    def reasoning(self, text):
+        self._reasoning_chunks = [text] if text else []
+        self._reasoning_len = len(text) if text else 0
+        self._reasoning = text
 
     def call(self, index):
         """The tool call at `index`, made empty when it is new."""
@@ -367,8 +554,9 @@ class Reply:
         self.prefill_progress = draft.prefill_progress
         self.seconds = seconds
         self.prompt_tokens, self.cached_tokens, self.completion_tokens = (
-            draft.tokens or (0, 0, 0)
+            draft.tokens or (None, None, None)
         )
+        self.reported_cost = draft.reported_cost
         self.input_tokens_by_modality = (
             dict(draft.input_tokens_by_modality)
             if draft.input_tokens_by_modality else None
@@ -392,12 +580,33 @@ def complete(api, client, model, conversation, *, silence, check=None,
     stop's way in (core/control.py); what it raises ends the call at once, the
     stream closed and anything after dropped. `on_delta(draft)`: after each
     event that carried something. Raises CutShort for a reply that didn't
-    complete, and the API's errors as they come (MODEL_ERRORS).
+    complete, and the API's errors as they come (model_errors()).
     """
     check_tool_results(conversation)
-    events = queue.Queue()
+    prepared_body = request.get("prepared_body")
+    prepared = prepared_body or {}
+    namespace = request.get("tool_namespace")
+    tools = prepared.get("tools") if prepared_body is not None else request.get("tools")
+    effective_tool_choice = prepared.get("tool_choice") if prepared_body is not None else tool_choice
+    events = queue.Queue(maxsize=STREAM_QUEUE_MAX)
     streams = []
+    stream_lock = threading.Lock()
     closed = threading.Event()
+
+    def put(item):
+        while not closed.is_set():
+            try:
+                events.put(item, timeout=0.1)
+            except queue.Full:
+                continue
+            return not closed.is_set()
+        return False
+
+    def close_stream(stream):
+        try:
+            stream.close()
+        except Exception:
+            pass
 
     def read():
         try:
@@ -406,22 +615,27 @@ def complete(api, client, model, conversation, *, silence, check=None,
             if tool_choice is not None:
                 request["tool_choice"] = tool_choice
             stream = api.open_stream(client, model, conversation, **request)
-            streams.append(stream)
-            if closed.is_set():
-                stream.close()
+            # The caller closes a registered stream. A late open closes here.
+            with stream_lock:
+                cancelled = closed.is_set()
+                if not cancelled:
+                    streams.append(stream)
+            if cancelled:
+                close_stream(stream)
                 return
             for event in stream:
-                if closed.is_set():
+                if not put(("event", event)):
                     return
-                events.put(("event", event))
-            events.put(("end", None))
+            put(("end", None))
         except BaseException as error:
-            # After a close the reader's error is the close's, and nobody waits
-            if not closed.is_set():
-                events.put(("error", error))
+            put(("error", error))
 
     threading.Thread(target=read, daemon=True, name="model-stream").start()
     draft = Draft()
+    draft.stream_state["tool_namespace"] = namespace
+    draft.stream_state["keep_encrypted_reasoning"] = bool(namespace) and (
+        request.get("encrypted_reasoning") or "reasoning.encrypted_content" in prepared.get("include", ())
+    )
     started = heard = time.monotonic()
     try:
         while True:
@@ -437,6 +651,13 @@ def complete(api, client, model, conversation, *, silence, check=None,
             except queue.Empty:
                 continue
             if kind == "error":
+                from openai import APIConnectionError
+                if isinstance(item, APIConnectionError) and isinstance(
+                    item.__cause__, UnsupportedModelRequest,
+                ):
+                    raise item.__cause__ from None
+                if isinstance(item, (httpx2.TransportError, ConnectionResetError)):
+                    raise ModelConnectionError("The connection closed during the request.") from item
                 raise item
             if kind == "end":
                 break
@@ -448,19 +669,32 @@ def complete(api, client, model, conversation, *, silence, check=None,
                 # The server is reading the prompt: alive, nothing to show
                 draft.prefill_progress = True
                 heard = time.monotonic()
+        if draft.finish_reason is None:
+            raise CutShort("the stream ended before the reply did")
+    except model_errors() as error:
+        # Once output or a provider action has arrived, replay on any
+        # route could repeat work. Preserve the provider's quota disposition.
+        if not is_quota_exhausted(error) and (
+            draft.content_length or draft.reasoning_length or draft.calls or draft.hosted_outputs
+            or draft.unrecognized_outputs or draft.continuation_items
+        ):
+            detail = str(error) if isinstance(error, (CutShort, NoReply)) else (
+                "The reply was interrupted after output began."
+            )
+            raise InterruptedStream(detail) from error
+        raise
     finally:
-        closed.set()
+        with stream_lock:
+            closed.set()
         for stream in streams:
-            try:
-                stream.close()
-            except Exception:
-                pass
-    if draft.finish_reason is None:
-        raise CutShort("the stream ended before the reply did")
+            close_stream(stream)
     try:
         reply = Reply(draft, time.monotonic() - started, route=route,
                       keep_continuation=keep_continuation)
-        entries.ensure_executable(reply.entry)
+        entries.ensure_executable(
+            reply.entry, tool_namespace=namespace,
+            allow_tool_calls=namespace is None or (bool(tools) and effective_tool_choice != "none"),
+        )
     except entries.UnsupportedCondition as error:
         raise UnsupportedExecutionCondition(str(error)) from error
     except entries.EntryError as error:

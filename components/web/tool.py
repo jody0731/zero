@@ -1,35 +1,21 @@
 """Run web searches and fetches through the server's network connection.
 
-Both run in ZERO's server, never in the sandbox, which has no network. The search
-goes to the server's own client, which holds the key (model/); the key
-never reaches a command or a result. The fetch resolves the host first: a
-local or LAN address is refused unless the call says local_network, which
-goes first to the session's approver (its `crossing`), as outside_sandbox
-does. A proxy's fake-ip answer (198.18.0.0/15: Clash, Mihomo and Surge answer
-every name from it) is the proxy's, not the network's, so it counts as public;
-the request then goes through the environment's proxy, which resolves the real
-name.
-
 What the model reads states facts: the fetch's status, address, type and size,
 a page's own text, and where else a refused page may be reached.
 """
 
-import ipaddress
 import queue
 import re
-import socket
 import threading
 import time
 from urllib.parse import urljoin, urlsplit
 
 import httpx2
-from bs4 import BeautifulSoup
-from markdownify import MarkdownConverter
 
-from core.asking import TO_APPROVER
 from core.control import Stopped
+from components.web.prompts import PROMPTS
 from core.tools import Result, tool
-from components.model import SERVICE_CURRENT_SERVER, SERVICE_OFF
+from components.model import SERVICE_AUTO, SERVICE_OFF
 from components.model.apis.search import SearchError
 from components.model.servers import ModelServerError
 from components.web import SETTINGS
@@ -52,13 +38,11 @@ ACCEPT = (
     "text/markdown, text/html;q=0.9, application/xhtml+xml;q=0.9, "
     "text/plain;q=0.8, */*;q=0.1"
 )
-# A proxy's fake-ip block, and the shared address space carriers use
-FAKE_IP = ipaddress.ip_network("198.18.0.0/15")
-CGNAT = ipaddress.ip_network("100.64.0.0/10")
 # Parts of a page that are no text a reader sees
 NOT_TEXT = ("script", "style", "noscript", "template", "svg", "iframe", "object",
             "embed", "head")
 TEXT_TYPES = ("application/json", "application/xml", "application/javascript")
+NETWORK_OFF = "Network is off in this session."
 
 
 def limit(limits, name):
@@ -66,19 +50,12 @@ def limit(limits, name):
     return (limits or {}).get(name, DEFAULT_LIMITS[name])
 
 
-def resolve_host(host):
-    """The addresses this machine's resolver gives for a host."""
-    infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
-    return [info[4][0] for info in infos]
-
-
 class Web:
     """The session's live model server and the web tools' network access."""
 
-    def __init__(self, transport=None, resolve=resolve_host, *, model_server=None):
+    def __init__(self, transport=None, *, model_server=None):
         self.model_server = model_server
         self.transport = transport
-        self.resolve = resolve
         self._session = None
 
     def bind_session(self, session):
@@ -101,7 +78,7 @@ class Refused(Exception):
     """The fetch stops here; the message is what the model reads."""
 
 
-# web_search
+# search_web
 
 
 def active_search_setting(limits, web=None, session=None):
@@ -113,40 +90,28 @@ def active_search_setting(limits, web=None, session=None):
             for key in ("search_service", "web_search_service"):
                 if key in session_settings:
                     value = session_settings[key]
-                    return SERVICE_CURRENT_SERVER if value is None else value
+                    return SERVICE_AUTO if value is None else value
     if limits is not None:
         for key in ("search_service", "web_search_service"):
             if key in limits:
                 value = limits[key]
-                return SERVICE_CURRENT_SERVER if value is None else value
-    return SERVICE_CURRENT_SERVER
+                return SERVICE_AUTO if value is None else value
+    return SERVICE_AUTO
 
 
-def search_ready(context):
-    return context.get("web") is not None
-
-
-SEARCH_DESCRIPTION = (
-    "Search the web for source URLs and any available titles or snippets. "
-    "The source URLs can be read with web_fetch. "
-    "The server has network access for this tool. "
-    "Provider-written summaries are labeled. The selected service receives "
-    "the query and result count. The session's search_service setting "
-    "controls which service runs the lookup; under current_server only the "
-    "active model server or keyless fallbacks may run. A failed lookup "
-    "reports the service and error."
-)
+def web_ready(context):
+    return context.get("network") != "off" and context.get("web") is not None
 
 
 def describe_search_service(limits, context):
-    text = "Optional service name for this lookup. Omit to use the current choice."
+    text = PROMPTS.text("service", label="Search")
     web = context.get("web")
     if not web:
         return text
     session = context.get("web_session")
     saved = active_search_setting(limits, web, session)
     if saved == SERVICE_OFF:
-        return "Web search is off in this session's settings."
+        return PROMPTS.text("service_off", label="Search")
     try:
         services = available_services()
     except ModelServerError:
@@ -155,14 +120,14 @@ def describe_search_service(limits, context):
     chosen, _ = select(services, model_server, saved)
     allowed = eligible_services(services, model_server, saved)
     if chosen:
-        text += f" The current choice is {chosen.name}."
+        text += " " + PROMPTS.text("current_service", name=chosen.name)
     if allowed:
-        text += f" Available services are {', '.join(allowed)}."
+        text += " " + PROMPTS.text("available_services", names=", ".join(allowed))
     return text
 
 
 def search_summary(args):
-    text = f'web_search "{args.get("query", "")}"'
+    text = f'search_web "{args.get("query", "")}"'
     service = args.get("service")
     return f"{text} via {service}" if service else text
 
@@ -182,51 +147,25 @@ def search_count(service, count, limits):
 
 
 @tool(
-    SEARCH_DESCRIPTION,
-    optional=("count", "service"),
+    PROMPTS,
+    injected=('web', 'notes', 'limits', 'stop', 'web_session', 'network'),
+    values={
+        "service_choice": describe_search_service,
+        "maximum": lambda limits, context: limit(limits, "web_search_max_results"),
+        "default_count": lambda limits, context: DEFAULT_SEARCH_COUNT,
+    },
     summary=search_summary,
-    ready=search_ready,
+    ready=web_ready,
     traits=("side_by_side",),
     metadata={"permissions": {"needs_permission": lambda args: False}},
-    query=("string", "What to search for, 1 to 128 characters"),
-    count=("integer", lambda limits, context: (
-        f"How many results to request, 1 to {limit(limits, 'web_search_max_results')}. "
-        f"The default is {DEFAULT_SEARCH_COUNT}. A service may cap the count."
-    )),
-    service=("string", describe_search_service),
-    fields={
-        "service": ("string", "The search service's name"),
-        "source_urls": ({"type": "array", "items": {"type": "string"}},
-                        "Source URLs returned by the service"),
-        "citations": (
-            {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "text": {"type": "string"},
-                        "urls": {"type": "array", "items": {"type": "string"}},
-                        "start_index": {"type": "integer"},
-                        "end_index": {"type": "integer"},
-                    },
-                    "required": ["text", "urls"],
-                },
-            },
-            "Grounded text spans and their cited source URLs",
-        ),
-        "web_search_queries": (
-            {"type": "array", "items": {"type": "string"}},
-            "Search queries executed by the provider for grounding",
-        ),
-        "search_suggestions_html": (
-            "string",
-            "Provider search suggestion HTML for sandboxed display",
-        ),
-    },
 )
-def web_search(query, count=None, service=None, web=None, notes=None, limits=None,
-               stop=None, web_session=None):
+def search_web(
+    query: str, count: int = None, service: str = None, web=None, notes=None, limits=None,
+    stop=None, web_session=None, network='on',
+):
     """Send a lookup to the service selected by the session's search_service."""
+    if network == "off":
+        return Result(NETWORK_OFF, failed=True)
     error = search_arguments_error(query, count, limits=limits)
     if error:
         return Result(error, failed=True)
@@ -240,7 +179,7 @@ def web_search(query, count=None, service=None, web=None, notes=None, limits=Non
         services = available_services()
     except ModelServerError:
         return search_failed(
-            service or (None if saved in (SERVICE_CURRENT_SERVER, SERVICE_OFF)
+            service or (None if saved in (SERVICE_AUTO, SERVICE_OFF)
                         else saved),
             "The search service configuration could not be read.",
         )
@@ -248,7 +187,7 @@ def web_search(query, count=None, service=None, web=None, notes=None, limits=Non
     if chosen is None:
         reported_service = (
             service if service is not None
-            else (None if saved in (SERVICE_CURRENT_SERVER, SERVICE_OFF) else saved)
+            else (None if saved in (SERVICE_AUTO, SERVICE_OFF) else saved)
         )
         return search_failed(reported_service, reason)
     count = search_count(chosen, count, limits)
@@ -280,17 +219,14 @@ def search_failed(service, reason):
 
 
 def render_search(service, answer):
-    def redact(text):
-        return text.replace(service.key, "[redacted]") if service.key else text
-
-    sources = [source for source in answer.sources if redact(source.url) == source.url]
+    sources = answer.sources
     fields = {"service": service.name, "source_urls": [item.url for item in sources]}
     citations = []
     for span in getattr(answer, "citations", ()) or ():
-        urls = [url for url in span.urls if redact(url) == url]
+        urls = list(span.urls)
         if not urls:
             continue
-        row = {"text": redact(span.text), "urls": urls}
+        row = {"text": span.text, "urls": urls}
         if span.start_index is not None:
             row["start_index"] = span.start_index
         if span.end_index is not None:
@@ -302,13 +238,13 @@ def render_search(service, answer):
     queries = []
     if suggestions is not None:
         queries = [
-            redact(q) for q in suggestions.web_search_queries
+            q for q in suggestions.web_search_queries
             if isinstance(q, str) and q.strip()
         ]
         if queries:
             fields["web_search_queries"] = queries
         if suggestions.rendered_content:
-            fields["search_suggestions_html"] = redact(suggestions.rendered_content)
+            fields["search_suggestions_html"] = suggestions.rendered_content
     if not sources:
         if answer.summary:
             lines = [
@@ -318,7 +254,7 @@ def render_search(service, answer):
             ]
             if queries:
                 lines.extend(("", f"Search queries: {', '.join(queries)}"))
-            return Result(redact("\n".join(lines)), fields=fields)
+            return Result("\n".join(lines), fields=fields)
         return Result(f"No results from {service.label}.", fields=fields)
     lines = [f"{len(sources)} results from {service.label}."]
     if answer.summary:
@@ -335,76 +271,26 @@ def render_search(service, answer):
             lines.append(f"   {' '.join(source.snippet.split())}")
     if queries:
         lines.extend(("", f"Search queries: {', '.join(queries)}"))
-    return Result(redact("\n".join(lines)), fields=fields)
+    return Result("\n".join(lines), fields=fields)
 
 
-# web_fetch
-
-
-FETCH_DESCRIPTION = (
-    "Fetch a web page or file over http(s) from this machine: HTML comes back "
-    "as Markdown, text, JSON and XML as they are, whole within its share of "
-    "the context's room; past it, its start and end come with where the whole "
-    "is saved. A local or LAN address (this machine or its network) is fetched "
-    f"only with local_network, which goes first to {TO_APPROVER}. It runs "
-    "outside the sandbox: the sandbox's commands have no network, this tool has. "
-    "Reading the internet with this tool needs no review."
-)
+# fetch_url
 
 
 def fetch_summary(args):
-    return f"web_fetch {args.get('url', '')}"
-
-
-# What a fetch from this machine or its network crosses, in the one sentence
-# the user, the consent check and the judge all read
-LOCAL = "It fetches from this machine or its local network."
-
-
-def fetch_crossing(args):
-    """What a fetch with local_network crosses, or None."""
-    if args.get("local_network") is not True:
-        return None
-    return {"rule": "local_network", "fact": LOCAL, "why": args.get("reason")}
-
-
-def fetch_hosts(args):
-    """A local fetch's host, which "don't ask again" grants."""
-    if args.get("local_network") is not True:
-        return None
-    host = urlsplit(str(args.get("url", ""))).hostname
-    return [host] if host else None
+    return f"fetch_url {args.get('url', '')}"
 
 
 @tool(
-    FETCH_DESCRIPTION,
-    optional=("local_network", "reason"),
+    PROMPTS,
+    injected=('limits', 'web', 'stop', 'network'),
+    ready=web_ready,
     summary=fetch_summary,
-    # From the internet: beside other such calls (a local one asks, alone)
     traits=("side_by_side",),
-    metadata={
-        "permissions": {
-            # A fetch from the internet changes nothing here; one from this
-            # machine or its network may reach a service that does, and asks
-            "needs_permission": lambda args: args.get("local_network") is True,
-            "crossing": fetch_crossing,
-            "grant": {
-                "field": "hosts",
-                "of": fetch_hosts,
-                "words": lambda grant: "fetches from " + ", ".join(grant["hosts"]),
-            },
-        },
-    },
-    url=("string", "The http or https URL"),
-    local_network=("boolean", "Fetch from a local or LAN address. It goes first "
-                   f"to {TO_APPROVER}"),
-    reason=("string", "With local_network: why the task needs it"),
 )
-def web_fetch(url, local_network=False, reason="", limits=None, web=None, stop=None,
-              notes=None):
-    """`limits` (its web_timeout, the most it reads and the redirects it
-    follows, as they stand), `web` and `stop` come from the session, never
-    the model."""
+def fetch_url(url: str, limits=None, web=None, stop=None, network='on'):
+    if network == "off":
+        return Result(NETWORK_OFF, failed=True)
     limits = limits or {}
     web = web or Web()
     seconds = limits.get("web_timeout")
@@ -412,8 +298,7 @@ def web_fetch(url, local_network=False, reason="", limits=None, web=None, stop=N
     redirects = limit(limits, "web_fetch_max_redirects")
     try:
         fetched = run_in_thread(
-            lambda: get(web, url, local_network is True, seconds, most_bytes,
-                        redirects),
+            lambda: get(web, url, seconds, most_bytes, redirects),
             stop, seconds, redirects)
     except Refused as e:
         return f"Not fetched: {e}"
@@ -451,33 +336,13 @@ def run_in_thread(work, stop, seconds, redirects):
         raise value
 
 
-def get(web, url, local_network, seconds, most_bytes, redirects):
-    """GET `url`, following `redirects` redirects at most by hand, each hop's
-    address checked, and reading `most_bytes` at most. Returns a dict of
-    what came back."""
+def get(web, url, seconds, most_bytes, redirects):
+    """Stream one response, applying the URL and redirect limits at each hop."""
     first = url
-    parts = check_url(url)
-    # local_network covers the URL's own host, never another one
-    allowed = parts.hostname if local_network else None
-    with httpx2.Client(transport=web.transport, timeout=seconds,
-                       follow_redirects=False, trust_env=True,
+    with httpx2.Client(transport=web.transport, timeout=seconds, follow_redirects=False,
                        headers={"user-agent": USER_AGENT, "accept": ACCEPT}) as client:
         for hop in range(redirects + 1):
-            parts = check_url(url)
-            host = parts.hostname
-            local = local_address(web, host)
-            if local and host != allowed:
-                if hop == 0:
-                    raise Refused(
-                        f"{host} is a local address ({local}: this machine or its "
-                        "network); a fetch with local_network goes first to "
-                        f"{TO_APPROVER}."
-                    )
-                raise Refused(
-                    f"{first} redirected to {url}, a local address ({local}); a "
-                    "fetch of that URL with local_network goes first to "
-                    f"{TO_APPROVER}."
-                )
+            host = check_url(url).hostname
             try:
                 with client.stream("GET", url) as response:
                     if response.is_redirect and response.headers.get("location"):
@@ -506,43 +371,16 @@ def get(web, url, local_network, seconds, most_bytes, redirects):
 def check_url(url):
     if not isinstance(url, str):
         raise Refused("the URL is a string, http:// or https://.")
-    parts = urlsplit(url)
-    if parts.scheme not in ("http", "https") or not parts.hostname:
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        raise Refused("the URL must have a valid host and port.") from None
+    if parts.scheme not in ("http", "https") or not parts.hostname or port == 0:
         raise Refused(f"{url} isn't an http:// or https:// URL.")
-    if parts.username or parts.password:
+    if parts.username is not None or parts.password is not None:
         raise Refused("a URL with a user or password in it isn't fetched over http.")
     return parts
-
-
-def local_address(web, host):
-    """The first local address `host` stands for, or None when it's public."""
-    try:
-        literal = ipaddress.ip_address(host.strip("[]"))
-    except ValueError:
-        literal = None
-    if literal is not None:
-        return str(literal) if is_local(literal) else None
-    try:
-        addresses = web.resolve(host)
-    except OSError as e:
-        raise Refused(f"{host} doesn't resolve on this machine ({e}).") from None
-    for address in addresses:
-        ip = ipaddress.ip_address(address)
-        ip = ip.ipv4_mapped or ip if ip.version == 6 else ip
-        # A proxy's fake-ip answer stands for a name the proxy resolves
-        if ip.version == 4 and ip in FAKE_IP:
-            continue
-        if is_local(ip):
-            return str(ip)
-    return None
-
-
-def is_local(ip):
-    if ip.version == 6 and ip.ipv4_mapped:
-        ip = ip.ipv4_mapped
-    return (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast
-            or ip.is_reserved or ip.is_unspecified
-            or (ip.version == 4 and ip in CGNAT))
 
 
 def read_capped(response, most_bytes):
@@ -614,6 +452,9 @@ def to_text(kind, body, charset, url):
     `url`, its images their words; the rest decoded."""
     if kind != "html":
         return "", body.decode(charset or "utf-8", errors="replace")
+    from bs4 import BeautifulSoup
+    from markdownify import MarkdownConverter
+
     soup = BeautifulSoup(body, "html.parser", from_encoding=charset)
     title = soup.title.get_text(" ", strip=True) if soup.title else ""
     for tag in soup(NOT_TEXT):
@@ -633,4 +474,4 @@ def to_text(kind, body, charset, url):
 
 # What this component offers the model, in the order it reads them; the
 # assembly adds them to core's registry (core/tools.py, add)
-TOOLS = (web_search, web_fetch)
+TOOLS = (search_web, fetch_url)

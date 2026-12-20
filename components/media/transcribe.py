@@ -1,11 +1,8 @@
-"""Speech-to-text tool and Same-Provider Default STT service selection.
+"""Speech-to-text tool and Auto STT service selection.
 
 Works on either a session `attachment_id` or a workspace/local audio `path` in
 place, validates path visibility through the session's sandbox, resolves the
-STT service strictly under Same-Provider Default (live `stt_service` + live
-`session.model.server.name` + keyless local fallback — never silently billing
-another paid provider's key), and returns raw verbatim STT text with no extra
-LLM rewrite pass.
+selected STT service and returns the raw transcript without a rewrite pass.
 """
 
 import hashlib
@@ -22,18 +19,17 @@ import time
 
 from components.attachments import metadata as attachment_metadata
 from components.attachments.store import short_id_of
-from components.model import SERVICE_CURRENT_SERVER, SERVICE_OFF, servers
-from components.model.apis import discover_utility_services, select_utility_service
+from components.model import SERVICE_AUTO, SERVICE_OFF, servers
+from components.model.apis import eligible_utilities, select_utility_service
 from components.model.apis.stt import LocalWhisper, STTError
 from components.model.servers import ModelServerError
 from components.sandbox.sandbox import (
-    ISOLATION,
     POINTERS,
     SandboxError,
     harness_free_env,
-    tmp_socket_holders,
 )
 from core.control import Stopped
+from components.media.prompts import PROMPTS
 from core.tools import Result, tool
 
 DEFAULT_STT_TIMEOUT_SECONDS = 120
@@ -85,29 +81,21 @@ class Media:
         return getattr(server, "name", None)
 
 
+def dictation_services():
+    return servers.utility_services("stt")
+
+
 def available_stt_services():
-    """Eligible STT services without probing the network."""
-    return servers.utility_services(
-        "stt", discover_utility_services, extra_key=LocalWhisper.binary(),
-    )
+    """File transcription needs a batch route even when dictation can stream."""
+    return {name: service for name, service in dictation_services().items() if service.supports_batch}
 
 
 def eligible_stt_services(services, model_server, saved):
-    """Subset of STT services authorized under Same-Provider Default."""
-    setting = SERVICE_CURRENT_SERVER if saved is None else saved
-    if setting == SERVICE_OFF:
-        return {}
-    if setting != SERVICE_CURRENT_SERVER:
-        chosen = services.get(setting)
-        return {setting: chosen} if chosen is not None else {}
-    return {
-        name: svc for name, svc in services.items()
-        if not svc.key or name == model_server
-    }
+    return eligible_utilities(services, model_server, saved)
 
 
 def select_stt_service(services, model_server, saved, requested=None):
-    """Resolve one STT service strictly under Same-Provider Default."""
+    """Resolve one STT service strictly under Auto."""
     return select_utility_service(
         services, model_server, saved, requested,
         label="Speech-to-text service",
@@ -121,11 +109,11 @@ def active_stt_setting(limits, media=None, session=None):
         session_settings = getattr(live, "settings", None)
         if isinstance(session_settings, dict) and "stt_service" in session_settings:
             val = session_settings["stt_service"]
-            return SERVICE_CURRENT_SERVER if val is None else val
+            return SERVICE_AUTO if val is None else val
     if limits is not None and "stt_service" in limits:
         val = limits["stt_service"]
-        return SERVICE_CURRENT_SERVER if val is None else val
-    return SERVICE_CURRENT_SERVER
+        return SERVICE_AUTO if val is None else val
+    return SERVICE_AUTO
 
 
 def _validate_audio_source(args):
@@ -168,61 +156,27 @@ def _resolve_audio_attachment(
     return None
 
 
-def _stage_bwrap_command(box, raw_path, dest_file, work_dir):
-    bwrap = shutil.which("bwrap")
-    if not bwrap:
-        raise SandboxError("bwrap is not installed, so nothing can run")
-    workspace = Path(box.workspace).resolve()
-    workspace.mkdir(parents=True, exist_ok=True)
-    ws = str(workspace)
-    args = [bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
-    if hasattr(box, "covered_folders"):
-        for folder in box.covered_folders():
-            if Path(folder).exists():
-                args += ["--tmpfs", str(folder)]
-    for holder in tmp_socket_holders():
-        if holder.is_dir():
-            args += ["--tmpfs", str(holder)]
-        elif os.path.lexists(holder):
-            args += ["--ro-bind", "/dev/null", str(holder)]
-    if workspace != Path("/"):
-        args += ["--ro-bind", ws, ws]
-    if hasattr(box, "private_tmp"):
-        session_tmp = box.private_tmp()
-        if session_tmp and Path(session_tmp).exists():
-            args += ["--ro-bind", str(session_tmp), str(session_tmp)]
-    strict_box = box.without_changes() if hasattr(box, "without_changes") else None
-    if strict_box is not None and hasattr(strict_box, "hiding"):
-        args += strict_box.hiding()
-    elif hasattr(box, "hiding"):
-        args += box.hiding()
-    if hasattr(box, "shown_again"):
-        args += box.shown_again()
-    tmpfs_mounts = [
-        args[i + 1] for i, val in enumerate(args) if val == "--tmpfs"
-    ]
-    for mount in tmpfs_mounts:
-        args += ["--remount-ro", mount]
-    args += ["--bind", str(work_dir), str(work_dir)]
-    args += [*ISOLATION, "--disable-userns", "--chdir", ws, "--"]
-    args += [
-        PYTHON, "-I", "-c", STAGE_SNIPPET,
+def _prepare_stage(box, raw_path, dest_file, work_dir):
+    plan = box.mount_plan(mode="readOnly", network="off", work_dir=work_dir)
+    args = [
+        PYTHON, "-I", "-B", "-X", "utf8", "-c", STAGE_SNIPPET,
         raw_path, str(dest_file), str(MAX_AUDIO_STAGE_BYTES),
     ]
     env = harness_free_env()
     for name in POINTERS:
         env.pop(name, None)
     env["TMPDIR"] = str(work_dir)
-    return args, env
+    return box.prepare(args, env=env, plan=plan, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
 
 def _stage_sandbox_audio_path(box, raw_path, stage_dir):
-    """Stage `raw_path` from inside single-layer bwrap to avoid symlink TOCTOU.
+    """Stage `raw_path` inside one sandbox to avoid symlink TOCTOU.
 
     Returns `(shown_path, local_read_path, error)`.
     """
-    if box is None or not getattr(box, "sandboxed", False):
-        base = Path(box.workspace).resolve() if box is not None else Path.cwd()
+    if box is None:
+        base = Path.cwd()
         candidate = Path(os.path.expanduser(raw_path))
         if not candidate.is_absolute():
             candidate = base / candidate
@@ -237,24 +191,11 @@ def _stage_sandbox_audio_path(box, raw_path, stage_dir):
 
     safe_name = Path(raw_path).name or "audio"
     dest_file = Path(stage_dir) / safe_name
-    tries = 0
-    while True:
-        tries += 1
-        try:
-            cmd, env = _stage_bwrap_command(box, raw_path, dest_file, stage_dir)
-            done = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                env=env,
-                cwd=box.workspace,
-                timeout=30,
-            )
-        except (SandboxError, OSError, subprocess.SubprocessError) as exc:
-            return None, None, f"could not access {raw_path}: {exc}"
-        if not (hasattr(box, "start_again")
-                and box.start_again(tries, done.returncode, done.stderr)):
-            break
+    try:
+        spec = _prepare_stage(box, raw_path, dest_file, stage_dir)
+        done = box.run_prepared(spec, text=True, timeout=30)
+    except (SandboxError, OSError, subprocess.SubprocessError) as exc:
+        return None, None, f"could not access {raw_path}: {exc}"
     try:
         info = json.loads(done.stdout)
     except ValueError:
@@ -302,17 +243,14 @@ def _run_cancellable(work, stop, seconds):
 
 
 def _describe_stt_service(limits, context):
-    text = (
-        "Optional speech-to-text service name for this transcription. "
-        "Omit to use the current session choice."
-    )
+    text = PROMPTS.text("service", label="Speech-to-text")
     media = context.get("media")
     if media is None:
         return text
     session = context.get("media_session")
     saved = active_stt_setting(limits, media, session)
     if saved == SERVICE_OFF:
-        return "Speech-to-text is off in this session's settings."
+        return PROMPTS.text("service_off", label="Speech-to-text")
     try:
         services = available_stt_services()
     except ModelServerError:
@@ -321,9 +259,9 @@ def _describe_stt_service(limits, context):
     chosen, _ = select_stt_service(services, model_server, saved)
     allowed = eligible_stt_services(services, model_server, saved)
     if chosen is not None:
-        text += f" The current choice is {chosen.name}."
+        text += " " + PROMPTS.text("current_service", name=chosen.name)
     if allowed:
-        text += f" Available services are {', '.join(allowed)}."
+        text += " " + PROMPTS.text("available_services", names=", ".join(allowed))
     return text
 
 
@@ -337,47 +275,21 @@ def _transcribe_summary(args):
     return f"transcribe_audio {target}" + (f" via {svc}" if svc else "")
 
 
-TRANSCRIBE_DESCRIPTION = (
-    "Transcribe audio (`path` or `attachment_id`, in place) into raw text "
-    "with no rewrite pass. Uses `stt_service` under Same-Provider Default "
-    "(active model server or local fallback only)."
-)
-
-
 @tool(
-    TRANSCRIBE_DESCRIPTION,
-    optional=("path", "attachment_id", "language", "service"),
+    PROMPTS,
+    injected=('sandbox', 'limits', 'media', 'media_session', 'session_attachments', 'attachments_dir', 'stop', 'notes'),
+    values={
+        "service_choice": _describe_stt_service,
+    },
     validate=_validate_audio_source,
     summary=_transcribe_summary,
     traits=("side_by_side",),
     metadata={"permissions": {"needs_permission": lambda args: False}},
-    path=("string", "Audio file path (in place)"),
-    attachment_id=("string", "Audio attachment ID"),
-    language=("string", "Optional ISO-639-1 language hint"),
-    service=("string", _describe_stt_service),
-    fields={
-        "service": ("string", "STT service used"),
-        "model": ("string", "STT model or binary used"),
-        "attachment_id": ("string", "Source attachment ID"),
-        "path": ("string", "Source path"),
-        "media_type": ("string", "Audio MIME type"),
-        "language": ("string", "Language"),
-        "duration_seconds": ("number", "Duration in seconds"),
-    },
 )
 def transcribe_audio(
-    path=None,
-    attachment_id=None,
-    language=None,
-    service=None,
-    sandbox=None,
-    limits=None,
-    media=None,
-    media_session=None,
-    session_attachments=None,
-    attachments_dir=None,
-    stop=None,
-    notes=None,
+    path: str = None, attachment_id: str = None, language: str = None, service: str = None,
+    sandbox=None, limits=None, media=None, media_session=None, session_attachments=None,
+    attachments_dir=None, stop=None, notes=None,
 ):
     """Transcribe an audio attachment or workspace path verbatim."""
     provenance = {}
@@ -456,6 +368,7 @@ def transcribe_audio(
             }
             if chosen.api is LocalWhisper:
                 kwargs["env"] = harness_free_env()
+                kwargs["control_paths"] = sandbox.control_paths if sandbox else None
             return chosen.api.transcribe(chosen, audio_path, **kwargs)
 
         try:
@@ -477,8 +390,6 @@ def transcribe_audio(
             shutil.rmtree(stage_dir, ignore_errors=True)
 
     raw_text = answer.text
-    if chosen.key:
-        raw_text = raw_text.replace(chosen.key, "[redacted]")
 
     if notes is not None:
         notes["media"] = {

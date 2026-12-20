@@ -3,8 +3,8 @@ file of its own beside the server's database.
 
 The logs stay the one truth. The index is made from them and can always be
 made again, so one that is missing, broken or of another layout is. It is
-caught up at each search: each log is read on from where it was last read,
-up to its last whole line, so a running session's newest records are found
+caught up at each search from each changed log's verified logical records,
+so a running session's newest records are found
 and a line still being written waits for the next search. A log written anew
 (an upgrade replaces the file) is read again from its start; a session no
 longer listed (deleted) leaves the index. Only the logs the session list
@@ -23,22 +23,24 @@ import json
 import re
 import sqlite3
 import threading
+from dataclasses import replace
 from pathlib import Path
 
 from core import attribution, entries, replay, timeline
 
 # The index's layout: an index of another is made again
-LAYOUT_VERSION = 4
+LAYOUT_VERSION = 6
 # The search's own tool: its calls' results repeat records found elsewhere,
 # and a later search would find its own earlier ones first
-SEARCH_TOOL = "session_search"
+SEARCH_TOOLS = {"session_search", "search_sessions"}
 SCHEMA = """
 CREATE TABLE logs (
     session TEXT PRIMARY KEY,
     -- The log file read, its device and inode: an upgrade writes a new one
     file_id TEXT NOT NULL,
-    -- How much of it is read, its whole lines up to there
-    bytes_read INTEGER NOT NULL
+    stamp TEXT NOT NULL,
+    record_count INTEGER NOT NULL,
+    last_entry_id TEXT
 );
 CREATE TABLE discarded (
     session TEXT NOT NULL, first INTEGER NOT NULL, last INTEGER NOT NULL,
@@ -51,6 +53,7 @@ CREATE VIRTUAL TABLE records USING fts5(
     text,
     session UNINDEXED,
     seq UNINDEXED,
+    call_id UNINDEXED,
     -- user, notice, reply, call or handoff (KINDS)
     kind UNINDEXED,
     -- A call's tool, a notice's source; empty for the rest
@@ -60,12 +63,13 @@ CREATE VIRTUAL TABLE records USING fts5(
     tokenize = 'unicode61 remove_diacritics 2'
 );
 """
-# Apply branch limits before ranking, snippets, counts and the any-word fallback.
-VISIBLE_RECORDS = (
+NOT_DISCARDED = (
     " AND NOT EXISTS (SELECT 1 FROM discarded WHERE session = records.session "
     "AND records.seq BETWEEN first AND last) "
-    "AND NOT EXISTS (SELECT 1 FROM json_each(?) WHERE key = records.session "
-    "AND records.seq > value) "
+)
+WITHIN_CUTOFFS = (
+    " AND NOT EXISTS (SELECT 1 FROM json_each(?) WHERE key = records.session "
+    "AND (value <= 0 OR records.seq > value)) "
 )
 KINDS = ("user", "notice", "reply", "call", "handoff")
 # How a match is marked in a snippet (not **, which a reply's Markdown
@@ -91,6 +95,14 @@ class Unreadable(ValueError):
     """A query FTS5 can't read, with FTS5's own words."""
 
 
+def visibility(cutoffs=None, *, include_discarded=True):
+    """Apply branch visibility before ranking, snippets and counts."""
+    visible = "" if include_discarded else NOT_DISCARDED
+    if cutoffs:
+        return visible + WITHIN_CUTOFFS, (json.dumps(cutoffs),)
+    return visible, ()
+
+
 def searchable(record):
     """What a log record holds for the search: (kind, its tool or source,
     text), or None for a record with nothing searched."""
@@ -106,7 +118,7 @@ def searchable(record):
         return ("user", "", text) if text else None
     if entries.has(entry, "tool_result"):
         tool = entry.get("tool", "")
-        if tool == SEARCH_TOOL:
+        if tool in SEARCH_TOOLS:
             return None
         text = f"{tool} {arguments_text(entry.get('arguments'))}\n"
         return "call", tool, text + (entries.project(entry) or "")
@@ -117,10 +129,19 @@ def searchable(record):
     return ("reply", "", text) if text and text.strip() else None
 
 
-def native_record(line, *, seq=None):
-    """Decode a native line when no compatibility reader is supplied."""
-    raw = json.loads(line.decode("utf-8"))
-    return timeline.read_record(raw, first=True if seq == 1 else None)
+def search_records(record):
+    """Project each result carried by a terminal record at its log position."""
+    if not entries.has(record.entry, "turn_end"):
+        yield record
+        return
+    for result in timeline.result_entries(record.entry):
+        yield replace(record, entry=replace(result, created_at=result.created_at or record.time))
+
+
+def call_identity(entry):
+    if entries.has(entry, "tool_result"):
+        return entries.linked_to(entry, "answers") or entry.get("call")
+    return None
 
 
 def arguments_text(arguments):
@@ -172,13 +193,22 @@ def file_id(stat):
     return f"{stat.st_dev}:{stat.st_ino}"
 
 
+def log_stamp(path):
+    """File identity and change stamp for a log read."""
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return None
+    return file_id(stat), f"{stat.st_size}:{stat.st_mtime_ns}:{stat.st_ctime_ns}"
+
+
 class Index:
     """The index at `path`, made on first use. One server holds it; a lock
     keeps its threads (each session's, the server's) one at a time."""
 
-    def __init__(self, path, read_record=native_record):
+    def __init__(self, path, read_records):
         self.path = Path(path)
-        self.read_record = read_record
+        self.read_records = read_records
         self.lock = threading.Lock()
         self.db = None
 
@@ -232,15 +262,16 @@ class Index:
 
     # ---------------------------------------------------------- catching up
 
-    def catch_up(self, logs):
+    def catch_up(self, logs, *, partial=False):
         """Read on in each log; `logs`: {session: its log's path}, every
         session the index holds from now on."""
         db = self.open()
         known = {row["session"]: row for row in db.execute("SELECT * FROM logs")}
         db.execute("BEGIN")
         try:
-            for sid in set(known) - set(logs):
-                self._drop(db, sid)
+            if not partial:
+                for sid in set(known) - set(logs):
+                    self._drop(db, sid)
             for sid, path in logs.items():
                 self._read_on(db, sid, Path(path), known.get(sid))
             db.execute("COMMIT")
@@ -255,42 +286,27 @@ class Index:
         db.execute("DELETE FROM logs WHERE session = ?", (sid,))
 
     def _read_on(self, db, sid, path, row):
-        try:
-            stat = path.stat()
-        except FileNotFoundError:
+        observed = log_stamp(path)
+        if observed is None:
             # Named but not written yet (a new session), or gone
             if row is not None:
                 self._drop(db, sid)
             return
-        start = 0
-        if row is not None:
-            same = row["file_id"] == file_id(stat)
-            if same and row["bytes_read"] <= stat.st_size:
-                start = row["bytes_read"]
-            else:
-                self._drop(db, sid)
-        if row is not None and start == stat.st_size:
+        identity, stamp = observed
+        same_file = row is not None and row["file_id"] == identity
+        if same_file and row["stamp"] == stamp:
             return
-        with open(path, "rb") as f:
-            f.seek(start)
-            data = f.read(stat.st_size - start)
-        whole = data[: data.rfind(b"\n") + 1]
+        records = self.read_records(sid)
+        start = row["record_count"] if same_file else 0
+        if row is not None and (not same_file or start > len(records)
+                or (start and row["last_entry_id"] != records[start - 1].entry.id)):
+            self._drop(db, sid)
+            start = 0
         # A fork's log opens with the records it copied from the session it
         # came from, all written at once: found there, not again here
-        copied_to = 0
-        for number, line in enumerate(whole.split(b"\n")[:-1], 1):
-            try:
-                record = self.read_record(line, seq=number if start == 0 else None)
-            except timeline.NewerLog:
-                self._drop(db, sid)
-                return
-            except (UnicodeDecodeError, ValueError, KeyError):
-                # A broken line holds nothing to find; the log's reader says
-                # what is wrong with it
-                continue
+        copied_to = attribution.copied_through(records[0] if records else None)
+        for record in records[start:]:
             entry = record.entry
-            if start == 0 and entries.has(entry, "header"):
-                copied_to = (entry.get("forked_from") or {}).get("seq", 0)
             if entries.has(entry, "rewind") and entry.get("left_from") is not None:
                 db.execute("INSERT OR IGNORE INTO discarded VALUES (?, ?, ?)",
                            (sid, entry.get("left_from"), entry.get("left_to")))
@@ -303,21 +319,22 @@ class Index:
                 "SELECT 1 FROM answers WHERE session = ? AND inbox = ?", (sid, inbox),
             ).fetchone():
                 continue
-            found = searchable(record)
-            if found is None or not found[2]:
-                continue
-            kind, tool_or_source, text = found
-            event = entries.thaw(attribution.interaction(record, sid))
-            db.execute(
-                "INSERT INTO records (text, session, seq, kind, tool_or_source,"
-                " time, interaction) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (text, sid, record.seq, kind, tool_or_source, record.time,
-                 json.dumps(event)),
-            )
+            for projected in search_records(record):
+                found = searchable(projected)
+                if found is None or not found[2]:
+                    continue
+                kind, tool_or_source, text = found
+                event = entries.thaw(attribution.interaction(projected, sid))
+                db.execute(
+                    "INSERT INTO records (text, session, seq, call_id, kind, tool_or_source,"
+                    " time, interaction) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (text, sid, projected.seq, call_identity(projected.entry), kind, tool_or_source,
+                     projected.time, json.dumps(event)),
+                )
         db.execute(
-            "INSERT OR REPLACE INTO logs (session, file_id, bytes_read) "
-            "VALUES (?, ?, ?)",
-            (sid, file_id(stat), start + len(whole)),
+            "INSERT OR REPLACE INTO logs (session, file_id, stamp, record_count, last_entry_id) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (sid, identity, stamp, len(records), records[-1].entry.id if records else None),
         )
 
     # ------------------------------------------------------------ searching
@@ -328,13 +345,12 @@ class Index:
         except sqlite3.OperationalError as error:
             raise Unreadable(str(error)) from None
 
-    def sessions_matching(self, query, cutoffs=None):
+    def sessions_matching(self, query, cutoffs=None, *, include_discarded=True):
         """[(session, its matching records' count, its best record's rowid)],
         best first, for an FTS5 query. Only the best FIRST_LOOK_RECORDS
         matches are ranked; a session whose matches all rank below them
         comes last, its count kept and its best rowid None."""
-        visible = "" if cutoffs is None else VISIBLE_RECORDS
-        args = () if cutoffs is None else (json.dumps(cutoffs),)
+        visible, args = visibility(cutoffs, include_discarded=include_discarded)
         rows = self._match(
             "SELECT rowid, session FROM records WHERE records MATCH ? "
             f"{visible} ORDER BY {RANK} LIMIT ?", query, *args, FIRST_LOOK_RECORDS,
@@ -350,23 +366,25 @@ class Index:
         return ranked + [(sid, n, None) for sid, n in counts.items()
                          if sid not in best]
 
-    def hits(self, query, rowids, snippet_words):
+    def hits(self, query, rowids, snippet_words, cutoffs=None, *, include_discarded=True):
         """The records with these rowids, each with its snippet
         (`snippet_words` long at most), by rowid."""
         if not rowids:
             return {}
         marks = ", ".join("?" * len(rowids))
+        visible, args = visibility(cutoffs, include_discarded=include_discarded)
         rows = self._match(
             f"SELECT rowid, {self._fields(snippet_words)} FROM records "
-            f"WHERE records MATCH ? AND rowid IN ({marks})", query, *rowids,
+            f"WHERE records MATCH ? AND rowid IN ({marks}){visible}", query, *rowids, *args,
         )
         return {row["rowid"]: hit(row) for row in rows}
 
-    def session_hits(self, query, sid, count, snippet_words, cutoffs=None):
+    def session_hits(self, query, sid, count, snippet_words, cutoffs=None, *, include_discarded=True):
         """(how many of a session's records match, the best `count` of them,
         each with its snippet, `snippet_words` long at most)."""
-        visible = "" if cutoffs is None else VISIBLE_RECORDS
-        args = () if cutoffs is None else (json.dumps(cutoffs),)
+        if cutoffs and cutoffs.get(sid) == 0:
+            return 0, []
+        visible, args = visibility(cutoffs, include_discarded=include_discarded)
         total = self._match(
             "SELECT count(*) AS n FROM records WHERE records MATCH ? AND session = ?"
             + visible, query, sid, *args,
@@ -382,7 +400,7 @@ class Index:
     def _fields(snippet_words):
         # A whole number from the settings, never the caller's text
         return (
-            "session, seq, kind, tool_or_source, time, interaction, "
+            "session, seq, call_id, kind, tool_or_source, time, interaction, "
             f"snippet(records, 0, '{MARKS[0]}', '{MARKS[1]}', '…', "
             f"{int(snippet_words)}) "
             "AS snippet"
@@ -393,6 +411,8 @@ def hit(row):
     """A matching record as a search's reply gives it."""
     found = {"seq": row["seq"], "kind": row["kind"], "time": row["time"],
              "snippet": row["snippet"]}
+    if row["call_id"] is not None:
+        found["call_id"] = row["call_id"]
     event = json.loads(row["interaction"])
     if event is not None:
         found["interaction"] = event

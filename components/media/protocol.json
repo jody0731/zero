@@ -60,6 +60,44 @@
           }
         }
       }
+    },
+    "session/watch": {
+      "stream": {
+        "auto_speak": {
+          "description": "Live Auto-speak playback for this reply. Never replayed from the session log.",
+          "type": "object",
+          "properties": {
+            "phase": {
+              "enum": [
+                "preparing",
+                "audio",
+                "finished",
+                "stopped",
+                "failed"
+              ]
+            },
+            "turn_seq": {
+              "type": "integer"
+            },
+            "reply_entry_id": {
+              "type": "string"
+            },
+            "attachment_id": {
+              "type": "string"
+            },
+            "media_type": {
+              "type": "string"
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "phase",
+            "reply_entry_id"
+          ]
+        }
+      }
     }
   },
   "messages": {
@@ -86,7 +124,7 @@
               "type": "null"
             }
           ],
-          "description": "optional draft model for pre-session Same-Provider Default routing"
+          "description": "optional draft model for pre-session Auto routing"
         },
         "stt_service": {
           "anyOf": [
@@ -193,10 +231,14 @@
       "stamp_source": true
     },
     "dictation/stop": {
-      "about": "Finish an active dictation session and return raw verbatim transcript text.",
+      "about": "Finish dictation. Only confirmed transcripts return text ready to send.",
       "fields": {
         "dictation_id": {
           "type": "string"
+        },
+        "allow_draft": {
+          "type": "boolean",
+          "description": "Accept an editable draft if the stream ends cleanly without confirming the last audio. Defaults to false."
         },
         "source": {
           "type": "string",
@@ -212,6 +254,10 @@
         },
         "text": {
           "type": "string"
+        },
+        "draft": {
+          "type": "string",
+          "description": "Editable transcript without final audio confirmation. Mutually exclusive with text."
         },
         "service": {
           "type": "string"
@@ -258,6 +304,10 @@
         "dictation_id": {
           "type": "string"
         },
+        "source": {
+          "type": "string",
+          "description": "who sends it: a client's own name"
+        },
         "keeps_server_up": {
           "type": "boolean"
         }
@@ -265,6 +315,7 @@
       "required": [
         "dictation_id"
       ],
+      "stamp_source": true,
       "stream": {
         "event": {
           "enum": [
@@ -280,7 +331,7 @@
         "text": {
           "type": "string"
         },
-        "full_text": {
+        "draft": {
           "type": "string"
         },
         "item_id": {
@@ -514,6 +565,28 @@
         }
       },
       "timeout_seconds": 120,
+      "stamp_source": true
+    },
+    "speech/stop": {
+      "about": "Stop automatic playback and further synthesis for one reply.",
+      "fields": {
+        "session": {
+          "type": "string"
+        },
+        "reply_entry_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session",
+        "reply_entry_id"
+      ],
+      "reply": {
+        "stopped": {
+          "type": "boolean"
+        }
+      },
+      "changes": true,
       "stamp_source": true
     }
   },

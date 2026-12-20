@@ -1,6 +1,4 @@
-"""What ends a turn with its reason: malformed replies in a row. Long jobs
-can rightly take hours: a turn's time and spend are its budget, the user's
-(rounds/); a full context is compacted (context/)."""
+"""End a turn after repeated malformed replies."""
 
 from core.hooks import Hook, Stop
 

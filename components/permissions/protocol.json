@@ -66,6 +66,7 @@
   },
   "commands": {
     "/permissions": "what runs without asking (a plan's calls aside); /permissions forget N takes one back",
-    "/mode": "the mode, from the next turn: /mode NAME, or pick"
+    "/mode": "the mode, from the next turn: /mode NAME, or pick",
+    "/network": "choose off or on for the next turn with /network off, /network on or the picker"
   }
 }

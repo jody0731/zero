@@ -1,9 +1,8 @@
 """Permission-gated media generation tools: images, speech, and video.
 
-All three tools obey Same-Provider Default (live session setting + live active
-model server; never silently billing another paid server), ask in default mode
-and go through the judge in auto/auto+, persist generated outputs directly into
-the session's attachment store (honoring soft caps), and return inline
+All three tools obey Auto (live session setting + live active
+model server), ask before billing in default mode, persist generated outputs
+directly into the session's attachment store, and return inline
 deliverable cards (`attachments/file` with `delivery="reference"`).
 
 Video generation additionally claims its durable op record BEFORE submitting
@@ -15,7 +14,6 @@ stop-wait cancellation from upstream billing.
 from contextlib import nullcontext
 import hashlib
 import json
-import os
 from pathlib import Path
 import queue
 import re
@@ -28,8 +26,8 @@ from components.attachments import metadata as attachment_metadata
 from components.attachments.entries import make_attachment_entry
 from components.attachments.store import AttachmentError, LimitExceeded, short_id_of
 from components.media import transcribe
-from components.model import SERVICE_CURRENT_SERVER, SERVICE_OFF, servers
-from components.model.apis import discover_utility_services, select_utility_service
+from components.model import SERVICE_AUTO, SERVICE_OFF, servers
+from components.model.apis import select_utility_service
 from components.model.apis.images import ImageError
 from components.model.apis.multimodal import IMAGE_MIME_TYPES, normalize_media_type
 from components.model.apis.tts import TTSError
@@ -37,7 +35,8 @@ from components.model.apis.videos import VideoError, normalize_video_duration
 from components.model.servers import ModelServerError
 from core.asking import PARK
 from core.control import Stopped
-from core.llm import safe_error_text
+from core.llm import clean_error_text
+from components.media.prompts import PROMPTS
 from core.tools import Result, tool
 
 DEFAULT_IMAGE_TIMEOUT_SECONDS = 180
@@ -48,7 +47,7 @@ PRE_EXECUTION_REJECT_STATUSES = frozenset({400, 401, 403, 404, 422})
 
 def available_media_services(capability):
     """Discover eligible services for `capability` (`tts`, `image`, `video`)."""
-    return servers.utility_services(capability, discover_utility_services)
+    return servers.utility_services(capability)
 
 
 def active_media_setting(setting_name, limits, media=None, session=None):
@@ -58,26 +57,23 @@ def active_media_setting(setting_name, limits, media=None, session=None):
         session_settings = getattr(live, "settings", None)
         if isinstance(session_settings, dict) and setting_name in session_settings:
             val = session_settings[setting_name]
-            return SERVICE_CURRENT_SERVER if val is None else val
+            return SERVICE_AUTO if val is None else val
     if limits is not None and setting_name in limits:
         val = limits[setting_name]
-        return SERVICE_CURRENT_SERVER if val is None else val
-    return SERVICE_CURRENT_SERVER
+        return SERVICE_AUTO if val is None else val
+    return SERVICE_AUTO
 
 
 def _describe_service_arg(capability, setting_name, label):
     def describe(limits, context):
-        text = (
-            f"Optional {label} service name for this call. "
-            "Omit to use the current session choice."
-        )
+        text = PROMPTS.text("service", label=label.capitalize())
         media = context.get("media")
         if media is None:
             return text
         session = context.get("media_session")
         saved = active_media_setting(setting_name, limits, media, session)
         if saved == SERVICE_OFF:
-            return f"{label.capitalize()} is off in this session's settings."
+            return PROMPTS.text("service_off", label=label.capitalize())
         try:
             services = available_media_services(capability)
         except ModelServerError:
@@ -87,7 +83,7 @@ def _describe_service_arg(capability, setting_name, label):
             services, model_server, saved, label=label.capitalize(),
         )
         if chosen is not None:
-            text += f" The current choice is {chosen.name}."
+            text += " " + PROMPTS.text("current_service", name=chosen.name)
         return text
 
     return describe
@@ -313,8 +309,6 @@ def _capability_ready(capability, setting_key):
         if saved == SERVICE_OFF:
             return False
         model_server = media.active_model_server(session)
-        if saved == SERVICE_CURRENT_SERVER and model_server is None:
-            return False
         try:
             services = available_media_services(capability)
         except ModelServerError:
@@ -326,13 +320,11 @@ def _capability_ready(capability, setting_key):
 
 
 @tool(
-    "Generate or edit images using the session's configured image service "
-    "(Same-Provider Default: active model server only unless explicitly set). "
-    "Saves outputs into the session attachment store as deliverable cards.",
-    optional=(
-        "size", "quality", "aspect_ratio", "count", "source_attachment_ids",
-        "service", "allow_over_limit",
-    ),
+    PROMPTS,
+    injected=('limits', 'media', 'media_session', 'session_attachments', 'attachments_dir', 'media_ask', 'stop', 'notes'),
+    values={
+        "service_choice": _describe_service_arg("image", "image_service", "image"),
+    },
     ready=_capability_ready("image", "image_service"),
     summary=_image_summary,
     metadata={
@@ -340,48 +332,12 @@ def _capability_ready(capability, setting_key):
             "crossing": _media_crossing("generate_image", "Generate an image"),
         },
     },
-    prompt=("string", "Detailed image generation or edit prompt"),
-    size=("string", "Optional image dimensions (e.g. 1024x1024)"),
-    quality=("string", "Optional quality setting (e.g. low, medium, high)"),
-    aspect_ratio=("string", "Optional aspect ratio (e.g. 16:9, 1:1)"),
-    count=("integer", "Number of images to generate (1 to 4)"),
-    source_attachment_ids=(
-        "array",
-        "Optional image attachment IDs to edit or reference",
-    ),
-    service=(
-        "string",
-        _describe_service_arg("image", "image_service", "image generation"),
-    ),
-    allow_over_limit=(
-        "boolean",
-        "Allow storing output exceeding soft attachment size limits",
-    ),
-    fields={
-        "service": ("string", "Image service used"),
-        "model": ("string", "Image model used"),
-        "count": ("integer", "Number of generated images"),
-        "attachment_ids": ("array", "Stored attachment IDs"),
-        "revised_prompt": ("string", "Provider revised prompt if returned"),
-    },
 )
 def generate_image(
-    prompt,
-    size=None,
-    quality=None,
-    aspect_ratio=None,
-    count=1,
-    source_attachment_ids=None,
-    service=None,
-    allow_over_limit=False,
-    limits=None,
-    media=None,
-    media_session=None,
-    session_attachments=None,
-    attachments_dir=None,
-    media_ask=None,
-    stop=None,
-    notes=None,
+    prompt: str, size: str = None, quality: str = None, aspect_ratio: str = None,
+    count: int = 1, source_attachment_ids: list = None, service: str = None,
+    allow_over_limit: bool = False, limits=None, media=None, media_session=None,
+    session_attachments=None, attachments_dir=None, media_ask=None, stop=None, notes=None,
 ):
     """Generate or edit images and store them as session deliverable attachments."""
     if not isinstance(prompt, str) or not prompt.strip():
@@ -484,53 +440,23 @@ def generate_image(
 
 
 @tool(
-    "Synthesize spoken audio from text using the session's configured "
-    "text-to-speech service (Same-Provider Default). Saves the audio file "
-    "into the session attachment store as a deliverable card.",
-    optional=("voice", "instructions", "filename", "service", "allow_over_limit"),
+    PROMPTS,
+    injected=('limits', 'media', 'media_session', 'session_attachments', 'media_ask', 'stop', 'notes'),
+    values={
+        "service_choice": _describe_service_arg("tts", "tts_service", "text-to-speech"),
+    },
     ready=_capability_ready("tts", "tts_service"),
     summary=_speech_summary,
     metadata={
         "permissions": {
             "crossing": _media_crossing("generate_speech", "Synthesize speech"),
         },
-        "tool_boundary": {"keep_stand_ins": ("filename",)},
-    },
-    text=("string", "Text to synthesize into spoken audio"),
-    voice=("string", "Optional provider voice name"),
-    instructions=("string", "Optional delivery or style instructions"),
-    filename=("string", "Optional output filename"),
-    service=(
-        "string",
-        _describe_service_arg("tts", "tts_service", "text-to-speech"),
-    ),
-    allow_over_limit=(
-        "boolean",
-        "Allow storing output exceeding soft attachment size limits",
-    ),
-    fields={
-        "service": ("string", "TTS service used"),
-        "model": ("string", "TTS model used"),
-        "voice": ("string", "Voice used"),
-        "attachment_id": ("string", "Stored attachment ID"),
-        "media_type": ("string", "Audio MIME type"),
-        "size_bytes": ("integer", "Audio size in bytes"),
     },
 )
 def generate_speech(
-    text,
-    voice=None,
-    instructions=None,
-    filename=None,
-    service=None,
-    allow_over_limit=False,
-    limits=None,
-    media=None,
-    media_session=None,
-    session_attachments=None,
-    media_ask=None,
-    stop=None,
-    notes=None,
+    text: str, voice: str = None, instructions: str = None, filename: str = None,
+    service: str = None, allow_over_limit: bool = False, limits=None, media=None,
+    media_session=None, session_attachments=None, media_ask=None, stop=None, notes=None,
 ):
     """Synthesize speech audio and store it as a session deliverable attachment."""
     if not isinstance(text, str) or not text.strip():
@@ -573,7 +499,7 @@ def generate_speech(
         answer = _run_cancellable(invoke, stop, DEFAULT_TTS_TIMEOUT_SECONDS)
     except (TTSError, TimeoutError) as exc:
         detail = (
-            safe_error_text(str(exc), key=chosen.key) if isinstance(exc, TTSError)
+            clean_error_text(str(exc)) if isinstance(exc, TTSError)
             else "The speech service did not respond in time."
         )
         return Result(
@@ -693,13 +619,11 @@ def _video_op_key(
 
 
 @tool(
-    "Generate a video clip using the session's configured video service "
-    "(Same-Provider Default). Claims the operation durably before submit so "
-    "restarts never double-bill, and saves the clip into session attachments.",
-    optional=(
-        "resolution", "duration", "aspect_ratio", "reference_attachment_ids",
-        "service", "idempotency_key", "allow_over_limit",
-    ),
+    PROMPTS,
+    injected=('limits', 'media', 'media_session', 'session_attachments', 'attachments_dir', 'media_ask', 'video_op_claim', 'video_op_update', 'video_op_lock', 'stop', 'notes'),
+    values={
+        "service_choice": _describe_service_arg("video", "video_service", "video"),
+    },
     ready=_capability_ready("video", "video_service"),
     summary=_video_summary,
     metadata={
@@ -707,57 +631,13 @@ def _video_op_key(
             "crossing": _media_crossing("generate_video", "Generate a video"),
         },
     },
-    prompt=("string", "Detailed video generation prompt"),
-    resolution=("string", "Optional target resolution (e.g. 720p, 1080p)"),
-    duration=("integer", "Optional target clip duration in seconds"),
-    aspect_ratio=("string", "Optional aspect ratio (e.g. 16:9, 9:16)"),
-    reference_attachment_ids=(
-        "array",
-        "Optional reference image attachment IDs",
-    ),
-    service=(
-        "string",
-        _describe_service_arg("video", "video_service", "video generation"),
-    ),
-    idempotency_key=(
-        "string",
-        "Optional caller key identifying one distinct generation request",
-    ),
-    allow_over_limit=(
-        "boolean",
-        "Allow storing output exceeding soft attachment size limits",
-    ),
-    fields={
-        "service": ("string", "Video service used"),
-        "model": ("string", "Video model used"),
-        "attachment_id": ("string", "Stored attachment ID"),
-        "media_type": ("string", "Video MIME type"),
-        "size_bytes": ("integer", "Video size in bytes"),
-        "interaction_id": ("string", "Upstream video operation ID"),
-        "uri": ("string", "Upstream video URI handle if present"),
-        "outcome": ("string", "Durable op outcome"),
-    },
 )
 def generate_video(
-    prompt,
-    resolution=None,
-    duration=None,
-    aspect_ratio=None,
-    reference_attachment_ids=None,
-    service=None,
-    idempotency_key=None,
-    allow_over_limit=False,
-    limits=None,
-    media=None,
-    media_session=None,
-    session_attachments=None,
-    attachments_dir=None,
-    media_ask=None,
-    video_op_claim=None,
-    video_op_update=None,
-    video_op_lock=None,
-    stop=None,
-    notes=None,
+    prompt: str, resolution: str = None, duration: int = None, aspect_ratio: str = None,
+    reference_attachment_ids: list = None, service: str = None, idempotency_key: str = None,
+    allow_over_limit: bool = False, limits=None, media=None, media_session=None,
+    session_attachments=None, attachments_dir=None, media_ask=None, video_op_claim=None,
+    video_op_update=None, video_op_lock=None, stop=None, notes=None,
 ):
     """Generate a video clip with durable pre-submit claiming and zero retries."""
     if not isinstance(prompt, str) or not prompt.strip():

@@ -20,8 +20,8 @@ from pathlib import Path
 
 from protocol import version
 from protocol.messages import (
-    DEFS, ENTRY, EVERY_REQUEST, MESSAGES, MODEL_FAILURE_REF, RECORD, REPLAYED,
-    ROWS, TIMELINE_ENTRY, UNKNOWN_FIELDS,
+    AUTHORIZATION_REFUSED, DEFS, ENTRY, EVERY_REQUEST, MESSAGES, MODEL_FAILURE_REF,
+    RECORD, REPLAYED, REQUIRES_USER, ROWS, TIMELINE_ENTRY, UNKNOWN_FIELDS, one_of,
 )
 
 PATH = Path(__file__).with_name("schema.json")
@@ -33,11 +33,12 @@ def key(name):
 
 def request_schema(name, spec):
     properties = {"message": {"const": name}, **EVERY_REQUEST, **spec["fields"]}
+    properties["protocol"] = {**properties["protocol"], "minimum": version.OLDEST}
     return {
         "type": "object",
         "description": spec["about"],
         "properties": properties,
-        "required": ["message", *spec["required"]],
+        "required": ["message", "protocol", *spec["required"]],
         "additionalProperties": False,
         "x-changes": spec["changes"],
     }
@@ -66,8 +67,11 @@ def build():
     defs = {"error": {
         "type": "object",
         "properties": {"ok": {"const": False}, "error": {"type": "string"},
+                       "code": one_of(AUTHORIZATION_REFUSED, REQUIRES_USER, "seq_advanced"),
+                       "bye": {"type": "string"},
                        "replayed": REPLAYED, "unknown_fields": UNKNOWN_FIELDS,
                        "model_failure": MODEL_FAILURE_REF,
+                       "draft": {"type": "string", "description": "unfinished input for the caller to review"},
                        "over_limit": {"type": "boolean"}},
         "required": ["ok", "error"],
     }}
@@ -92,8 +96,8 @@ def build():
             "(~/.zero/run/zero.sock; `zero server start --json` names it, "
             "starting the server when none answers): a request, then its "
             "reply; session/watch and session/list with watch stream events. "
-            "Each request names its message in `message` and its protocol in "
-            "`protocol`; a message marked x-changes carries an `id` the "
+            "Each request specifies the message name and protocol number in "
+            "the message and protocol fields. A message marked x-changes carries an `id` the "
             "sender picks, run once. Where the socket can't tell who "
             "connects, `token` carries the token file's text."
         ),
@@ -129,5 +133,5 @@ def text():
 
 
 if __name__ == "__main__":
-    PATH.write_text(text())
+    PATH.write_text(text(), encoding="utf-8")
     print(f"Wrote {PATH}.")

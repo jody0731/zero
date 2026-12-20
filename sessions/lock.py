@@ -1,7 +1,8 @@
 """One writer per session, held by the kernel even across a process's death."""
 
-import fcntl
 import os
+
+from operating_system import locks
 
 
 class Busy(Exception):
@@ -23,7 +24,7 @@ class SessionLock:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         stream = open(self.path, "a+")
         try:
-            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locks.lock(stream.fileno(), blocking=False)
         except BlockingIOError:
             stream.seek(0)
             pid = stream.read().strip() or "?"

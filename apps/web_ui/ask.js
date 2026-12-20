@@ -1,8 +1,10 @@
-/* Permission, question, and private-input prompt box (#ask). */
+/* Prompt box for permissions and questions (#ask). */
 
+import { stopAutoSpeak } from "./auto_speak.js";
 import { change } from "./api.js";
 import { registry } from "./components.js";
-import { $, el, rowOf, state } from "./dom.js";
+import { $, el, diffBlock, queueDuringTurn, rowOf, state } from "./dom.js";
+import { icon } from "./icons.js";
 import { showProgress } from "./timeline.js";
 
 export function drawAsk() {
@@ -11,14 +13,21 @@ export function drawAsk() {
   const ask = row && row.ask;
   const waiting = Boolean(ask) || row?.state === "waiting";
   if (state.turn && (waiting || !box.hidden)) {
-    showProgress(state.turn, state.turn.phase, waiting);
+    showProgress(state.turn, waiting);
   }
-  $("composer").hidden = !row && !state.newSession;
-  $("queue").parentElement.hidden = Boolean(state.newSession) || waiting;
-  $("stop").hidden = !row || row.state !== "running" || waiting;
+  // A session restore needs its saved route before composing. A streamed
+  // turn also owns a Stop control here, even if the route read failed.
+  $("composer").hidden = !state.newSession && (!state.open
+    || (!state.runsWith && !state.turn));
+  $("stop").hidden = waiting || (row?.state !== "running" && !state.turn);
   $("text").placeholder = waiting ? "Queue a separate message" : "Message";
   $("text").setAttribute("aria-label", $("text").placeholder);
-  $("send").textContent = waiting ? "Queue message" : "Send";
+  const busy = row?.state === "running" || Boolean(state.turn);
+  const label = waiting || busy && queueDuringTurn(row) ? "Queue message" : "Send";
+  $("send").title = busy && label === "Send" ? "Steer this turn" : label;
+  if (!$("send").firstElementChild || $("send").textContent !== label) {
+    $("send").replaceChildren(icon("send", 16), document.createTextNode(label));
+  }
   if (!ask) {
     box.hidden = true;
     box.replaceChildren();
@@ -26,6 +35,8 @@ export function drawAsk() {
   }
   if (box.dataset.ask === ask.id && !box.hidden) return;
   box.dataset.ask = ask.id;
+  box.dataset.kind = ask.kind;
+  box.dataset.tool = ask.tool || "";
   box.hidden = false;
   box.replaceChildren();
   const customAsk = registry.getAsk(ask.kind);
@@ -33,11 +44,14 @@ export function drawAsk() {
     customAsk(box, ask, { change, answer, state, el });
     return;
   }
-  const head = el("h2", null, ask.kind === "question" ? "Question" : "Permission");
-  if (ask.about) head.title = ask.about;
-  box.append(head);
-  box.append(el("pre", null, ask.command || ask.tool || ""));
-  if (ask.reason) box.append(el("div", null, ask.reason));
+  const memory = ask.tool === "memory" && ask.about;
+  box.append(el("h2", null, memory ? "Review memory change"
+    : ask.kind === "question" ? "Question" : "Permission"));
+  if (!memory) box.append(el("pre", "ask-action", ask.command || ask.tool || ""));
+  if (ask.reason) box.append(el("div", "ask-reason", ask.reason));
+  if (ask.about && ask.about !== ask.reason) {
+    box.append(memory ? diffBlock(ask.about) : el("pre", "ask-review", ask.about));
+  }
   const choices = el("div", "choices");
   for (const choice of ask.choices || []) {
     const label = (ask.choice_labels || {})[choice] || choice;
@@ -69,6 +83,7 @@ export async function answer(ask, given) {
   const box = $("ask");
   for (const button of box.querySelectorAll("button")) button.disabled = true;
   try {
+    stopAutoSpeak();
     await change("session/submit", {
       session: state.open,
       source: "web",

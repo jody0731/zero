@@ -108,6 +108,25 @@ export function register(host) {
       }).catch(() => {
         // The download card remains when the preview metadata is unavailable.
       });
+    } else if (ctx.preview && (mediaType === "application/octet-stream" || mediaType.startsWith("text/")
+        || /^application\/(?:json|xml|javascript)$/.test(mediaType))) {
+      const area = el("div", "attachment-preview");
+      area.append(card);
+      host.api.look("attachment/read", { attachment_id: id, session, length: 131072 })
+        .then(({ data, eof }) => {
+          const bytes = Uint8Array.from(atob(data), (char) => char.charCodeAt(0));
+          // Deliverables can intentionally use the generic download type.
+          // Render only valid UTF-8 as literal text, including for HTML and XML.
+          let content;
+          try {
+            content = new TextDecoder("utf-8", { fatal: true }).decode(bytes, { stream: !eof });
+          } catch { return; }
+          if (content.includes("\0")) return;
+          area.append(el("pre", null, content));
+          if (!eof) area.append(el("p", "sub", "Showing the first 128 KiB."));
+        })
+        .catch((error) => area.append(el("p", "error", error.message)));
+      return area;
     }
     return card;
   });
@@ -122,7 +141,9 @@ export function register(host) {
     fileInput.hidden = true;
     fileInput.setAttribute("aria-label", "Choose files to attach");
 
-    const button = el("button", "ghost attach-button", "Attach");
+    const button = el("button", "ghost attach-button");
+    button.title = "Attach file";
+    button.append(host.dom.icon("attach", 19));
     button.type = "button";
     button.setAttribute("aria-label", "Attach file");
     button.addEventListener("click", () => fileInput.click());
@@ -156,14 +177,14 @@ export function register(host) {
                 addAttachment(targetKey, uploaded);
               } catch (retryError) {
                 anyway.disabled = false;
-                alert(retryError.message);
+                host.dom.notify(retryError.message);
               }
             });
             dismiss.addEventListener("click", () => removeWarning(targetKey, warn));
             warn.append(anyway, dismiss);
             addWarning(targetKey, warn);
           } else {
-            alert(error.message);
+            host.dom.notify(error.message);
           }
         }
       }
@@ -190,6 +211,20 @@ export function register(host) {
       const files = event.dataTransfer?.files;
       if (!files || !files.length) return;
       event.preventDefault();
+      // Native drops reference the disk paths directly. File picker and paste
+      // still allow a deliberate snapshot in the session attachment store.
+      if (window.zeroDesktop) {
+        const paths = Array.from(files, (file) => window.zeroDesktop.pathForFile(file));
+        if (paths.every(Boolean)) {
+          const references = paths.map((path) => JSON.stringify(path)).join(" ");
+          const start = textarea.selectionStart;
+          const lead = start && !/\s/.test(textarea.value[start - 1]) ? " " : "";
+          textarea.setRangeText(lead + references + " ", start, textarea.selectionEnd, "end");
+          textarea.dispatchEvent(new Event("input", { bubbles: true }));
+          textarea.focus();
+          return;
+        }
+      }
       stageFiles(files);
     });
 

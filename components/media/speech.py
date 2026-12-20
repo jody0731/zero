@@ -1,7 +1,7 @@
 """Deduplicated spoken replies (Listen + Auto-speak) with timeline cache.
 
 Synthesis resolves the session's active/pinned `tts_service` under
-Same-Provider Default (never silently billing another paid server), saves the
+Auto or an explicit pin, saves the
 generated audio into the session's attachment store, and persists a non-
 `model_visible` `media/speech_cache` timeline entry keyed by
 `(reply_entry_id, text_sha256, server, model, voice)` through the session's
@@ -13,7 +13,7 @@ persistence complete, eliminating double synthesis across concurrent clicks,
 active turns, replay, and fork.
 """
 
-from concurrent.futures import Future
+from concurrent.futures import CancelledError, Future
 import hashlib
 import re
 import threading
@@ -26,7 +26,7 @@ from components.media.tools import (
     _persist_generated_bytes,
     available_media_services,
 )
-from components.model import SERVICE_CURRENT_SERVER, SERVICE_OFF, servers
+from components.model import SERVICE_AUTO, SERVICE_OFF, servers
 from components.model.apis import select_utility_service
 from components.model.apis.tts import TTSError
 from components.model.servers import ModelServerError
@@ -99,7 +99,7 @@ class SpeechManager:
         return {"speech": keys} if keys else {}
 
     def resolve_service(self, *, model, tts_service, requested=None):
-        saved = SERVICE_CURRENT_SERVER if tts_service is None else tts_service
+        saved = SERVICE_AUTO if tts_service is None else tts_service
         if saved == SERVICE_OFF:
             raise SpeechError("Text-to-speech is off in settings.")
         model_server = None
@@ -177,7 +177,7 @@ class SpeechManager:
         append_cache_entry,
         service=None,
         voice=None,
-        auto_speak=False,
+        narrating=None,
         limits=None,
         allow_over_limit=False,
     ):
@@ -230,19 +230,20 @@ class SpeechManager:
                 "cached": True,
             }
 
-        # Single-flight deduplication claim across Listen and Auto-speak.
-        owner = False
-        with self._lock:
-            existing = self._inflight.get(cache_key)
-            if existing is None:
-                future = Future()
-                self._inflight[cache_key] = future
-                owner = True
-            else:
-                future = existing
-
-        if not owner:
-            result = future.result()
+        # A manual Listen waiting on a cancelled narration can claim the slot itself.
+        while True:
+            with self._lock:
+                future = self._inflight.get(cache_key)
+                if future is None or future.cancelled():
+                    future = Future()
+                    self._inflight[cache_key] = future
+                    break
+            try:
+                result = future.result()
+            except CancelledError:
+                if not future.cancelled():
+                    raise
+                continue
             return {**result, "cached": True}
 
         try:
@@ -272,6 +273,9 @@ class SpeechManager:
                 return result
 
             prepare_cache_writer()
+            if narrating is not None and not narrating():
+                future.cancel()
+                return None
             try:
                 answer = chosen.api.synthesize(
                     chosen,
@@ -309,7 +313,7 @@ class SpeechManager:
                 media_type=meta["media_type"],
                 size_bytes=meta["size_bytes"],
                 attachment_entry=att_entry,
-                auto_speak=auto_speak,
+                auto_speak=narrating is not None,
             )
             append_cache_entry(cache_entry)
             result = {

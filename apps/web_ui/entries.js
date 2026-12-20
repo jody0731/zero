@@ -1,4 +1,4 @@
-/* Pure-object helpers for reading Protocol 8 native Entry wire records.
+/* Pure-object helpers for reading native Entry wire records.
  * Zero DOM dependencies so unit tests can import this module directly in Node.
  */
 
@@ -160,11 +160,61 @@ export function interaction(record) {
   return value && typeof value === "object" ? value : null;
 }
 
+export function actorOf(record) {
+  const value = field(record, "actor") || entryOf(record).actor || record?.actor || null;
+  if (!value || typeof value !== "object") return null;
+  const kind = typeof value.kind === "string" ? value.kind : "";
+  const id = typeof value.id === "string" ? value.id : "";
+  const label = typeof value.label === "string" ? value.label : "";
+  if (!kind) return null;
+  return { kind, id, label: label || id || kind };
+}
+
+export function speakerOf(record) {
+  const actor = actorOf(record);
+  if (actor) {
+    if (actor.kind === "user") return { kind: "user", label: "User" };
+    return { kind: actor.kind, label: actor.label };
+  }
+  const sender = interaction(record)?.sender;
+  const source = field(record, "source") || sender;
+  if (source === "mcp") return { kind: "caller", label: "MCP" };
+  if (source === "zero" || source === "subagent") return { kind: "zero", label: "ZERO" };
+  if (record?.sender_name && record.sender_name !== "You") {
+    return { kind: "other", label: String(record.sender_name) };
+  }
+  if (!source || ["web", "cli", "user"].includes(source) || /^terminal-\d+$/.test(source)) {
+    return { kind: "user", label: "User" };
+  }
+  return { kind: "other", label: String(source) };
+}
+
+// Only a question contributes a conversational answer. Permission asks
+// omit kind on the native wire. A decline can also arrive as its own steer.
+export function isReceipt(record) {
+  return entryType(record) === "sessions/answer" && field(record, "kind") !== "question";
+}
+
 export const ATTACHMENT_TYPE = "attachments/file";
 
 export function modelFailure(record) {
   const value = field(record, "model_failure");
   return value && typeof value === "object" ? value : null;
+}
+
+export function isDeliverable(record, items) {
+  return field(record, "tool") === "present_file" || items.some((item) => item.delivery === "reference");
+}
+
+export function deliverables(records) {
+  const pinned = new Map();
+  for (const record of records) {
+    if (entryType(record) !== "tools/result") continue;
+    const items = attachmentsOf(record);
+    if (!isDeliverable(record, items)) continue;
+    for (const item of items) pinned.set(item.attachment_id || item.path, item);
+  }
+  return [...pinned.values()];
 }
 
 export function attachmentsOf(record) {

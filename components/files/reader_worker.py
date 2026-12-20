@@ -1,7 +1,7 @@
-"""Single-layer outer networkless bwrap reader worker for binary & rich files.
+"""Network-isolated reader worker for binary & rich files.
 
 Runs untrusted file parsing and visual page/slide rendering in a short-lived
-subprocess inside ONE outer networkless bwrap (never nested inside Sandbox, and
+subprocess inside one networkless sandbox (never nested inside Sandbox, and
 never piping whole files as base64 over stdin/stdout):
 - Preserves the session Sandbox's hidden covers AFTER mounting workspace so
   private files and secrets stay hidden.
@@ -25,10 +25,8 @@ import json
 import os
 import posixpath
 import re
-import resource
 import shutil
 import site
-import stat
 import subprocess
 import sys
 import tarfile
@@ -106,7 +104,6 @@ def _python_ro_binds():
     user_home = Path.home().resolve()
     zero_home = home_paths.home().resolve()
     excluded = {
-        Path("/"),
         Path("/usr"),
         user_home,
         (user_home / ".local").resolve(),
@@ -134,7 +131,7 @@ def _python_ro_binds():
             resolved = item.resolve()
         except OSError:
             continue
-        if not resolved.exists() or resolved in excluded:
+        if not resolved.exists() or resolved == resolved.parent or resolved in excluded:
             continue
         if user_home.is_relative_to(resolved) or zero_home.is_relative_to(resolved):
             continue
@@ -156,123 +153,53 @@ def _safe_input_basename(path):
     return cleaned[:120] or "input"
 
 
-def build_worker_command(
+def prepare_worker(
     box,
     *,
     target_path,
     work_dir,
-    authorized_input=False,
-    allow_bare_fallback=False,
+    authorized_input=False, render=False, stage=False,
 ):
-    """Build ONE single-layer outer networkless bwrap command for the worker.
-
-    Returns `(argv, env, worker_input_path, used_bwrap)`.
-    Never nests bwrap inside Sandbox and never weakens sandboxed modes.
-    """
-    from components.sandbox.sandbox import (
-        ISOLATION,
-        POINTERS,
-        SandboxError,
-        harness_free_env,
-        tmp_socket_holders,
-    )
+    """Pin a networkless reader and its visible input before spawning."""
+    from components.sandbox.sandbox import POINTERS, harness_free_env
 
     work = Path(work_dir)
     for sub in ("out", "home", "tmp", "config", "cache", "input"):
         (work / sub).mkdir(parents=True, exist_ok=True)
     work_script = work / "_worker.py"
-    work_script.touch(exist_ok=True)
 
     env = harness_free_env()
     for name in POINTERS:
         env.pop(name, None)
     env["HOME"] = str(work / "home")
-    env["TMPDIR"] = str(work / "tmp")
+    env.update(dict.fromkeys(("TMPDIR", "TEMP", "TMP"), str(work / "tmp")))
     env["XDG_CONFIG_HOME"] = str(work / "config")
     env["XDG_CACHE_HOME"] = str(work / "cache")
     env["OPENBLAS_NUM_THREADS"] = "1"
     env["OMP_NUM_THREADS"] = "1"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
 
-    sandboxed = bool(getattr(box, "sandboxed", True))
-    bwrap = shutil.which("bwrap")
-    if not bwrap:
-        if sandboxed and not allow_bare_fallback:
-            raise SandboxError("bwrap is not installed, so nothing can run")
-        return (
-            [sys.executable, "-I", str(WORKER_SCRIPT)],
-            env,
-            str(target_path),
-            False,
-        )
-
-    workspace = Path(box.workspace).resolve()
-    workspace.mkdir(parents=True, exist_ok=True)
-    ws = str(workspace)
-    args = [bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
-
-    # Preserve Sandbox covered_folders before restoring Python & workspace.
-    if hasattr(box, "covered_folders"):
-        for folder in box.covered_folders():
-            if Path(folder).exists():
-                args += ["--tmpfs", str(folder)]
-
-    # Expose Python runtime & site-packages BEFORE post-workspace hiding so
-    # nothing in _python_ro_binds can uncover secrets or ZERO's home.
-    for py_path in _python_ro_binds():
-        args += ["--ro-bind-try", py_path, py_path]
-
-    # Cover /tmp socket holders BEFORE workspace & session scratch so a
-    # workspace or scratch dir living under /tmp/<holder> is not wiped out.
-    for holder in tmp_socket_holders():
-        if holder.is_dir():
-            args += ["--tmpfs", str(holder)]
-        elif os.path.lexists(holder):
-            args += ["--ro-bind", "/dev/null", str(holder)]
-
-    # Mount workspace and session scratch read-only (never writable in reader).
-    if workspace != Path("/"):
-        args += ["--ro-bind", ws, ws]
-    if hasattr(box, "private_tmp"):
-        session_tmp = box.private_tmp()
-        if session_tmp and Path(session_tmp).exists():
-            args += ["--ro-bind", str(session_tmp), str(session_tmp)]
-
-    # Apply secret, private, and system-socket covers AFTER workspace so
-    # hidden children stay hidden.
-    strict_box = box.without_changes() if hasattr(box, "without_changes") else None
-    if strict_box is not None and hasattr(strict_box, "hiding"):
-        args += strict_box.hiding()
-    elif hasattr(box, "hiding"):
-        args += box.hiding()
-
-    # Restore explicitly shown read-only folders (attachments, skills, results).
-    if hasattr(box, "shown_again"):
-        args += box.shown_again()
-
-    # Remount all empty tmpfs covers read-only before mounting private work_dir.
-    tmpfs_mounts = [
-        args[i + 1] for i, val in enumerate(args) if val == "--tmpfs"
-    ]
-    for mount in tmpfs_mounts:
-        args += ["--remount-ro", mount]
-
-    # Bind only the private disposable work directory writable, plus the
-    # read-only worker script inside it.
-    args += ["--bind", str(work), str(work)]
-    args += ["--ro-bind", str(WORKER_SCRIPT), str(work_script)]
-
+    inputs = [(WORKER_SCRIPT, work_script)]
     worker_input_path = str(target_path)
     if authorized_input:
         real_input = Path(target_path).resolve()
         mount_input = work / "input" / _safe_input_basename(target_path)
-        mount_input.touch(exist_ok=True)
-        args += ["--ro-bind", str(real_input), str(mount_input)]
+        inputs.append((real_input, mount_input))
         worker_input_path = str(mount_input)
 
-    args += [*ISOLATION, "--disable-userns", "--chdir", ws, "--"]
-    args += [sys.executable, "-I", str(work_script)]
-    return args, env, worker_input_path, True
+    plan = box.mount_plan(
+        mode="readOnly", network="off", work_dir=work,
+        runtime_paths=_python_ro_binds(), inputs=inputs,
+        reader_file=None if authorized_input else box.workspace / target_path,
+    )
+    spec = box.prepare(
+        [sys.executable, "-I", "-B", "-X", "utf8", str(work_script)], env=env, plan=plan,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        cpu_seconds=RENDER_CPU_LIMIT_SECONDS if render else CPU_LIMIT_SECONDS,
+        memory_bytes=RENDER_MEMORY_LIMIT_BYTES if render else MEMORY_LIMIT_BYTES,
+        file_bytes=None if stage else FSIZE_LIMIT_BYTES,
+    )
+    return spec, worker_input_path
 
 
 def run_worker(
@@ -282,13 +209,15 @@ def run_worker(
     authorized_input=False,
     on_output=None,
     timeout=None,
-    allow_bare_fallback=False,
 ):
-    """Run one reader worker request in a disposable outer networkless bwrap.
+    """Run one reader worker request in a disposable outer networkless sandbox.
 
     `on_output(answer, work_dir)` runs BEFORE the private temp dir is removed
     so callers can validate and persist rendered PNGs into the attachment store.
     """
+    from components.sandbox.check import cause_of, failed_to_start
+    from components.sandbox.sandbox import SandboxError
+
     is_render = request.get("mode") == "render"
     wall_timeout = (
         timeout if timeout is not None
@@ -296,43 +225,32 @@ def run_worker(
     )
     work_dir = tempfile.mkdtemp(prefix="zero-reader-")
     try:
-        tries = 0
-        while True:
-            tries += 1
-            cmd, env, worker_path, used_bwrap = build_worker_command(
-                box,
-                target_path=request["path"],
-                work_dir=work_dir,
-                authorized_input=authorized_input,
-                allow_bare_fallback=allow_bare_fallback,
+        spec, worker_path = prepare_worker(
+            box,
+            target_path=request["path"],
+            work_dir=work_dir,
+            authorized_input=authorized_input, render=is_render, stage=request.get("op") == "stage",
+        )
+        payload = {
+            **request,
+            "path": worker_path,
+            "display_path": request.get("display_path") or request["path"],
+            "work_dir": work_dir,
+            "render_mode": is_render,
+        }
+        try:
+            done = box.run_prepared(
+                spec, input=json.dumps(payload).encode("utf-8"), timeout=wall_timeout,
             )
-            payload = {
-                **request,
-                "path": worker_path,
-                "display_path": request.get("display_path") or request["path"],
-                "work_dir": work_dir,
-                "render_mode": is_render,
-            }
-            try:
-                done = subprocess.run(
-                    cmd,
-                    input=json.dumps(payload).encode("utf-8"),
-                    capture_output=True,
-                    env=env,
-                    cwd=str(box.workspace),
-                    timeout=wall_timeout,
-                )
-            except subprocess.TimeoutExpired:
-                raise ReaderWorkerError(
-                    f"file reader did not finish within {wall_timeout}s"
-                ) from None
-            stderr_text = done.stderr.decode("utf-8", errors="replace")
-            if used_bwrap and hasattr(box, "start_again") and box.start_again(
-                tries, done.returncode, stderr_text,
-            ):
-                continue
-            break
-
+        except subprocess.TimeoutExpired:
+            raise ReaderWorkerError(
+                f"file reader did not finish within {wall_timeout}s"
+            ) from None
+        except OSError as error:
+            raise SandboxError(f"The file reader could not start: {error}") from None
+        stderr_text = done.stderr.decode("utf-8", errors="replace")
+        if failed_to_start(done.returncode, stderr_text):
+            raise SandboxError(cause_of(stderr_text.splitlines()[0]))
         if len(done.stdout) > MAX_STDOUT_BYTES:
             raise ReaderWorkerError(
                 f"file reader output exceeded {MAX_STDOUT_BYTES:,} byte cap"
@@ -356,26 +274,6 @@ def run_worker(
 # ------------------------------------------------------------ worker runtime
 
 
-def _apply_resource_limits(render_mode=False, stage_mode=False):
-    cpu = RENDER_CPU_LIMIT_SECONDS if render_mode else CPU_LIMIT_SECONDS
-    mem = RENDER_MEMORY_LIMIT_BYTES if render_mode else MEMORY_LIMIT_BYTES
-    limits = [
-        (resource.RLIMIT_CPU, cpu),
-        (resource.RLIMIT_AS, mem),
-    ]
-    if not stage_mode:
-        limits.append((resource.RLIMIT_FSIZE, FSIZE_LIMIT_BYTES))
-    for kind, limit in limits:
-        try:
-            soft, hard = resource.getrlimit(kind)
-            if hard != resource.RLIM_INFINITY:
-                limit = min(limit, hard)
-            if soft == resource.RLIM_INFINITY or soft > limit:
-                resource.setrlimit(kind, (limit, hard))
-        except (OSError, ValueError):
-            pass
-
-
 def _clamp_text(text, max_chars=MAX_TEXT_CHARS):
     cap = min(max(1000, int(max_chars)), HARD_TEXT_CHARS)
     if len(text) <= cap:
@@ -386,7 +284,7 @@ def _clamp_text(text, max_chars=MAX_TEXT_CHARS):
     return f"{cut}\n\n{note}", True
 
 
-def _detect_kind(path, head):
+def detect_kind(path, head):
     lower = str(path).lower()
     if head.startswith(b"%PDF-"):
         return "pdf", "application/pdf"
@@ -2466,7 +2364,7 @@ def handle_request(request):
     size_bytes = os.path.getsize(resolved)
     with open(resolved, "rb") as stream:
         head = stream.read(BINARY_PROBE_BYTES)
-    kind, mime = _detect_kind(resolved, head)
+    kind, mime = detect_kind(resolved, head)
 
     if kind == "heif":
         return {
@@ -2553,10 +2451,6 @@ def handle_request(request):
 def main():
     try:
         request = json.load(sys.stdin)
-        _apply_resource_limits(
-            render_mode=bool(request.get("render_mode")),
-            stage_mode=(request.get("op") == "stage"),
-        )
         answer = handle_request(request)
     except OSError as exc:
         answer = {"ok": False, "error": exc.strerror or str(exc), "errno": exc.errno}

@@ -8,6 +8,15 @@ class ZeroMicPcmProcessor extends AudioWorkletProcessor {
     this._chunkSamples = Math.max(1600, Math.round(sampleRate * 0.2));
     this._buffer = new Int16Array(this._chunkSamples);
     this._offset = 0;
+    this.port.onmessage = ({ data }) => {
+      if (data !== "flush") return;
+      if (this._offset) {
+        const pcm = this._buffer.slice(0, this._offset).buffer;
+        this.port.postMessage({ pcm, sampleRate }, [pcm]);
+        this._offset = 0;
+      }
+      this.port.postMessage({ flushed: true });
+    };
   }
 
   process(inputs) {

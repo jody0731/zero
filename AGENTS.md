@@ -11,7 +11,7 @@ Architecture, design principles, and user guides live in [README.md](README.md) 
   (cd /tmp && ZERO_HOME="$(mktemp -d /tmp/zero-test-XXXXXXXX)" "$OLDPWD/.venv/bin/python" -B -m pytest -q -rs -p no:cacheprovider -n 4 "$OLDPWD/dev/tests")
   ```
 - **Two-Manifest Discipline:** Runtime engine files belong in `protocol/engine.txt`; public repository additions (`README.md`, `docs/**`, installers, `.github/workflows/release.yml`) belong in `protocol/repository.txt`; development-only files (`dev/**`, `.github/workflows/zero-native.yml`, `AGENTS.md`) stay in `LEFT_OUT`.
-- **Optional lab integrations** use `ZERO_LAB_DIR` or a sibling checkout containing `agents/zero/`. Set the variable to the lab checkout or its `agents/zero/` folder. Without a lab, pytest reports which integrations need external inputs with `-rs`. The native runner is `dev/test-native`.
+- **Optional lab integrations** use `ZERO_LAB_DIR` or a sibling checkout containing `agents/zero/` (where living product guidance and evidence sit under `agents/zero/plan/{north-star,plan}.md`, `agents/zero/plan/topics/`, and `agents/zero/evals/results/<run>/`). Set the variable to the lab checkout or its `agents/zero/` folder; keep any non-shipping working notes inside this repository under `dev/` (`LEFT_OUT`) so `protocol/repository.txt` manifest checks stay clean. Without a lab, pytest reports which integrations need external inputs with `-rs`. The native runner is `dev/test-native`.
 
 ## Code Style & Git Hygiene
 
